@@ -1,5 +1,5 @@
 import { ReactNode } from "react";
-import { Finding, GraphNode, HostDetail, IntelMatchesPayload, LootItem, NetworkInfo, PortRecord, usePoll } from "./api";
+import { Finding, GraphNode, HostDetail, IntelMatchesPayload, LootItem, NetworkInfo, PivotSession, PortRecord, usePoll } from "./api";
 import { what, who } from "./DepotTab";
 import { DirectoryHost, PrincipalPanel } from "./DirectoryBits";
 
@@ -353,6 +353,60 @@ function VantagePanel() {
   );
 }
 
+const bytes = (value: unknown) =>
+  typeof value === "number" ? (value >= 1048576 ? `${(value / 1048576).toFixed(1)} MB` : `${Math.round(value / 1024)} kB`) : undefined;
+
+/** A `pivot` node: one routed tunnel, as the session record and the gate's live answer tell it. */
+function PivotPanel({ id }: { id: string }) {
+  const { data, error } = usePoll<{ pivots: PivotSession[] }>("/pivots", 4000);
+  if (error && !data) return <p className="error-text">{error}</p>;
+  const pivot = data?.pivots.find((item) => item.id === id);
+  if (!pivot) return <p className="muted">{data ? "This pivot no longer exists." : "Loading…"}</p>;
+  const agent = pivot.agent_info ?? {};
+  return (
+    <>
+      <section>
+        <h4>Pivot</h4>
+        <Facts
+          rows={[
+            ["State", pivot.status.replace("_", " ")],
+            ["Tunnel interface", pivot.interface],
+            ["Reached through", pivot.carrier],
+            ["Jump host (agent)", pivot.agent_addr],
+            ["Proxy listens on", pivot.listen_addr && `${pivot.listen_addr}:${pivot.listen_port}`],
+            ["Routed through it", pivot.targets?.join(", ")],
+            ["Cut out by the scope", pivot.excluded_cidrs?.join(", ")],
+            ["Agent", typeof agent.agent_name === "string" ? `${agent.agent_name}${typeof agent.remote === "string" ? ` from ${agent.remote}` : ""}` : undefined],
+            ["Traffic", [bytes(agent.rx_bytes) && `received ${bytes(agent.rx_bytes)}`, bytes(agent.tx_bytes) && `sent ${bytes(agent.tx_bytes)}`]
+              .filter(Boolean)
+              .join(" · ")],
+            ["Approved by", pivot.approved_by ?? pivot.decided_by],
+            ["Started", pivot.started_at ? when(pivot.started_at) : undefined],
+            ["Stopped", pivot.stopped_at ? when(pivot.stopped_at) : undefined],
+            ["Agent binary", pivot.agent_path],
+          ]}
+        />
+        {pivot.note && <p className="muted">{pivot.note}</p>}
+      </section>
+      {pivot.status !== "stopped" && pivot.status !== "lost" && pivot.cleanup_hint && (
+        <section>
+          <h4>Left on the jump host</h4>
+          <p>{pivot.cleanup_hint}</p>
+          {pivot.agent_commands && (
+            <details className="fold">
+              <summary>Agent commands</summary>
+              <pre>{Object.entries(pivot.agent_commands)
+                .map(([platform, command]) => `${platform}:\n${command}`)
+                .join("\n\n")}</pre>
+            </details>
+          )}
+        </section>
+      )}
+      <p className="muted">Start, stop and approve it in the Network tab.</p>
+    </>
+  );
+}
+
 export function NodePanel({
   node,
   close,
@@ -362,7 +416,7 @@ export function NodePanel({
   close: () => void;
   openAdvisories?: (host: string) => void;
 }) {
-  // ids: host:<address> · svc:<address>:<port>/<proto> · finding:<id> · vantage:<name>
+  // ids: host:<address> · svc:<address>:<port>/<proto> · finding:<id> · vantage:<name> · pivot:<id>
   const rest = node.id.slice(node.id.indexOf(":") + 1);
   const cut = rest.lastIndexOf(":");
   return (
@@ -382,6 +436,7 @@ export function NodePanel({
       )}
       {node.kind === "finding" && <FindingPanel id={rest} />}
       {node.kind === "vantage" && <VantagePanel />}
+      {node.kind === "pivot" && <PivotPanel id={rest} />}
       {node.kind === "principal" && <PrincipalPanel sid={rest} facts={(rows) => <Facts rows={rows} />} />}
     </aside>
   );

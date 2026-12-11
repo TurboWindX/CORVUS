@@ -238,6 +238,7 @@ This is the newest part of CORVUS; treat it as experimental.
 
 - **Egress lock & VPN chain** (`core/src/turboharness/egress.py`): `egress.adapter` or `egress.chain` in `scope.yaml` defines the sole exit path for tool traffic. `gate` installs an `nftables` default-drop ruleset in the runner's namespace so only that adapter (or the configured OpenVPN / WireGuard hop chain) and replies to `core` can pass. Missing/down adapter fails closed. Before every job, `runner` verifies routing through the locked adapter and drops results if the adapter changes mid-run.
 - **Multi-engagement & live VPN reload** (`core/src/turboharness/engagements.py`): engagements live under the `th-engagements` volume (seeded from `./engagements/` on first run), editable from the **Scope** tab. Uploading or pasting a WireGuard/OpenVPN profile saves it with gate-readable permissions and triggers `gate` to reload the tunnel and firewall rules without restarting containers.
+- **Governed pivots** (`core/src/turboharness/pivot_gate.py`, `pivot_models.py`, `playbooks/pivot_session.py`): a segment that only a compromised host reaches is routed in as a kernel TUN (`pivot0`) that `gate` creates, with a route and an `nftables` line for the approved CIDRs only. The tunnel server (ligolo-ng) runs inside `gate` under an unprivileged uid with no effective capability, listening on the egress address for one admitted agent source; every other tool then reaches those addresses natively (`nmap` switches to connect scans by itself). A pivot is operator-only: no autonomy level, mandate or worker can start one. The CIDRs are cut to the scope and re-checked every few seconds; an exclusion removes the route and the rule together. `core` renews a short lease, so a crashed core cannot leave a tunnel open; the kill switch ends the proxy. `core` commands `gate` over a private Unix socket that `runner` does not mount. Proven live by `lab/pivot/selftest.py`.
 - **Scope policy** (`core/src/turboharness/policy/scope.py`): `target tier × action class → allow / ask / deny` with the rule that fired. Exclusions, engagement time windows, and the kill switch override everything. Requested ranges are split so only allowed targets enter a plan.
 - **Playbooks & typed tools** (`core/src/turboharness/playbooks/defs/`, `tools/`): fixed, typed request schemas act as the allowlist—no shell execution and no invented flags. Supports both `execute` (runner executes) and `render` (operator runs externally and uploads output).
 - **Coverage & Mission** (`core/src/turboharness/coverage.py`, `mission.py`): counts every completed check against scope and surfaces untested ranges, unscanned hosts, partially scanned ports, and unidentified services.
@@ -262,7 +263,8 @@ This is the newest part of CORVUS; treat it as experimental.
 | Parallel workers stay inside their slice | per-worker bearer lease bound to addresses and a tool subset; tool-call, token, and time caps counted by the harness |
 | Tool traffic leaves via the locked adapter / VPN chain only | `nftables` default-drop installed by `gate`; `runner` lacks `NET_ADMIN` and verifies route before/after every job; fails closed |
 | Targets cannot reach `runner` or `core` | `runner` listens on the internal control network only |
-| Least-privilege containers | `assistant`, `assistant-gate`, `gate`, and `runner` drop all capabilities; `gate` and `assistant-gate` add back only `NET_ADMIN`, `runner` only `NET_RAW` |
+| Least-privilege containers | `assistant`, `assistant-gate`, `gate`, and `runner` drop all capabilities; `assistant-gate` adds back only `NET_ADMIN`, `runner` only `NET_RAW`; `gate` adds `NET_ADMIN` for the rules, routes and tunnels, and `SETUID`/`SETGID` for one step: starting a pivot's tunnel server as an unprivileged uid |
+| Pivots are operator-only and CIDR-locked | a pivot never rides a level or a mandate; `gate` routes and admits the approved CIDRs only, re-reads the scope every 3 s (route and rule go together), holds a lease the core renews, and runs the tunnel server with no privilege |
 | GUI and API are not exposed to the network | `compose.yaml` publishes `core` on `127.0.0.1:8787` only |
 | Kill switch | denies all policy evaluations, tears down live relay listeners, revokes mandates & worker leases, cancels plans, and stops running tools, murders, and assistant turns |
 | No invented findings | asset must be discovered; evidence quotes verified verbatim against raw tool output; operator confirms |
@@ -273,7 +275,7 @@ This is the newest part of CORVUS; treat it as experimental.
 ## Known gaps
 
 - **VPN edge cases:** OpenVPN is proven against lab servers (`lab/vpn/selftest.sh`) and WireGuard against Ludus (`lab/goad/`), while multi-hop WireGuard chains, SAML/browser VPNs, vendor clients (AnyConnect / GlobalProtect / Check Point), and in-tunnel DNS resolution are not built yet. `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM; its egress fence is not finished, so it is lab-only (see its README).
-- **Pivoting:** reaching internal segments through a Windows jump host or vendor VPN VM is not built yet.
+- **Pivoting:** one hop, with a ligolo-ng agent the operator places and starts on the jump host by hand (the approval card shows the exact command). Not built yet: several pivots in a chain, an SSH-based tunnel for jump hosts where no file may be written, the harness uploading the agent itself, and listeners on the far side of a pivot (Responder and NTLM relay cannot work through a routed tunnel: they need to be on the victim's own segment). Vendor VPN VMs are the other open case (`vantage/hyperv/`, above).
 - **Web application surface:** no recording HTTP proxy or browser automation; internal web apps are visible only as service banners.
 - **Build reproducibility:** every base and lab image is pinned by digest, but what is installed on top is not fully locked: `apt` packages float with the distribution, Claude Code is installed from its `stable` channel, and `core`'s own Python dependencies use version ranges (no lock file).
 - **No independent audit:** the enforcement described above is tested in this repository but has not been reviewed by a third party.
@@ -302,7 +304,7 @@ CI (`.github/workflows/ci.yml`) runs the same backend tests, frontend tests, and
 core/         Python: policy, playbooks, tools, engagements, intel (KEV/EPSS), depot, API, MCP, runner, gate, assistant
 gui/          React + TypeScript + React Flow web GUI (Vitest unit tests)
 engagements/  Seed engagement folders (demo/scope.yaml); runtime edits persist in th-engagements volume
-lab/          Optional lab configs (GOAD WireGuard example, two-hop OpenVPN self-test)
+lab/          Optional lab configs (GOAD WireGuard example, two-hop OpenVPN self-test, pivot self-test with a jump host)
 operator/     Operator workspace copied into the assistant container (.mcp.json, CLAUDE.md, guard hook)
 vantage/      Experimental Hyper-V scripts for a VM that carries a vendor VPN client (lab-only)
 assets/       Logo and emblem

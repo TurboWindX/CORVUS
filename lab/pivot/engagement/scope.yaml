@@ -1,0 +1,21 @@
+# Pivot lab: the jump host is on the primary segment; the approved half of the isolated segment
+# (10.215.120.0/25) may be routed through it. The other half holds the witness and is excluded.
+# The control network is listed as in scope only so the lab can ask for a pivot into it and be
+# refused by the gate (the route collision), since a range out of scope is refused earlier.
+engagement: pivot-lab
+kind: lab
+window: {}
+# The adapter is named by its network: which of the gate's interfaces is eth0 and which eth1
+# is not fixed (both orders have been seen from one compose file).
+egress:
+  adapter: 10.215.77.0/24
+in_scope:
+  cidrs:
+    - 10.215.77.0/24
+    - 10.215.120.0/24
+    - 10.215.250.0/29
+  domains: []
+excluded:
+  cidrs:
+    - 10.215.120.128/25
+  domains: []

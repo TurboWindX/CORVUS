@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ from turboharness.gate_client import GateClientError
 from turboharness.murder import CrowLease
 from turboharness.pivot_gate import (
     PivotGateError,
+    LigoloProcess,
     PivotManager,
     PivotRuleSpec,
     check_pivot_collisions,
@@ -560,3 +564,51 @@ def test_runner_derives_unprivileged_nmap_on_pivot_and_refuses_witness_host(tmp_
     assert "-sS" in argv_pri
     assert "-e" in argv_pri and "eth1" in argv_pri
 
+
+
+# -- 6. Ending the proxy without a signal --------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX terminal: the gate runs on Linux")
+def test_stop_ends_the_proxy_through_its_terminal_and_never_blocks():
+    """The proxy runs as another uid and the gate has no CAP_KILL, so stop() sends it nothing: it
+    closes the terminal the proxy leads a session on, which hangs it up, and waits in bounded
+    time. (The first version killed and then waited without a limit; on a demoted proxy the kill
+    was refused and the gate hung with its lock held -- found by lab/pivot/selftest.py.)"""
+    import pty
+    import time as _time
+    from collections import deque
+
+    pid, fd = pty.fork()
+    if pid == 0:  # pragma: no cover - the child
+        os.execv("/bin/sh", ["/bin/sh", "-c", "exec sleep 60"])
+    proxy = object.__new__(LigoloProcess)
+    proxy.binary, proxy.pid, proxy.fd = "/bin/sh", pid, fd
+    proxy.state, proxy.problem, proxy.agent_info, proxy.log = "active", "", {}, deque(maxlen=40)
+    proxy._stop_event, proxy._thread, proxy._attached = threading.Event(), None, False
+
+    started = _time.monotonic()
+    proxy.stop()
+    assert _time.monotonic() - started < LigoloProcess.STOP_GRACE_S
+    assert proxy.pid is None and proxy.fd is None and proxy.state == "stopped"
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)  # reaped: it is gone
+
+
+def test_a_proxy_that_will_not_end_stays_on_show(tmp_path: Path):
+    """If the proxy outlived its terminal, its pid stays on the manager's list until it is gone, so
+    the gate can say so and go on working."""
+    manager = PivotManager(run_dir=tmp_path, proxy_bin="/fake/proxy", process_factory=FakeLigoloProc)
+    process = FakeLigoloProc()
+    process.pid = os.getpid()  # never this test's child: nothing can make it "end" here
+    manager._note_stubborn(process)
+    assert manager.stubborn == [os.getpid()]
+
+
+def test_a_route_into_a_pivot_that_is_not_up_says_so(tmp_path: Path):
+    from turboharness.runner import _not_up
+
+    problem = "10.220.2.10: routed through pivot0 (10.220.2.0/25), not eth1"
+    assert "whose tunnel is not up (gate: waiting agent)" in _not_up(problem, {"pivot0": "waiting_agent"})
+    assert _not_up(problem, {"pivot0": "active"}) == problem            # a live pivot: the message stands
+    assert _not_up("10.220.2.10: no route", {"pivot0": "waiting_agent"}) == "10.220.2.10: no route"

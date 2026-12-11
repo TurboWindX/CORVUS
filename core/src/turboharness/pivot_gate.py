@@ -1,11 +1,13 @@
 """Gate-side governed pivot controller (Phase 1: ligolo-ng proxy on gate-owned TUN).
 
 Security invariants enforced here (below the runner, inside `gate`):
-  1. Zero capabilities on `ligolo-proxy`: `gate` creates `pivot0` (`ip tuntap add dev pivot0 mode
-     tun user 0`), brings it UP, and manages every kernel route and `nftables` rule. `ligolo-proxy`
-     is launched after `prctl(PR_SET_NO_NEW_PRIVS, 1)` + `capset(2)` clearing all capability sets
-     (Effective=Permitted=Inheritable=0), so it cannot create interfaces, add routes, or alter
-     firewall rules — verified in Step 0 on `ligolo-ng` v0.9.3.
+  1. No privilege on `ligolo-proxy`: `gate` creates `pivot0` (`ip tuntap add dev pivot0 mode tun
+     user 65534`), brings it UP, and manages every kernel route and `nftables` rule. `ligolo-proxy`
+     runs as that unprivileged uid (so it can attach to the TUN it owns, and nothing else), after
+     `prctl(PR_SET_NO_NEW_PRIVS, 1)` with effective, permitted and inheritable capabilities cleared:
+     it cannot create interfaces, add routes, alter firewall rules, signal or trace the gate. The
+     gate itself needs `SETUID` and `SETGID` for that one step (compose.yaml). The bounding set is
+     the one thing left to it (see drop_all_caps_and_nnp). `lab/pivot/selftest.py` checks it live.
   2. No loopback control surface: `ligolo-ng.yaml` sets `web.enabled: false` and `web.enableui:
      false`, and `-laddr` binds strictly to the carrier interface's IP (never `0.0.0.0`).
   3. Source-address admission control: `egress.ruleset()` installs `chain input` admitting only
@@ -26,7 +28,6 @@ import ipaddress
 import os
 import re
 import select
-import signal
 import subprocess
 import threading
 import time
@@ -39,12 +40,24 @@ from typing import Callable
 from .policy.scope import ActionClass, ScopeEngine, Verdict
 
 MAX_PIVOTS = 1
+# The uid (and gid) the proxy runs under, and the only one that may open a pivot TUN. 65534 is
+# "nobody" in the image; it owns nothing there and belongs to no group.
+PROXY_UID = 65534
+PROXY_GID = 65534
 DEFAULT_LEASE_TTL_S = 60.0
 MIN_LEASE_TTL_S = 15.0
 MAX_LEASE_TTL_S = 300.0
 _PIVOT_PREFIX = "pivot"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+# A line of the proxy's output that says something: a logrus tag, a logrus timestamp, or an
+# agent or a tunnel being mentioned. The rest is the prompt being redrawn.
+_SAYS_SOMETHING = re.compile(r"\b(?:ERRO|WARN|INFO|DEBU|FATA|TRAC)\b\[|^\d{4}/\d\d/\d\d |Agent joined|tunnel", re.I)
 _AGENT_JOIN_RE = re.compile(r'Agent joined\.\s+id=(\S+)\s+name=(\S+)\s+remote="([^"]+)"')
+# What the proxy prints (v0.9.3) when an agent's connection ends, in either direction.
+_AGENT_GONE = ("Agent dropped", "Lost tunnel connection with agent")
+# The proxy's own configuration: no API, no Web UI, on any address.
+CONFIG = "web:\n  enabled: false\n  enableui: false\n"
 
 
 class PivotGateError(ValueError):
@@ -91,6 +104,26 @@ def drop_all_caps_and_nnp() -> None:
     if libc.capset(ctypes.byref(hdr), ctypes.byref(data)) != 0:
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err))
+    # The BOUNDING set keeps the gate's three capabilities: dropping from it needs CAP_SETPCAP,
+    # which the gate does not have. That is only a way back for a binary with file capabilities
+    # (under no-new-privs, such a binary may still grant what the bounding set holds), and the
+    # image has none; lab/pivot/selftest.py checks that it stays that way.
+
+
+def become_proxy_user() -> None:
+    """In a freshly forked child: give up every group and become the proxy's uid.
+
+    Needs CAP_SETUID and CAP_SETGID in the gate, which is the only reason it has them. A process
+    that is root without them cannot change uid at all, so this is refused loudly, not skipped.
+    """
+    try:
+        os.setgroups([])
+        os.setgid(PROXY_GID)
+        os.setuid(PROXY_UID)
+    except OSError as exc:
+        raise PivotGateError(
+            f"could not start the proxy as uid {PROXY_UID}: {exc}. The gate needs SETUID and SETGID"
+        ) from exc
 
 
 def _default_run(*argv: str, stdin: str | None = None) -> tuple[int, str, str]:
@@ -223,7 +256,7 @@ class GateCert:
         with self._lock:
             if self._fingerprint and self.cert_path.is_file() and self.key_path.is_file():
                 return self.cert_path, self.key_path, self._fingerprint
-            self.cert_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.cert_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
             code, _, err = self._run(
                 "openssl", "req", "-x509", "-newkey", "rsa:2048",
                 "-keyout", str(self.key_path), "-out", str(self.cert_path),
@@ -231,8 +264,12 @@ class GateCert:
             )
             if code != 0:
                 raise PivotGateError(f"failed to generate gate TLS certificate: {err.strip()[:200]}")
+            # Readable by the proxy's uid, which is not the gate's: the key is a seven-day
+            # certificate for this one tunnel, and the directory is inside the gate's own
+            # container, where the gate and the proxy are the only processes.
             with contextlib.suppress(OSError):
-                os.chmod(self.key_path, 0o600)
+                os.chmod(self.cert_dir, 0o755)
+                os.chmod(self.key_path, 0o644)
                 os.chmod(self.cert_path, 0o644)
             code, out, err = self._run(
                 "openssl", "x509", "-in", str(self.cert_path), "-noout", "-fingerprint", "-sha256"
@@ -273,6 +310,7 @@ class LigoloProcess:
         self.pid: int | None = None
         self.fd: int | None = None
         self.state: str = "starting"  # starting | waiting_agent | active | lost | stopped
+        self.problem: str = ""        # set when the proxy would not end (see stop)
         self.agent_info: dict = {}
         self.log: deque[str] = deque(maxlen=40)
         self._stop_event = threading.Event()
@@ -284,9 +322,13 @@ class LigoloProcess:
             raise PivotGateError(f"ligolo-ng proxy binary not found at {self.binary}")
         import pty  # POSIX only (gate runs in Linux container)
 
-        self.work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # The proxy rewrites its configuration file when it starts (viper saves what it read), so
+        # the file is made by the unprivileged child, which is then its owner. The gate (root,
+        # without CAP_CHOWN) can only hand over a directory others may write in; it is inside the
+        # gate's own container and nothing else runs there.
+        self.work_dir.mkdir(mode=0o777, parents=True, exist_ok=True)
+        os.chmod(self.work_dir, 0o777)
         cfg_path = self.work_dir / "ligolo-ng.yaml"
-        cfg_path.write_text("web:\n  enabled: false\n  enableui: false\n", encoding="utf-8")
         host = f"[{self.listen_addr}]" if ":" in self.listen_addr else self.listen_addr
         argv = [
             self.binary,
@@ -295,12 +337,15 @@ class LigoloProcess:
             "-certfile", str(self.cert_path),
             "-keyfile", str(self.key_path),
             "-laddr", f"{host}:{int(self.listen_port)}",
+            "-history", "",
         ]
         pid, fd = pty.fork()
         if pid == 0:
             try:
-                os.chdir(str(self.work_dir))
+                become_proxy_user()
                 drop_all_caps_and_nnp()
+                cfg_path.write_text(CONFIG, encoding="utf-8")
+                os.chdir(str(self.work_dir))
                 os.execv(self.binary, argv)
             except BaseException as exc:  # pragma: no cover - child exec path
                 os.write(2, f"ligolo-proxy exec failed: {exc}\n".encode("utf-8", errors="replace"))
@@ -312,18 +357,32 @@ class LigoloProcess:
         self._thread.start()
 
     def _send_attach(self) -> None:
-        """Select the joined session and start tunneling on the pre-created TUN interface."""
-        if self.fd is None or self._stop_event.is_set():
-            return
-        try:
-            time.sleep(0.4)
-            os.write(self.fd, b"session\n")
-            time.sleep(0.35)
-            os.write(self.fd, b"\n")
-            time.sleep(0.35)
-            os.write(self.fd, f"tunnel_start --tun {self.tun_name}\n".encode("ascii"))
-        except OSError:
-            pass
+        """Select the joined session and start tunneling on the pre-created TUN interface.
+
+        The proxy has no control socket: its own command line is the only way in, so the commands
+        are typed on the PTY the gate holds. It is tried again until the proxy says the tunnel
+        started, since the agent list is drawn a moment after the join is logged.
+        """
+        for attempt in range(6):
+            if self.fd is None or self._stop_event.is_set() or self.state in ("active", "lost"):
+                return
+            try:
+                os.write(self.fd, b"session\n")
+                time.sleep(0.8)
+                os.write(self.fd, b"\n")  # the first agent in the list is the only one admitted
+                time.sleep(0.8)
+                os.write(self.fd, f"tunnel_start --tun {self.tun_name}\n".encode("ascii"))
+            except OSError:
+                return
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and self.state == "waiting_agent":
+                if self._stop_event.is_set():
+                    return
+                time.sleep(0.2)
+            if self.state == "active":
+                return
+            time.sleep(1.0)
+        self.log.append("[gate] the proxy did not start the tunnel on the agent's session")
 
     def _watch(self) -> None:
         buf = ""
@@ -351,11 +410,13 @@ class LigoloProcess:
                 break
             if not raw:
                 break
-            text = _ANSI_RE.sub("", raw.decode("utf-8", errors="replace"))
+            text = _CONTROL_RE.sub("", _ANSI_RE.sub("", raw.decode("utf-8", errors="replace")))
             buf = (buf + text)[-8192:]
             for line in text.splitlines():
                 clean = line.strip()
-                if not clean or clean.startswith(("ligolo-ng", "[Agent")):
+                # the proxy's command line redraws its prompt with backspaces and arrows: keep
+                # what it logged (a line with a time or a level tag, or about an agent), not that
+                if not clean or not _SAYS_SOMETHING.search(clean):
                     continue
                 self.log.append(clean[:240])
                 match = _AGENT_JOIN_RE.search(clean)
@@ -370,38 +431,61 @@ class LigoloProcess:
                     threading.Thread(target=self._send_attach, daemon=True).start()
                 elif "Starting tunnel to" in clean and self.state != "stopped":
                     self.state = "active"
-                elif ("Agent disconnected" in clean or "Connection lost" in clean) and self.state == "active":
+                elif any(mark in clean for mark in _AGENT_GONE) and self.state == "active":
                     self.state = "lost"
                     self.log.append("[gate] agent disconnected")
         if self.state in ("waiting_agent", "active") and not self._stop_event.is_set():
             self.state = "lost"
+        # the watcher owns the terminal: closing it is what ends the proxy (see stop)
+        self._close_terminal()
+
+    def _close_terminal(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def alive(self) -> bool:
-        if self.pid is None:
+        pid = self.pid
+        if pid is None:
             return False
         try:
-            wpid, _ = os.waitpid(self.pid, os.WNOHANG)
-            if wpid == self.pid:
-                self.pid = None
-                return False
-            return True
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
+            wpid = pid  # already reaped, by stop() or by the watcher
+        if wpid == pid:
             self.pid = None
             return False
+        return True
+
+    STOP_GRACE_S = 5.0
 
     def stop(self) -> None:
+        """End the proxy, and wait in bounded time for it to be gone.
+
+        The proxy runs under another uid and the gate has no CAP_KILL, so the gate cannot signal
+        it: `kill` would be refused, and a wait after that would never return (that hung the gate
+        until it was found in the lab). What the gate does hold is the proxy's terminal: closing
+        it hangs up the session the proxy leads, and a process that does not catch SIGHUP ends.
+        If it has not ended after STOP_GRACE_S, its pid is kept and said, and the gate goes on.
+        """
         self._stop_event.set()
         self.state = "stopped"
-        if self.pid is not None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                os.kill(self.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-            with contextlib.suppress(ChildProcessError, OSError):
-                os.waitpid(self.pid, 0)
-            self.pid = None
-        if self.fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(self.fd)
-            self.fd = None
+        watcher = self._thread
+        if watcher is None or not watcher.is_alive():  # nobody else is about to close the terminal
+            self._close_terminal()
+        pid = self.pid
+        if pid is None:
+            return
+        deadline = time.monotonic() + self.STOP_GRACE_S
+        while True:
+            if not self.alive():
+                return
+            if time.monotonic() >= deadline:
+                self.log.append(f"[gate] the proxy (pid {pid}) did not exit within {int(self.STOP_GRACE_S)} s")
+                self.problem = f"the proxy (pid {pid}) did not exit"
+                return
+            time.sleep(0.05)
 
 
 @dataclass
@@ -413,6 +497,10 @@ class LivePivot:
     listen_addr: str
     listen_port: int
     fingerprint: str
+    # What the core asked for at start (already what its scope allowed then). The current CIDRs
+    # are recomputed from this on every refresh against the current scope file, so an exclusion
+    # that is lifted again restores the route with it.
+    requested_cidrs: list[str]
     cidrs: list[str]
     excluded_cidrs: list[str]
     lease_expires: float
@@ -440,7 +528,24 @@ class PivotManager:
         self._clock = clock
         self.cert = GateCert(run_dir / "pivot-cert", run_fn=run_fn)
         self._pivots: dict[str, LivePivot] = {}
+        # proxies that were told to end and did not: their pids stay on show until they are gone
+        self.stubborn: list[int] = []
         self._lock = threading.RLock()
+
+    def _note_stubborn(self, process: LigoloProcess | None) -> None:
+        pid = getattr(process, "pid", None)
+        if pid is not None:
+            self.stubborn.append(pid)
+
+    def _forget_dead(self) -> None:
+        """Drop the stubborn proxies that have ended since."""
+        for pid in list(self.stubborn):
+            try:
+                gone, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                gone = pid
+            if gone == pid:
+                self.stubborn.remove(pid)
 
     def _allocate_interface(self) -> str:
         used = {p.interface for p in self._pivots.values()}
@@ -452,7 +557,7 @@ class PivotManager:
 
     def _create_tun_and_routes(self, interface: str, cidrs: list[str]) -> None:
         self._run("ip", "link", "del", interface)  # clean any stale interface with the same name
-        code, _, err = self._run("ip", "tuntap", "add", "dev", interface, "mode", "tun", "user", "0")
+        code, _, err = self._run("ip", "tuntap", "add", "dev", interface, "mode", "tun", "user", str(PROXY_UID))
         if code != 0:
             raise PivotGateError(f"failed to create TUN {interface}: {err.strip()[:200]}")
         code, _, err = self._run("ip", "link", "set", interface, "up")
@@ -530,6 +635,7 @@ class PivotManager:
                 listen_addr=listen_addr,
                 listen_port=int(listen_port),
                 fingerprint=fingerprint,
+                requested_cidrs=list(allowed),
                 cidrs=allowed,
                 excluded_cidrs=excluded,
                 lease_expires=self._clock() + ttl,
@@ -577,9 +683,11 @@ class PivotManager:
                 return {"id": pivot_id, "stopped": False}
             if live.process is not None:
                 live.process.stop()
+                self._note_stubborn(live.process)
             self._teardown_tun(live.interface, live.cidrs)
             live.state = "stopped"
-            return {"id": pivot_id, "stopped": True, "interface": live.interface}
+            return {"id": pivot_id, "stopped": True, "interface": live.interface,
+                    "problem": getattr(live.process, "problem", "") if live.process else ""}
 
     def stop_all(self) -> dict:
         with self._lock:
@@ -597,6 +705,7 @@ class PivotManager:
         now = self._clock()
         iface_names = {i.get("ifname") for i in interfaces}
         with self._lock:
+            self._forget_dead()
             for pid, live in list(self._pivots.items()):
                 # 1. Lease expired -> fail closed and remove everything.
                 if now > live.lease_expires:
@@ -629,13 +738,17 @@ class PivotManager:
                     continue
 
                 # 4. Re-check scope.yaml: if a CIDR became excluded, remove BOTH route AND rule!
+                #    (and add a route back for one that is allowed again: the route and the rule
+                #    are always rebuilt from what was asked for, under the scope as it is now).
+                #    A scope file that cannot be read right now carries nothing until it can: the
+                #    pivot stays up, waiting, with no route and no rule.
                 if scope is None:
-                    live.problem = "scope.yaml unreadable; pivot stopped"
-                    self.stop_pivot(pid)
-                    changed = True
-                    continue
-                new_allowed, new_excluded = filter_scope_cidrs(live.cidrs, scope)
-                if new_allowed != live.cidrs:
+                    new_allowed, new_excluded, unreadable = [], [], True
+                else:
+                    new_allowed, new_excluded = filter_scope_cidrs(live.requested_cidrs, scope)
+                    unreadable = False
+                was_unreadable = live.problem.startswith("scope.yaml unreadable")
+                if new_allowed != live.cidrs or unreadable != was_unreadable:
                     old_set = set(live.cidrs)
                     new_set = set(new_allowed)
                     for removed in sorted(old_set - new_set):
@@ -644,8 +757,9 @@ class PivotManager:
                         self._run("ip", "route", "replace", added, "dev", live.interface)
                     live.cidrs = new_allowed
                     live.excluded_cidrs = sorted(set(live.excluded_cidrs) | set(new_excluded))
+                    live.problem = "scope.yaml unreadable; nothing is routed until it can be read" if unreadable else ""
                     changed = True
-                    if not live.cidrs:
+                    if not live.cidrs and not unreadable:
                         live.problem = "all routed CIDRs are now excluded by scope.yaml"
                         self.stop_pivot(pid)
                         continue

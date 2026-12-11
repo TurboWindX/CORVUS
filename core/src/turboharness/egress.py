@@ -992,6 +992,8 @@ class Gate:
                 "listen_addr": listen_addr or "",
                 "fingerprint": self.pivots.cert.fingerprint,
                 "pivots": self.pivots.views(interfaces),
+                # proxies told to end that have not: the operator is told, the gate keeps working
+                "proxies_that_did_not_exit": list(self.pivots.stubborn),
             }
 
     def start_pivot(

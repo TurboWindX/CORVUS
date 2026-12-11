@@ -112,7 +112,9 @@ services:
       - th-engagements:/engagements:ro
       - th-gate-ctl:/run/corvus-gate
     cap_drop: [ALL]
-    cap_add: [NET_ADMIN]
+    # NET_ADMIN: the rules, the routes, the TUN. SETUID and SETGID for one thing only: the
+    # tunnel proxy of a pivot is started under the unprivileged uid that owns its TUN, never root.
+    cap_add: [NET_ADMIN, SETUID, SETGID]
     devices: ["/dev/net/tun"]
     networks:
       control: { ipv4_address: 10.213.250.3 }

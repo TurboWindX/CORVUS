@@ -282,10 +282,11 @@ RUN printf '8846f7eaee8fb117ad06bdd830b7586c\n' > /tmp/th-hash \
          test -f "/usr/share/hashcat/rules/$rule.rule" || { echo "hashcat rules missing: $rule" >&2; exit 1; }; \
        done
 
-# ligolo-ng proxy (nicocha30/ligolo-ng v0.9.3): kernel TUN pivot server run inside `gate` with
-# zero capabilities (capset=0, PR_SET_NO_NEW_PRIVS=1) on a gate-created TUN (`pivot0`), with
-# web.enabled=false and `-laddr` bound strictly to the carrier IP. Pinned by SHA-256 digest;
-# build-time check prints its version only.
+# ligolo-ng proxy (nicocha30/ligolo-ng v0.9.3): the tunnel server of a governed pivot, run inside
+# `gate` as an unprivileged uid with no effective capability (tools: pivot_gate.py) on a TUN the
+# gate made (`pivot0`), with web.enabled=false and `-laddr` bound strictly to the egress address.
+# Pinned by SHA-256 digest; the build-time check prints its version only. The agent that calls it
+# is NOT in this image: the operator places it on the jump host (DISCUSSION_PIVOTING.md).
 ADD --checksum=sha256:751ba2694dc001ad4c3ea5fba8445cb5c5cc54638f592cf7d073d6aefa8a2a9a \
     https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.3/ligolo-ng_proxy_0.9.3_linux_amd64.tar.gz /tmp/ligolo-proxy.tar.gz
 RUN mkdir -p /tmp/ligolo-extract \

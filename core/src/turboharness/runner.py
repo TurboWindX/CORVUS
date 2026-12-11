@@ -299,6 +299,16 @@ def _shred(workdir: Path) -> None:
     shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _not_up(problem: str, pivot_states: dict) -> str:
+    """`routed through pivot0 (…), not eth0`, for a pivot the gate says is not carrying traffic,
+    becomes a statement about the pivot: the operator reads why, not where."""
+    found = re.search(r"^(?P<target>\S+): routed through (?P<dev>pivot\S*) \(", problem)
+    if found and pivot_states.get(found.group("dev"), "active") != "active":
+        state = str(pivot_states[found.group("dev")]).replace("_", " ")
+        return f"{found.group('target')}: routed through {found.group('dev')}, whose tunnel is not up (gate: {state})"
+    return problem
+
+
 def create_runner_app(settings: Settings | None = None, gate=None, routes=None) -> FastAPI:
     """gate / routes: async callables that replace the real lookups in tests."""
     settings = settings or Settings.from_env()
@@ -2367,6 +2377,10 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         }
         wrong, matched = classify_target_routes(targets, await routes(), interface, pivot_adapters=pivot_adapters)
         if wrong:
+            # a route into a pivot that is not up yet (or any more) says so, instead of reading
+            # like a leak through a foreign adapter
+            states = {p.get("interface"): p.get("state") for p in (egress.get("pivots") or []) if p.get("interface")}
+            wrong = [_not_up(problem, states) for problem in wrong]
             more = f" (and {len(wrong) - 5} more)" if len(wrong) > 5 else ""
             raise HTTPException(409, f"egress lock: {'; '.join(wrong[:5])}{more}. Nothing was sent.")
         return {**egress, "_matched_interfaces": sorted(matched)}

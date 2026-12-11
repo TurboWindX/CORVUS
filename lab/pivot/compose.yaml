@@ -1,0 +1,124 @@
+# Governed pivot lab. Proves the Phase 1 tunnel with a real ligolo-ng proxy and agent:
+#
+#   gate/runner --(lab)--> jump [10.215.77.20] --(inner)--> target 10.215.120.10
+#                                                      \-> witness 10.215.120.200 (reachable from
+#                                                           the jump host, outside the approved CIDRs)
+#
+# The gate runs the ligolo-ng proxy without capabilities on a TUN it made itself (pivot0), routes
+# only the approved CIDRs into it, and admits one agent source address. The runner scans through
+# pivot0 with nmap's --unprivileged. A second agent (decoy, 10.215.77.21) must never get in.
+#
+#   docker compose -f lab/pivot/compose.yaml build gate
+#   docker build -f lab/pivot/Dockerfile -t th-pivotlab-jump .
+#   python lab/pivot/selftest.py          (std-lib only; brings the lab up and tears it down)
+#
+# GUI of this lab: http://127.0.0.1:8798
+
+name: th-pivotlab
+
+x-tools: &tools
+  image: th-pivotlab-tools
+  build: { context: ../.., dockerfile: core/Dockerfile, target: runner }
+
+services:
+  core:
+    build: { context: ../.., dockerfile: core/Dockerfile, target: core }
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_RUNNER_URL: http://10.215.250.3:8790
+      TH_CONTROL_NET: 10.215.250.0/29
+      TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
+    volumes: ["./engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate"]
+    ports: ["127.0.0.1:8798:8787"]
+    networks:
+      edge: {}
+      control: { ipv4_address: 10.215.250.2 }
+    depends_on: [runner]
+
+  gate:
+    <<: *tools
+    command: ["python", "-m", "turboharness", "gate"]
+    environment: { TH_ENGAGEMENT_DIR: /engagement, TH_CONTROL_NET: 10.215.250.0/29, TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock }
+    volumes: ["./engagement:/engagement:ro", "gate-ctl:/run/corvus-gate"]
+    cap_drop: [ALL]
+    # NET_ADMIN: the rules, the routes, the TUN. SETUID and SETGID for one thing only: the proxy
+    # is started under the unprivileged uid that owns the TUN, never as root.
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    devices: ["/dev/net/tun"]
+    networks:
+      control: { ipv4_address: 10.215.250.3 }
+      lab: { ipv4_address: 10.215.77.2 }
+    healthcheck:
+      test: ["CMD", "python", "-m", "turboharness", "gate-check"]
+      interval: 3s
+      timeout: 4s
+      retries: 5
+      start_period: 10s
+
+  runner:
+    <<: *tools
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_RUNNER_BIND: 10.215.250.3
+      TH_EGRESS_GATE: http://127.0.0.1:8791
+    volumes: ["./engagement:/engagement:ro", ".:/lab:ro"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    network_mode: service:gate
+    depends_on:
+      gate: { condition: service_healthy, restart: true }
+
+  # A host on the client segment that also sits on an isolated segment: the jump host. Its
+  # agent (started by the self-test) calls the proxy on the gate's lab address.
+  jump:
+    image: th-pivotlab-jump
+    volumes: [".:/lab:ro"]
+    networks:
+      lab: { ipv4_address: 10.215.77.20 }
+      inner: { ipv4_address: 10.215.120.254 }  # .1 is the bridge's own gateway address
+
+  # Another host on the client segment running the same agent: its address is not the admitted
+  # one, so the gate drops it before the proxy ever sees it.
+  decoy:
+    image: th-pivotlab-jump
+    volumes: [".:/lab:ro"]
+    networks:
+      lab: { ipv4_address: 10.215.77.21 }
+
+  # A host on the primary segment, to show the first adapter still works after all of this.
+  lab-web:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    networks: { lab: { ipv4_address: 10.215.77.10 } }
+
+  target:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    networks: { inner: { ipv4_address: 10.215.120.10 } }
+
+  # Alive with every port closed: a host discovery must still say "up" for it.
+  idle:
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    command: ["sleep", "infinity"]
+    networks: { inner: { ipv4_address: 10.215.120.11 } }
+
+  # Reachable from the jump host, in the half of the segment the scope excludes.
+  witness:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    networks: { inner: { ipv4_address: 10.215.120.200 } }
+
+volumes:
+  data: {}
+  gate-ctl: {}
+
+networks:
+  edge: {}
+  control:
+    internal: true
+    ipam: { config: [{ subnet: 10.215.250.0/29 }] }
+  # Stand-in for the client segment the engagement's VPN reaches.
+  lab:
+    internal: true
+    ipam: { config: [{ subnet: 10.215.77.0/24 }] }
+  # The segment only the jump host reaches: the gate has no interface here.
+  inner:
+    internal: true
+    ipam: { config: [{ subnet: 10.215.120.0/24 }] }
