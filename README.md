@@ -6,6 +6,16 @@
 
 CORVUS pairs a governed `core` API/MCP server, an egress-locked `gate` + `runner` pair, an isolated `assistant` container (supporting Claude subscriptions via browser OAuth, API providers, and local LLMs), and a React web GUI with live topology graphing, in-GUI scope & VPN chain management, coverage tracking, CISA KEV / FIRST EPSS advisory triage, evidence-bound findings, an encrypted loot depot, and a hash-chained audit log.
 
+## Why CORVUS
+
+Most agentic pentest frameworks give an LLM a shell and rely on prompt instructions to stay safe. That works on a throwaway CTF box, but breaks down on real engagements with Rules of Engagement, VPN tunnels, and clients who expect verifiable proof. CORVUS enforces the boundaries in code:
+
+- **Fail-closed egress & VPN lock (`gate` + `runner`):** `gate` owns `nftables` (default-drop) and WireGuard/OpenVPN chains; `runner` executes tools with zero `NET_ADMIN` and verifies routing before and after every job. If a tunnel drops, traffic dies instead of leaking onto your LAN or out-of-scope subnets.
+- **No shell, no invented flags:** The assistant runs with `--tools ""` (no bash, file-write, or web tools) and can only propose typed MCP plans validated against strict allowlists. Untrusted target banners arrive inside per-response `<<data:ID>>` nonce markers to defend against prompt injection.
+- **Human-in-the-loop by default, bounded autonomy when opted in (L0–L3):** Every plan requires operator-passphrase approval unless covered by a signed mandate (bounded by targets, playbooks, pace, budget, and expiry), backed by an instant kill switch.
+- **Zero hallucinated findings & honest coverage:** Findings are refused unless every evidence quote matches verbatim in a completed step's raw output on a discovered asset. Coverage gaps, left-open changes, and CISA KEV / FIRST EPSS advisory matches (`Exact version` vs. `Product only · verify patch`) are computed deterministically and logged in a hash-chained `evidence.jsonl`.
+- **Engagement-grade secret hygiene & LLM freedom:** Credentials in the Depot are AES-256-GCM encrypted at rest and never logged; provider keys are write-only; and CORVUS supports 9 LLM routes (Claude OAuth, Claude API, AWS Bedrock, GLM, Gemini, OpenRouter, Ollama, LM Studio) plus offline KEV bundle import for air-gapped networks.
+
 ## Quick start
 
 Requires Docker (Docker Desktop on Windows, or Docker Engine on Linux).
