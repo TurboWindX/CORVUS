@@ -16,7 +16,7 @@ from .engagements import EngagementError, EngagementManager, seed_engagements_di
 from .evidence.log import EvidenceLog
 from .exploration import build_exploration_graph, exploration_digest
 from .findings import FindingService
-from .gate_client import GateClient, UnixGateClient
+from .gate_client import GateClient, PivotSshClient, UnixGateClient, UnixPivotSshClient
 from .intel import IntelCache, IntelService
 from .knowledge import default_pack
 from .models import FindingStatus, StepStatus
@@ -72,12 +72,15 @@ def computers_vs_scope(directory, store, scope, where) -> dict:
 
 
 class Harness:
-    def __init__(self, settings: Settings, runner: Runner | None = None, gate: GateClient | None = None) -> None:
+    def __init__(self, settings: Settings, runner: Runner | None = None, gate: GateClient | None = None,
+                 pivot_ssh: PivotSshClient | None = None) -> None:
         self.settings = settings
         self.manager = EngagementManager(settings)
         self.auth = OperatorAuth(settings.data_dir / "operator.auth")
         self.runner: Runner = runner or HttpRunner(settings.runner_url)
         self.gate: GateClient = gate or UnixGateClient(settings.gate_ctl_sock)
+        # the other end of an `ssh_tun` pivot: the pivot-ssh container, over its own private socket
+        self.pivot_ssh: PivotSshClient = pivot_ssh or UnixPivotSshClient(settings.pivot_ctl_sock)
         self.knowledge = default_pack()
         self.intel_cache = IntelCache(settings.data_dir / "intel")
         active_dir = seed_engagements_dir(settings)

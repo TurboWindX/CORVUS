@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import struct
 import sys
 import threading
 from pathlib import Path
@@ -25,6 +27,8 @@ from turboharness.pivot_gate import (
     filter_scope_cidrs,
 )
 from turboharness.pivot_models import PivotSession, PivotStatus, render_agent_commands
+from turboharness.pivot_ssh import HostKey, KeyscanRequest, StartBody, fingerprint, keyscan_argv, parse_keyscan
+from pydantic import ValidationError
 from turboharness.playbooks import pivot_session
 from turboharness.policy.scope import ActionClass, ScopeEngine, load_scope
 from turboharness.runner import create_runner_app
@@ -64,6 +68,18 @@ class FakeGateClient:
         self.live: dict[str, dict] = {}
         self.renews: list[str] = []
         self.stop_all_calls = 0
+        self.starts: list[dict] = []
+        self.reports: list[tuple[str, str]] = []
+
+    async def report_state(self, pivot_id: str, state: str) -> dict:
+        if pivot_id not in self.live:
+            raise GateClientError(f"unknown pivot: {pivot_id}")
+        self.reports.append((pivot_id, state))
+        if state == "lost":
+            self.live.pop(pivot_id, None)
+            return {"id": pivot_id, "state": "lost"}
+        self.live[pivot_id]["state"] = "active"
+        return self.live[pivot_id]
 
     async def info(self) -> dict:
         return {
@@ -85,9 +101,11 @@ class FakeGateClient:
         listen_port: int = 11601,
         lease_ttl_s: float = 60.0,
         carrier: str | None = None,
+        transport: str = "ligolo",
     ) -> dict:
         if len(self.live) >= 1:
             raise GateClientError("maximum active pivots (1) reached")
+        self.starts.append({"id": pivot_id, "transport": transport})
         rec = {
             "id": pivot_id,
             "interface": "pivot0",
@@ -100,6 +118,8 @@ class FakeGateClient:
             "excluded_cidrs": [],
             "state": "waiting_agent",
             "agent_info": {},
+            "transport": transport,
+            "socks_port": 10800 if transport == "ssh" else None,
         }
         self.live[pivot_id] = rec
         return rec
@@ -612,3 +632,547 @@ def test_a_route_into_a_pivot_that_is_not_up_says_so(tmp_path: Path):
     assert "whose tunnel is not up (gate: waiting agent)" in _not_up(problem, {"pivot0": "waiting_agent"})
     assert _not_up(problem, {"pivot0": "active"}) == problem            # a live pivot: the message stands
     assert _not_up("10.220.2.10: no route", {"pivot0": "waiting_agent"}) == "10.220.2.10: no route"
+
+
+# -- 7. the ssh transport --------------------------------------------------------------------------------
+
+KEY = "AAAAC3NzaC1lZDI1NTE5AAAAIJ19i2EUkVoGR9gIlptspIpWP6raVfT6uYFzLCruvWmw"  # ssh-keygen -t ed25519, 2026-12-12
+FP = "SHA256:96z78iVQ2Amw1c1IO9Mk/dgbcCIDqY2MWbVdc5LEt1I"                    # what `ssh-keygen -lf` printed for it
+PASSWORD = "Jump-P@ss-9"
+
+
+class FakePivotSsh:
+    """The pivot-ssh service for the core's tests: tunnels it is told to carry."""
+
+    def __init__(self) -> None:
+        self.tunnels: dict[str, dict] = {}
+        self.started: list[dict] = []
+        self.stopped: list[str] = []
+        self.fail_with = ""
+
+    async def start(self, **body) -> dict:
+        if self.fail_with:
+            raise GateClientError(self.fail_with)
+        self.started.append(body)
+        self.tunnels[body["pivot_id"]] = {"id": body["pivot_id"], "state": "connected", "method": "publickey" if body.get("key") else "password",
+                                          "user": body["user"], "problem": "", "log": []}
+        return self.tunnels[body["pivot_id"]]
+
+    async def list_tunnels(self) -> list[dict]:
+        return list(self.tunnels.values())
+
+    async def stop(self, pivot_id: str) -> dict:
+        self.stopped.append(pivot_id)
+        self.tunnels.pop(pivot_id, None)
+        return {"id": pivot_id, "stopped": True}
+
+    async def stop_all(self) -> dict:
+        for pivot_id in list(self.tunnels):
+            await self.stop(pivot_id)
+        return {"stopped": True}
+
+
+def _ssh_harness(tmp_path: Path, runner) -> tuple[Harness, FakeGateClient, FakePivotSsh]:
+    harness, gate = _make_harness(tmp_path)
+    harness.runner = runner
+    harness.pivot_ssh = FakePivotSsh()
+    harness.settings = harness.settings.model_copy(update={"pivot_ctl_sock": "/run/corvus-pivot/ctl.sock"})
+    return harness, gate, harness.pivot_ssh
+
+
+def _sign_in(c) -> dict:
+    setup_tok = c.app.state.harness.auth.setup_token
+    assert c.post("/api/setup", json={"setup_token": setup_tok, "passphrase": "corvus-pivot-test-pass"}).status_code == 200
+    login = c.post("/api/login", json={"passphrase": "corvus-pivot-test-pass"})
+    return {"X-Operator-Token": login.json()["token"]}
+
+
+def test_the_host_key_scan_is_read_as_ssh_keyscan_writes_it():
+    # the line ssh-keyscan prints: `<host> <type> <key>`, comments first, a [host]:port for a non-22 port
+    text = f"# 10.213.77.20:22 SSH-2.0-OpenSSH_9.2\n10.213.77.20 ssh-ed25519 {KEY}\n10.213.77.20 ssh-rsa AAAAB3NzaC1yc2Ebad\n"
+    (found,) = parse_keyscan(text, "10.213.77.20")
+    assert found == {"type": "ssh-ed25519", "key": KEY, "fingerprint": FP}
+    assert found["fingerprint"] == fingerprint("ssh-ed25519", KEY) == FP  # pinned against ssh-keygen -lf
+    assert parse_keyscan(f"[10.213.77.20]:2222 ssh-ed25519 {KEY}", "10.213.77.20", 22) == []
+    assert parse_keyscan(f"[10.213.77.20]:2222 ssh-ed25519 {KEY}", "10.213.77.20", 2222)[0]["key"] == KEY
+    assert parse_keyscan("10.213.77.20 ssh-ed25519 not!base64", "10.213.77.20") == []
+    assert keyscan_argv(KeyscanRequest(host="10.213.77.20 ", port=2222)) == [
+        "ssh-keyscan", "-T", "5", "-p", "2222", "-t", "ed25519,ecdsa,rsa", "10.213.77.20"]
+
+
+def test_the_tunnel_request_refuses_what_it_must():
+    good = dict(pivot_id="pivot-1", interface="pivot0", socks_port=10800, host="10.213.77.20", user="jdoe",
+                password=PASSWORD, host_key={"type": "ssh-ed25519", "key": KEY})
+    assert StartBody(**good).host_key.fingerprint() == FP
+    key_login = StartBody(**{**good, "password": None, "key": "-----BEGIN OPENSSH PRIVATE KEY-----\n"})
+    assert key_login.method if hasattr(key_login, "method") else key_login.key.startswith("-----")  # a key is a login too
+    for change in ({"password": None},
+                   {"interface": "tun0"}, {"host": "ws01.corp.example"}, {"host_key": {"type": "ssh-ed25519", "key": "AAAA"}},
+                   {"host_key": {"type": "ssh-dss", "key": KEY}}, {"user": "-oProxyCommand=x"}, {"password": ""}):
+        with pytest.raises(ValidationError):
+            StartBody(**{**good, **change})
+    with pytest.raises(ValidationError):
+        HostKey(type="ssh-ed25519", key=KEY + "!")  # not base64
+
+
+def test_the_rules_of_an_ssh_pivot_close_the_socks_port_to_every_other_uid():
+    ssh = PivotRuleSpec(interface="pivot0", carrier="eth1", agent_addr="10.213.77.20", listen_port=0,
+                        cidrs=("10.220.2.0/25",), transport="ssh", socks_port=10800)
+    text = ruleset("eth1", "10.213.250.0/29", "10.213.77.0/24", (), (), [ssh])
+    lines = [line.strip() for line in text.splitlines()]
+    # before the line that takes loopback for everyone, and before the one that takes the adapter
+    at = {line: n for n, line in enumerate(lines)}
+    assert at['oifname "lo" tcp dport 10800 meta skuid 65533 accept'] < at['oifname "lo" tcp dport 10800 drop'] < at['oifname "lo" accept']
+    assert at['oifname "eth1" meta skuid 65533 ip daddr != 10.213.77.20 drop'] < at['oifname "eth1" ip saddr 10.213.77.0/24 accept']
+    assert 'oifname "pivot0" ip daddr 10.220.2.0/25 accept' in lines
+    assert "chain input" not in text  # nothing calls in: the harness dials the jump host
+    assert lines.index('counter name blocked drop') > at['oifname "eth1" meta skuid 65533 ip daddr != 10.213.77.20 drop']
+
+
+def test_the_gate_makes_an_ssh_pivots_tun_and_starts_nothing(tmp_path: Path):
+    cmds: list[tuple[str, ...]] = []
+
+    def fake_run(*argv: str, stdin: str | None = None):
+        cmds.append(argv)
+        return 0, "", ""
+
+    procs: list[FakeLigoloProc] = []
+    mgr = PivotManager(run_dir=tmp_path, proxy_bin="/fake/proxy", run_fn=fake_run, process_factory=lambda **kw: procs.append(FakeLigoloProc(**kw)) or procs[-1])
+    scope = ScopeEngine(load_scope(_scope_file(tmp_path)))
+    interfaces = [{"ifname": "eth1", "addr_info": [{"family": "inet", "scope": "global", "local": "10.213.77.2", "prefixlen": 24}]}]
+    view = mgr.start_pivot(pivot_id="pivot-1", agent_addr="10.213.77.20", cidrs=["10.220.2.0/24"], carrier="eth1", listen_port=0,
+                           transport="ssh", scope=scope, interfaces=interfaces, control_net="10.213.250.0/29")
+    assert view["transport"] == "ssh" and view["socks_port"] == 10800 and view["state"] == "waiting_agent"
+    assert procs == []  # no proxy: the tunnel is carried elsewhere
+    # the TUN is the pivot-ssh uid's, plain (no vnet_hdr: pivot-tun reads it itself), with a large MTU and an address
+    assert ("ip", "tuntap", "add", "dev", "pivot0", "mode", "tun", "user", "65533") in cmds
+    assert ("ip", "link", "set", "pivot0", "mtu", "60000") in cmds
+    assert ("ip", "addr", "add", "198.18.0.1/30", "dev", "pivot0") in cmds
+    assert any(cmd[:3] == ("ip", "route", "replace") and cmd[-2:] == ("dev", "pivot0") for cmd in cmds)
+    assert all("10.220.2.99" not in " ".join(cmd) or len(cmd[3].split(".")) == 4 and cmd[3].endswith("/32") is False for cmd in cmds if cmd[:3] == ("ip", "route", "replace"))
+    # until the core reports the login, a job into it is refused; then it is active; lost takes it down
+    assert mgr.rule_specs()[0].transport == "ssh" and mgr.rule_specs()[0].socks_port == 10800
+    assert mgr.set_state("pivot-1", "active")["state"] == "active"
+    cmds.clear()
+    assert mgr.set_state("pivot-1", "lost")["state"] == "lost" and mgr.views() == []
+    assert ("ip", "link", "del", "pivot0") in cmds
+    with pytest.raises(PivotGateError, match="one of"):
+        mgr.start_pivot(pivot_id="pivot-2", agent_addr="10.213.77.20", cidrs=["10.220.2.0/24"], carrier="eth1", listen_port=0,
+                        transport="wireguard", scope=scope, interfaces=interfaces, control_net="10.213.250.0/29")
+
+
+def _scope_file(tmp_path: Path) -> Path:
+    eng = tmp_path / "eng"
+    eng.mkdir(exist_ok=True)
+    path = eng / "scope.yaml"
+    path.write_text(SCOPE_YAML, encoding="utf-8")
+    return path
+
+
+def test_an_ssh_pivot_needs_the_operator_to_confirm_a_host_key_and_keeps_the_login_off_every_record(settings, runner):
+    harness, gate, service = _ssh_harness(settings.data_dir.parent, runner)
+    app = create_app(harness.settings, runner=harness.runner, gate=gate)
+    app.state.harness.pivot_ssh = service
+    harness = app.state.harness
+    client = TestClient(app, base_url="http://localhost:8787")
+    headers = _sign_in(client)
+    harness.loot.unlock("corvus-pivot-test-pass")
+    good = harness.loot.add_manual("password", PASSWORD, account="jdoe")["id"]
+    node = harness.loot.add_manual("key", "not-a-private-key", account="jdoe")["id"]
+
+    def propose(credential: str, **more):
+        return client.post("/api/pivots", headers=headers, json={
+            "agent_addr": "10.213.77.20", "cidrs": ["10.220.2.0/24"], "transport": "ssh", "ssh_user": "jdoe",
+            "credential_id": credential, **more})
+
+    refused = propose(node)                 # a key the depot holds that is no private key: said now, not after approval
+    assert refused.status_code == 200 and refused.json()["status"] == "pending_approval"  # the kind is right; the value is checked at the login
+    assert propose("loot-nope").status_code == 422 and "unknown depot item" in propose("loot-nope").json()["detail"]
+    assert propose(good, ssh_user="").status_code == 422
+    card = propose(good).json()
+    assert card["kind"] == "ssh" and card["status"] == "pending_approval" and card["agent_commands"] == {}
+    assert [(k["type"], k["fingerprint"]) for k in card["host_keys"]] == [("ssh-ed25519", FP)]
+    assert PASSWORD not in str(card) and harness.pivots.get(card["id"]).credential_id == good
+    pid = card["id"]
+
+    no_key = client.post(f"/api/pivots/{pid}/approve", headers=headers, json={})
+    assert no_key.status_code == 409 and "host_key" in no_key.json()["detail"]
+    other = client.post(f"/api/pivots/{pid}/approve", headers=headers, json={"host_key": "SHA256:" + "A" * 43})
+    assert other.status_code == 409 and service.started == [] and gate.starts == []
+
+    approved = client.post(f"/api/pivots/{pid}/approve", headers=headers, json={"host_key": FP})
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["status"] == "active" and body["interface"] == "pivot0" and body["host_key"]["fingerprint"] == FP
+    # the gate made the TUN and was told the tunnel is up; pivot-ssh got the login once, over its own socket
+    assert gate.starts == [{"id": pid, "transport": "ssh"}] and gate.reports == [(pid, "active")]
+    (sent,) = service.started
+    assert sent["password"] == PASSWORD and sent["key"] is None and sent["interface"] == "pivot0" and sent["socks_port"] == 10800
+    assert sent["host"] == "10.213.77.20" and sent["user"] == "jdoe" and sent["port"] == 22
+    assert sent["host_key"] == {"type": "ssh-ed25519", "key": KEY}
+    # the login is in no record: not the session, the plan store, the evidence log, the answer
+    everything = json.dumps(body) + (harness.dir / "evidence.jsonl").read_text(encoding="utf-8") + (harness.dir / "pivots.json").read_text(encoding="utf-8")
+    assert PASSWORD not in everything and KEY in everything  # the host's public key is public; the login is not
+    assert harness.pivots.get(pid).agent_removed is True and harness.pivots.leftovers() == []  # nothing was put on the jump host
+    reads = [row for row in harness.evidence.read() if row["kind"] == "loot_read"]
+    assert [row["payload"]["items"] for row in reads][-1] == [good]
+
+    # the tunnel ends on the jump host: the next sync takes the pivot down on the gate and says why
+    service.tunnels[pid] = {**service.tunnels[pid], "state": "lost", "problem": "the ssh connection ended: Permission denied"}
+    listed = client.get("/api/pivots").json()["pivots"]
+    this = next(p for p in listed if p["id"] == pid)
+    assert this["status"] == "lost" and "Permission denied" in this["note"] and pid not in gate.live
+
+
+def test_a_failed_login_leaves_no_tunnel_and_the_stop_ends_the_session_first(settings, runner):
+    harness, gate, service = _ssh_harness(settings.data_dir.parent, runner)
+    app = create_app(harness.settings, runner=harness.runner, gate=gate)
+    harness = app.state.harness
+    harness.pivot_ssh = service = FakePivotSsh()
+    client = TestClient(app, base_url="http://localhost:8787")
+    headers = _sign_in(client)
+    harness.loot.unlock("corvus-pivot-test-pass")
+    good = harness.loot.add_manual("password", PASSWORD, account="jdoe")["id"]
+
+    def propose() -> dict:
+        return client.post("/api/pivots", headers=headers, json={
+            "agent_addr": "10.213.77.20", "cidrs": ["10.220.2.0/24"], "transport": "ssh", "ssh_user": "jdoe",
+            "credential_id": good}).json()
+
+    service.fail_with = "ssh is not in this image"
+    pid = propose()["id"]
+    failed = client.post(f"/api/pivots/{pid}/approve", headers=headers, json={"host_key": FP})
+    assert failed.status_code == 409 and "could not be started" in failed.json()["detail"]
+    assert harness.pivots.get(pid).status is PivotStatus.failed and gate.live == {} and pid in service.stopped
+
+    service.fail_with = ""
+    pid = propose()["id"]
+
+    async def start_then_lose(**body):  # the tunnel is accepted, and ends before the login
+        await FakePivotSsh.start(service, **body)
+        service.tunnels[body["pivot_id"]].update(state="lost", problem="ssh ended before the login: Permission denied (password)")
+
+    service.start = start_then_lose
+    failed = client.post(f"/api/pivots/{pid}/approve", headers=headers, json={"host_key": FP})
+    assert failed.status_code == 409 and "Permission denied" in failed.json()["detail"]
+    assert "did not come up" in failed.json()["detail"] and gate.live == {} and harness.pivots.get(pid).status is PivotStatus.failed
+
+    service.start = FakePivotSsh.start.__get__(service)
+    pid = propose()["id"]
+    assert client.post(f"/api/pivots/{pid}/approve", headers=headers, json={"host_key": FP}).json()["status"] == "active"
+    events: list[str] = []
+    service.stop = lambda pivot_id: (events.append(f"ssh {pivot_id}"), FakePivotSsh.stop(service, pivot_id))[1]
+    original = gate.stop_pivot
+
+    async def gate_stop(pivot_id):
+        events.append(f"gate {pivot_id}")
+        return await original(pivot_id)
+
+    gate.stop_pivot = gate_stop
+    assert client.post(f"/api/pivots/{pid}/stop", headers=headers).json()["status"] == "stopped"
+    assert events == [f"ssh {pid}", f"gate {pid}"]  # the session on the jump host ends before its TUN goes
+    assert PASSWORD not in (harness.dir / "evidence.jsonl").read_text(encoding="utf-8")
+
+
+def test_without_the_pivot_ssh_service_only_ligolo_pivots_can_be_made(settings, runner):
+    harness, gate = _make_harness(settings.data_dir.parent)
+    app = create_app(harness.settings, runner=runner, gate=gate)
+    client = TestClient(app, base_url="http://localhost:8787")
+    headers = _sign_in(client)
+    refused = client.post("/api/pivots", headers=headers, json={
+        "agent_addr": "10.213.77.20", "cidrs": ["10.220.2.0/24"], "transport": "ssh", "ssh_user": "jdoe", "credential_id": "loot-1"})
+    assert refused.status_code == 422 and "pivot-ssh service is not configured" in refused.json()["detail"]
+
+
+def test_the_runner_reads_the_host_keys_with_one_keyscan_and_nothing_else(tmp_path: Path, monkeypatch):
+    import turboharness.runner as runner_module
+
+    (tmp_path / "scope.yaml").write_text(SCOPE_YAML, encoding="utf-8")
+    settings = Settings(engagement_dir=tmp_path, data_dir=tmp_path / "data")
+    spawns: list[list[str]] = []
+
+    async def fake_gate():
+        return {"locked": True, "interface": "eth1", "problem": "", "generation": 1, "pivots": []}
+
+    async def fake_routes():
+        return [{"dst": "10.213.77.0/24", "dev": "eth1"}]
+
+    class Proc:
+        returncode = 0
+
+        def __init__(self, out: str) -> None:
+            self.out = out.encode()
+
+        async def communicate(self):
+            return self.out, b""
+
+    async def fake_exec(*argv, **kwargs):
+        spawns.append(list(argv))
+        return Proc(f"# 10.213.77.20:22 SSH-2.0-OpenSSH_9.2\r\n10.213.77.20 ssh-ed25519 {KEY}\r\n")
+
+    monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
+    rc = TestClient(create_runner_app(settings, gate=fake_gate, routes=fake_routes))
+
+    started = rc.post("/keyscan", json={"host": "10.213.77.20"})
+    assert started.status_code == 200, started.text
+    state = rc.get(f"/jobs/{started.json()['id']}").json()
+    assert state["status"] == "done", state.get("stderr")
+    assert state["keyscan"]["host_keys"] == [{"type": "ssh-ed25519", "key": KEY, "fingerprint": FP}]
+    assert spawns == [["ssh-keyscan", "-T", "5", "-p", "22", "-t", "ed25519,ecdsa,rsa", "10.213.77.20"]]
+    assert rc.post("/keyscan", json={"host": "10.9.9.9"}).status_code == 403  # a passive lookup: allowed outright, or not run
+    assert rc.post("/keyscan", json={"host": "ws01.corp.example"}).status_code == 422
+
+
+# -- 8. the TUN stack: honest about the handshake --------------------------------------------------------
+
+CLIENT, SERVER = "198.18.0.1", "10.0.0.5"
+
+
+def _ip(text: str) -> bytes:
+    return __import__("socket").inet_aton(text)
+
+
+class _FakeProxy:
+    """The ssh client's SOCKS5 listener, as the stack talks to it: an asyncio reader/writer pair."""
+
+    def __init__(self, reply_code: int = 0, stream: bytes = b"") -> None:
+        bound = b"\x7f\x00\x00\x01\x00\x00"  # the address and port the proxy reports: 4 and 2 bytes
+        self.to_read = asyncio.StreamReader()
+        self.to_read.feed_data(b"\x05\x00" + bytes([5, reply_code, 0, 1]) + bound + stream)
+        self.to_read.feed_eof()
+        self.sent = bytearray()
+
+    def writer(self):
+        stack = self
+
+        class Writer:
+            def write(self, data): stack.sent += data
+
+            async def drain(self): await asyncio.sleep(0)
+
+            def write_eof(self): pass
+
+            def close(self): pass
+
+        return Writer()
+
+    async def open(self, host, port):
+        await asyncio.sleep(0)
+        return self.to_read, self.writer()
+
+
+def _stack(written: list) -> "PivotTun":
+    from turboharness import pivot_tun
+
+    stack = pivot_tun.TunStack("pivot0", ("127.0.0.1", 10800), fd=-1)
+    stack.write = written.append
+    return stack
+
+
+def _segment(stack, port: int, seq: int, flags: int, payload: bytes = b"", ack: int = 0, win: int = 65535):
+    from turboharness import pivot_tun
+
+    stack.handle(pivot_tun.build(_ip(CLIENT), _ip(SERVER), 40000, port, seq, ack, flags, win, payload, mss=1460))
+
+
+def test_the_stack_answers_a_syn_with_what_the_proxy_found(monkeypatch):
+    """The whole point of pivot-tun: a SYN is answered only after the proxy connected, and a
+    refusal reaches the application as one (as RST|ACK: a bare RST is ignored in SYN-SENT)."""
+    from turboharness import pivot_tun
+
+    async def scenario():
+        written: list = []
+        stack = _stack(written)
+        proxies: list[_FakeProxy] = []
+
+        async def open_connection(host, port):
+            proxies.append(_FakeProxy(0, b"hello"))
+            return await proxies[-1].open(host, port)
+
+        monkeypatch.setattr(pivot_tun.asyncio, "open_connection", open_connection)
+        _segment(stack, 445, 1000, 0x02)
+        await asyncio.sleep(0.01)
+        # nothing was answered before the proxy did; what went to the proxy is one SOCKS5 CONNECT
+        (synack,) = written
+        reply = pivot_tun.Packet(synack)
+        assert reply.flags == 0x12 and reply.ack == 1001 and reply.window == pivot_tun.RCV_WINDOW
+        assert reply.src == _ip(SERVER) and reply.dst == _ip(CLIENT) and reply.sport == 445
+        assert bytes(proxies[0].sent) == b"\x05\x01\x00" + b"\x05\x01\x00\x01" + _ip(SERVER) + b"\x01\xbd"
+        # the application completes the handshake (nothing is sent to it before it has a window)
+        _segment(stack, 445, 1001, 0x10, ack=reply.seq + 1, win=50000)
+        # the proxy's stream reaches the application as data; the six bytes of its reply do not
+        await asyncio.sleep(0.01)
+        data = b"".join(pivot_tun.Packet(p).payload for p in written[1:])
+        assert data == b"hello"
+        flow = stack.flows[(_ip(CLIENT), _ip(SERVER), 40000, 445)]
+        assert flow.rcv_nxt == 1001 and flow.joined
+
+        # the proxy could not connect: RST|ACK, with the application's own sequence plus one
+        written.clear()
+        stack.flows.clear()
+
+        async def refused(host, port):
+            proxies.append(_FakeProxy(5))
+            return await proxies[-1].open(host, port)
+
+        monkeypatch.setattr(pivot_tun.asyncio, "open_connection", refused)
+        _segment(stack, 3389, 2000, 0x02)
+        await asyncio.sleep(0.01)
+        (rst,) = written
+        reset = pivot_tun.Packet(rst)
+        assert reset.flags == 0x14 and reset.seq == 0 and reset.ack == 2001
+        assert stack.flows == {}  # a retransmitted SYN asks again: it is answered the same way
+
+        # the proxy's listener itself is gone (the ssh client died): the same answer
+        async def dead(host, port):
+            raise ConnectionRefusedError(111, "Connection refused")
+
+        monkeypatch.setattr(pivot_tun.asyncio, "open_connection", dead)
+        written.clear()
+        _segment(stack, 22, 3000, 0x02)
+        await asyncio.sleep(0.01)
+        (rst,) = written
+        assert pivot_tun.Packet(rst).flags == 0x14 and pivot_tun.Packet(rst).ack == 3001
+
+        # a segment of a connection the stack does not have: said so, not ignored
+        written.clear()
+        _segment(stack, 445, 9000, 0x18, b"late", ack=7000)
+        (rst,) = written
+        assert pivot_tun.Packet(rst).flags == 0x14 and pivot_tun.Packet(rst).seq == 7000 and pivot_tun.Packet(rst).ack == 9004
+
+    asyncio.run(scenario())
+
+
+def test_the_stack_carries_data_both_ways_with_backpressure_and_passes_a_fin(monkeypatch):
+    from turboharness import pivot_tun
+
+    async def scenario():
+        written: list = []
+        stack = _stack(written)
+        remote = asyncio.StreamReader()
+        sent = bytearray()
+
+        class Writer:
+            def write(self, data): sent.extend(data)
+
+            async def drain(self): await asyncio.sleep(0)
+
+            def write_eof(self): sent.extend(b"<EOF>")
+
+            def close(self): pass
+
+        async def open_connection(host, port):
+            await asyncio.sleep(0)
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"\x05\x00\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            return reader, Writer()
+
+        monkeypatch.setattr(pivot_tun.asyncio, "open_connection", open_connection)
+        _segment(stack, 445, 1000, 0x02)
+        await asyncio.sleep(0.01)
+        flow = stack.flows[(_ip(CLIENT), _ip(SERVER), 40000, 445)]
+        flow.reader = remote  # from here the proxy says what `remote` says
+        # the application's handshake ACK, then a request in two segments
+        _segment(stack, 445, 1001, 0x10, ack=flow.snd_nxt, win=50000)
+        _segment(stack, 445, 1001, 0x18, b"GET / ", ack=flow.snd_nxt, win=50000)
+        _segment(stack, 445, 1007, 0x18, b"x HTTP/1.0", ack=flow.snd_nxt, win=50000)
+        await asyncio.sleep(0.02)
+        socks = b"\x05\x01\x00\x05\x01\x00\x01" + _ip(SERVER) + b"\x01\xbd"  # the handshake, then the stream
+        assert bytes(sent) == socks + b"GET / x HTTP/1.0" and flow.rcv_nxt == 1017
+        # the window shrank by what was queued, and is whole again once the proxy took it
+        acks = [pivot_tun.Packet(p) for p in written[1:]]
+        # each segment is acknowledged as it is queued, and once more when the proxy has taken it
+        assert [a.ack for a in acks] == [1001, 1007, 1017, 1017] and acks[-1].window == pivot_tun.RCV_WINDOW
+        # the proxy answers more than one segment's worth: it arrives in MSS-sized pieces, in order
+        written.clear()
+        body = bytes(range(256)) * 20  # 5120 bytes: four segments of 1460 or less
+        remote.feed_data(body)
+        await asyncio.sleep(0.02)
+        pieces = [pivot_tun.Packet(p) for p in written if pivot_tun.Packet(p).payload]
+        assert b"".join(p.payload for p in pieces) == body and all(len(p.payload) <= 1460 for p in pieces)
+        assert all(p.flags & 0x10 for p in pieces) and pieces[0].seq == flow.snd_una
+        # the application acknowledges it, then closes: the proxy's side is closed after it
+        _segment(stack, 445, 1017, 0x11, ack=pieces[-1].seq + len(pieces[-1].payload), win=50000)  # FIN|ACK
+        await asyncio.sleep(0.02)
+        assert bytes(sent).endswith(b"<EOF>") and flow.fin_seen
+        # the proxy closes too: the application gets a FIN, acknowledges it, and the flow is done
+        remote.feed_eof()
+        await asyncio.sleep(0.02)
+        fins = [pivot_tun.Packet(p) for p in written if pivot_tun.Packet(p).flags & 0x01]
+        assert len(fins) == 1 and fins[0].flags & 0x10
+        _segment(stack, 445, 1017, 0x10, ack=fins[0].seq + 1, win=50000)
+        assert flow.fin_acked and flow.closed_at is not None
+        # a retransmitted FIN after that is still acknowledged, and then the flow is forgotten
+        written.clear()
+        _segment(stack, 445, 1017, 0x11, ack=fins[0].seq + 1, win=50000)
+        assert [pivot_tun.Packet(p).flags for p in written] == [0x10]
+        stack.sweep()
+        assert len(stack.flows) == 1
+        flow.closed_at = 0
+        stack.sweep()
+        assert stack.flows == {}
+
+    asyncio.run(scenario())
+
+
+def test_what_the_stack_does_not_carry_is_dropped_and_never_answered():
+    from turboharness import pivot_tun
+
+    stack = _stack([])
+    udp = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 29, 1, 0, 64, 17, 0, _ip(CLIENT), _ip(SERVER)) + b"\x00" * 9
+    stack.handle(udp)                         # UDP: the ssh client's -D carries TCP only
+    stack.handle(b"\x45\x00\x00\x14")     # too short to be anything
+    stack.handle(b"")                         # nothing
+    assert stack.flows == {}
+
+
+def test_the_stack_forgets_a_connection_one_side_never_closes_and_keeps_answering_a_lost_handshake(monkeypatch):
+    """Three things a lab's happy path never meets: the proxy closes and the application never
+    does (the flow must not stay for good); the first SYN-ACK is lost (the application's
+    retransmitted SYN must get it again); and a port scan of a host nothing answers (it must not
+    hold one proxy session per port open)."""
+    from turboharness import pivot_tun
+
+    async def scenario():
+        written: list = []
+        stack = _stack(written)
+
+        async def open_connection(host, port):
+            await asyncio.sleep(0)
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"\x05\x00\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            return reader, _FakeProxy().writer()
+
+        monkeypatch.setattr(pivot_tun.asyncio, "open_connection", open_connection)
+        _segment(stack, 445, 1000, 0x02)
+        await asyncio.sleep(0.01)
+        (key,) = list(stack.flows)
+        flow = stack.flows[key]
+        # the application never got our SYN-ACK and asks again: it is answered again, not ignored
+        written.clear()
+        _segment(stack, 445, 1000, 0x02)
+        (again,) = written
+        assert pivot_tun.Packet(again).flags == 0x12 and len(stack.flows) == 1
+        # the application takes the handshake (so the proxy's side is read), then the proxy closes
+        # and the application never does: after the limit the flow is forgotten
+        _segment(stack, 445, 1001, 0x10, ack=pivot_tun.Packet(again).seq + 1, win=50000)
+        flow.reader.feed_eof()
+        await asyncio.sleep(0.01)
+        assert flow.fin_sent and flow.closed_at is None
+        flow.half_closed_at = 0
+        stack.sweep()
+        assert stack.flows == {}
+        # too many connections waiting for the proxy: a new SYN is left unanswered
+        async def never_answers(host, port):
+            await asyncio.sleep(3600)
+
+        monkeypatch.setattr(pivot_tun.asyncio, "open_connection", never_answers)
+        stack.flows.clear()
+        written.clear()
+        for port in range(445, 445 + pivot_tun.CONNECTING_MAX + 3):
+            _segment(stack, port, 1, 0x02)
+        await asyncio.sleep(0.01)
+        assert stack.connecting() == pivot_tun.CONNECTING_MAX
+        assert written == []  # nothing was told "connected" or "refused"
+
+    asyncio.run(scenario())

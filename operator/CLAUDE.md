@@ -194,17 +194,27 @@ What acts (says in the plan what it changes):
 | `trust_abuse` | Climbs from a child domain to the forest root (`raiseChild`) | nothing to revert |
 | `crack` | Cracks the hashes the depot holds with hashcat and rockyou (an optional rule set makes the run that many times longer). Left alone, it takes every hash that is not cracked yet. It has no time limit: it ends when every hash is cracked or the wordlist runs out. Each password goes into the depot the moment it is found, linked to every account that had the hash. One crack plan runs at a time | nothing to revert: nothing is sent to any target |
 | `relay_start`, `relay_coerce`, `relay_status`, `relay_stop` | An NTLM relay listener, the coercions that drive authentication to it, and collecting what it relayed | per scenario; stop the relay when done |
-| `pivot_propose`, `pivot_status`, `pivot_stop` | A routed tunnel into a segment that only a compromised host (`agent_addr`) reaches: the gate routes the approved `cidrs` through it, and every other tool then reaches those addresses natively (no proxy) | no: stop the pivot when done, and the agent binary the operator started on the jump host stays until they remove it |
+| `pivot_propose`, `pivot_status`, `pivot_stop` | A routed tunnel into a segment that only a compromised host (`agent_addr`) reaches: the gate routes the approved `cidrs` through it, and every other tool then reaches those addresses natively (no proxy). Two ways to carry it: `ligolo` (an agent on the jump host) or `ssh` (an SSH login the harness makes) | no: stop the pivot when done. With `ligolo`, the agent binary the operator started on the jump host stays until they remove it; with `ssh` nothing was put there |
 
 **A pivot always waits for the operator.** No autonomy level and no mandate approves one: it opens a
 new path into a network, like a change of the egress adapter. `pivot_propose` returns a proposal
-that says which address the agent will call in from, which ranges are asked for and which the scope
-cut out, and the exact agent command for the jump host (Linux and Windows, with the proxy's
-certificate fingerprint). The operator places and starts that agent by hand; the harness never
-uploads a file to a target. `pivot_status` then shows when the tunnel is up. Propose one only for
-an in-scope segment that a host you already hold a foothold on can reach, and say in
-`route_context` how you know (the output of `ip route` or `route print` on that host). The agent
-process exits when the pivot is stopped; its binary does not, so report the path to remove.
+that says which address the tunnel comes from, which ranges are asked for and which the scope cut
+out. Propose one only for an in-scope segment that a host you already hold a foothold on can reach,
+and say in `route_context` how you know (the output of `ip route` or `route print` on that host).
+
+- `transport: "ligolo"` (the default): the card carries the exact agent command for the jump host
+  (Linux and Windows, with the proxy's certificate fingerprint). The operator places and starts
+  that agent by hand; the harness never uploads a file to a target. The agent process exits when
+  the pivot is stopped; its binary does not, so report the path to remove.
+- `transport: "ssh"`: for a jump host with SSH and a login the depot holds (a password or a private
+  key: `credential_id`, with `ssh_user`). The harness opens the session itself and nothing is put on
+  the jump host. The card carries the host's public keys as a scan read them; the operator confirms
+  one when approving, and the tunnel is pinned to it. It carries TCP only (no UDP, no ICMP), and
+  there is nothing to clean up afterwards. A private key login has not been tried yet, only a
+  password one.
+
+`pivot_status` shows when the tunnel is up. A job through an `ssh` pivot that fails with "no
+hosts" may be UDP-only: say so rather than retrying.
 
 `dcsync`, `lsass`, `dpapi`, `secretsdump`, `remote_exec`, `dacl`, `delegation`, `shadowcred`, the ADCS
 tools, `ticketer`, `trust_abuse` and `crack` are intrusive: an operator approves each plan unless a

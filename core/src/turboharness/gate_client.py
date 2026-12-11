@@ -28,7 +28,9 @@ class GateClient(Protocol):
         listen_port: int = 11601,
         lease_ttl_s: float = 60.0,
         carrier: str | None = None,
+        transport: str = "ligolo",
     ) -> dict: ...
+    async def report_state(self, pivot_id: str, state: str) -> dict: ...
     async def renew_pivot(self, pivot_id: str, *, lease_ttl_s: float = 60.0) -> dict: ...
     async def stop_pivot(self, pivot_id: str) -> dict: ...
     async def stop_all(self) -> dict: ...
@@ -84,6 +86,7 @@ class UnixGateClient:
         listen_port: int = 11601,
         lease_ttl_s: float = 60.0,
         carrier: str | None = None,
+        transport: str = "ligolo",
     ) -> dict:
         body: dict = {
             "pivot_id": pivot_id,
@@ -91,10 +94,15 @@ class UnixGateClient:
             "cidrs": cidrs,
             "listen_port": int(listen_port),
             "lease_ttl_s": float(lease_ttl_s),
+            "transport": transport,
         }
         if carrier:
             body["carrier"] = carrier
         return await self._req("POST", "/pivots", body)
+
+    async def report_state(self, pivot_id: str, state: str) -> dict:
+        """For a pivot the gate starts nothing for (ssh): its tunnel is up, or it is gone."""
+        return await self._req("POST", f"/pivots/{pivot_id}/state", {"state": state})
 
     async def renew_pivot(self, pivot_id: str, *, lease_ttl_s: float = 60.0) -> dict:
         return await self._req("POST", f"/pivots/{pivot_id}/renew", {"lease_ttl_s": float(lease_ttl_s)})
@@ -104,3 +112,71 @@ class UnixGateClient:
 
     async def stop_all(self) -> dict:
         return await self._req("POST", "/pivots/stop-all")
+
+
+# -- the pivot-ssh service -----------------------------------------------------------------------------
+
+
+class PivotSshClient(Protocol):
+    async def info(self) -> dict: ...
+    async def list_tunnels(self) -> list[dict]: ...
+    async def start(
+        self, *, pivot_id: str, interface: str, socks_port: int, host: str, port: int, user: str,
+        password: str | None, key: str | None, host_key: dict,
+    ) -> dict: ...
+    async def stop(self, pivot_id: str) -> dict: ...
+    async def stop_all(self) -> dict: ...
+
+
+class UnixPivotSshClient(PivotSshClient):
+    """The pivot-ssh container's control socket: a volume mounted on `core` and `pivot-ssh` only.
+
+    The tunnel's login (a password or a private key) is in the body of `start` and nowhere else:
+    not on this process's command line, not in a file. Every failure is a GateClientError, as the
+    gate's are, so one `except` covers the two services."""
+
+    def __init__(self, socket_path: str | Path | None, timeout: float = 20.0) -> None:
+        self.socket_path = str(socket_path) if socket_path else ""
+        self.timeout = timeout
+
+    async def _req(self, method: str, path: str, json_body: dict | None = None) -> dict:
+        if not self.socket_path:
+            raise GateClientError("the pivot-ssh service is not configured (TH_PIVOT_CTL_SOCK): only ligolo pivots")
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.AsyncHTTPTransport(uds=self.socket_path), base_url="http://pivot-ssh",
+                timeout=self.timeout,
+            ) as client:
+                reply = await client.request(method, path, json=json_body)
+        except httpx.HTTPError as exc:
+            raise GateClientError(f"pivot-ssh unreachable ({self.socket_path}): {exc}") from exc
+        except OSError as exc:
+            raise GateClientError(f"pivot-ssh socket error ({self.socket_path}): {exc}") from exc
+        if reply.status_code >= 400:
+            try:
+                detail = str(reply.json().get("detail") or reply.json())
+            except ValueError:
+                detail = reply.text[:300]
+            raise GateClientError(detail or f"pivot-ssh refused request ({reply.status_code})")
+        return reply.json()
+
+    async def info(self) -> dict:
+        return await self._req("GET", "/info")
+
+    async def list_tunnels(self) -> list[dict]:
+        return list((await self._req("GET", "/ssh")).get("tunnels") or [])
+
+    async def start(
+        self, *, pivot_id: str, interface: str, socks_port: int, host: str, port: int, user: str,
+        password: str | None, key: str | None, host_key: dict,
+    ) -> dict:
+        return await self._req("POST", "/ssh", {
+            "pivot_id": pivot_id, "interface": interface, "socks_port": int(socks_port), "host": host,
+            "port": int(port), "user": user, "password": password, "key": key, "host_key": host_key,
+        })
+
+    async def stop(self, pivot_id: str) -> dict:
+        return await self._req("DELETE", f"/ssh/{pivot_id}")
+
+    async def stop_all(self) -> dict:
+        return await self._req("POST", "/stop-all")

@@ -1429,12 +1429,18 @@ def build_mcp(
         reconnect: bool = False,
         route_context: str = "",
         agent_path: str = "",
+        transport: str = "ligolo",
+        ssh_user: str = "",
+        ssh_port: int = 22,
+        credential_id: str = "",
     ) -> dict:
-        """Propose a governed ligolo-ng TUN pivot through a compromised jump host.
-
-        Always waits for direct operator approval (never auto-runs under a mandate). Trims
-        excluded CIDRs against scope.yaml and returns the approval card with rendered Linux and
-        Windows agent commands plus the gate TLS fingerprint."""
+        """Propose a governed TUN pivot through a jump host (agent_addr) to reach isolated in-scope
+        cidrs. Always waits for the operator (never auto-runs under a mandate). transport:
+        "ligolo" (default; the operator starts an agent on the jump host; the card carries the
+        rendered command) or "ssh" (an SSH session the harness opens: give ssh_user and
+        credential_id, a depot password or private key; the card carries the jump host's host key
+        fingerprints for the operator to confirm; nothing is put on the jump host). Excluded CIDRs
+        are trimmed against scope.yaml. Then pivot_status."""
         try:
             session = await pivot_session.propose_pivot(
                 harness,
@@ -1444,6 +1450,10 @@ def build_mcp(
                 reconnect=reconnect,
                 route_context=route_context,
                 agent_path=agent_path,
+                transport=transport,
+                ssh_user=ssh_user,
+                ssh_port=ssh_port,
+                credential_id=credential_id,
                 requested_by="brain",
             )
         except PlaybookError as exc:

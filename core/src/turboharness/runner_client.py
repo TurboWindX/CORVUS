@@ -12,6 +12,7 @@ import httpx
 
 from .tools.cracker import CrackRequest
 from .tools.fileread import FileReadRequest
+from .pivot_ssh import KeyscanRequest
 from .tools.snaffle import SnaffleRequest
 from .tools.nmap import NmapRequest
 from .tools.certipy import CertipyAdWriteRequest, CertipyFindRequest, CertipyReqRequest
@@ -116,6 +117,8 @@ class Runner(Protocol):
                         live: Callable[[dict], None] | None = None) -> dict: ...
     async def run_resolve(self, request: ResolveRequest) -> dict: ...
     async def run_snaffle(self, request: SnaffleRequest) -> dict: ...
+
+    async def keyscan(self, host: str, port: int = 22) -> dict: ...
 
     async def run_fileread(self, request: FileReadRequest) -> dict: ...
 
@@ -474,6 +477,12 @@ class HttpRunner:
         """Post a resolution job: the names asked of the nameserver, the addresses back. Nothing in
         it is a secret."""
         return await self._job("/resolve", request.model_dump(mode="json"), "resolve", "resolve")
+
+    async def keyscan(self, host: str, port: int = 22) -> dict:
+        """Read a host's public host keys (ssh-keyscan, no credential): {host_keys: [{type, key,
+        fingerprint}]}. Public material: it is what an operator confirms before an SSH pivot."""
+        request = KeyscanRequest(host=host, port=port)
+        return await self._job("/keyscan", request.model_dump(mode="json"), "keyscan", "host key scan")
 
     async def run_snaffle(self, request: SnaffleRequest) -> dict:
         """Post a job that runs Snaffler's classifiers over the shares of the hosts. Returns the

@@ -13,7 +13,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="turboharness")
     parser.add_argument(
         "role",
-        choices=["core", "runner", "gate", "gate-check", "assistant", "assistant-gate", "assistant-gate-check"],
+        choices=["core", "runner", "gate", "gate-check", "assistant", "assistant-gate", "assistant-gate-check",
+                 "pivot-ssh"],
     )
     role = parser.parse_args().role
     settings = Settings.from_env()
@@ -63,6 +64,10 @@ def main() -> None:
                 await asyncio.gather(read_srv.serve(), ctl_srv.serve(), _chmod_sock())
 
             asyncio.run(_serve_both())
+    elif role == "pivot-ssh":
+        from .pivot_ssh import main as pivot_ssh_main
+
+        pivot_ssh_main(settings.pivot_ctl_sock or "/run/corvus-pivot/ctl.sock")
     elif role == "assistant":
         from .assistant import create_assistant_app
 

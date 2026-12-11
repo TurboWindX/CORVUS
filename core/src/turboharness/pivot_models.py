@@ -13,11 +13,12 @@ destination CIDRs that `gate` routes and firewalls into `pivot0`; `requested_cid
 from __future__ import annotations
 
 import ipaddress
+import re
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .policy.scope import ActionClass, Partition
 
@@ -33,7 +34,8 @@ def _uid(prefix: str) -> str:
 
 
 class PivotKind(str, Enum):
-    ligolo = "ligolo"
+    ligolo = "ligolo"  # a ligolo-ng agent on the jump host calls the proxy in the gate
+    ssh = "ssh"        # `ssh_tun`: an OpenSSH client in the pivot-ssh container dials the jump host
 
 
 class PivotStatus(str, Enum):
@@ -135,6 +137,32 @@ class PivotSession(BaseModel):
     agent_removed: bool = False
     note: str = ""
 
+    # -- the ssh transport (`ssh_tun`) only
+    ssh_user: str = Field(default="", max_length=64)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    credential_id: str = ""             # the depot item the tunnel logs in with (no secret here)
+    # The jump host's public host keys as a scan found them (type, key, fingerprint): public
+    # material, on the approval card for the operator to confirm one against what they know.
+    host_keys: list[dict] = Field(default_factory=list, max_length=8)
+    host_key: dict = Field(default_factory=dict)  # the one the operator confirmed: the tunnel is pinned to it
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _ssh_user(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", value):
+            raise ValueError("ssh_user: a user name (letters, digits, '_', '.', '-')")
+        return value
+
+    @model_validator(mode="after")
+    def _transport(self) -> PivotSession:
+        if self.kind is PivotKind.ssh:
+            if not (self.ssh_user and self.credential_id):
+                raise ValueError("an ssh pivot names ssh_user and credential_id")
+            if self.started_at is not None and not self.host_key.get("key"):
+                raise ValueError("an ssh pivot that was started is pinned to the host key the operator confirmed")
+        return self
+
     @field_validator("agent_addr")
     @classmethod
     def _agent_addr(cls, value: str) -> str:
@@ -146,6 +174,8 @@ class PivotSession(BaseModel):
         return normalize_cidrs(values)
 
     def agent_commands(self) -> dict[str, str]:
+        if self.kind is PivotKind.ssh:
+            return {}  # nothing to start on the jump host: the tunnel is an SSH session from here
         if not self.listen_addr or not self.fingerprint:
             return {}
         return render_agent_commands(
@@ -156,4 +186,14 @@ class PivotSession(BaseModel):
         )
 
     def cleanup_hint(self) -> str:
+        if self.kind is PivotKind.ssh:
+            return (f"Nothing is left on {self.agent_addr}: the tunnel was an SSH session "
+                    f"({self.ssh_user}@{self.agent_addr}:{self.ssh_port}), and it is closed.")
         return manual_cleanup_hint(self.agent_addr, self.agent_path)
+
+    def connection(self) -> str:
+        """What stands between the runner and the approved CIDRs, in a line."""
+        if self.kind is PivotKind.ssh:
+            where = f"{self.ssh_user}@{self.agent_addr}" + (f":{self.ssh_port}" if self.ssh_port != 22 else "")
+            return f"ssh {where} (host key {self.host_key.get('fingerprint', 'not confirmed')})"
+        return f"ligolo-ng agent on {self.agent_addr}, calling {self.listen_addr}:{self.listen_port}"

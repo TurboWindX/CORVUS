@@ -20,12 +20,14 @@ services:
       TH_RUNNER_URL: http://10.213.250.3:8790
       TH_CONTROL_NET: 10.213.250.0/29
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
+      TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
       TH_ASSISTANT_URL: http://10.213.251.3:8792
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements
       - th-data:/data
       - th-gate-ctl:/run/corvus-gate
+      - th-pivot-ctl:/run/corvus-pivot
     ports:
       - "127.0.0.1:8787:8787"
     networks:
@@ -128,6 +130,28 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # The SSH end of an `ssh_tun` pivot (core/src/turboharness/pivot_ssh.py): OpenSSH and tun2socks,
+  # on a TUN the gate makes for it. It shares `gate`'s network namespace and nothing else with the
+  # gate. It is the only place a jump host's login ever is: `core` sends it over the private
+  # `th-pivot-ctl` socket, which neither the gate nor the runner mounts. One unprivileged uid
+  # (65533), every capability dropped, nothing to gain back: its SOCKS port on the shared loopback
+  # is admitted for that uid alone, and its own way out is the jump host alone (the gate's rules).
+  pivot-ssh:
+    build: { <<: *build, target: runner }
+    command: ["python", "-m", "turboharness", "pivot-ssh"]
+    user: "65533:65533"
+    environment:
+      TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
+    volumes:
+      - th-pivot-ctl:/run/corvus-pivot
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    devices: ["/dev/net/tun"]
+    network_mode: service:gate
+    depends_on:
+      gate: { condition: service_healthy, restart: true }
+    restart: unless-stopped
+
   runner:
     build: { <<: *build, target: runner }
     environment:
@@ -190,4 +214,5 @@ volumes:
   th-engagements: {}
   th-assistant: {}
   th-gate-ctl: {}
+  th-pivot-ctl: {}
   th-local-llm: {}

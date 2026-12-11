@@ -32,7 +32,8 @@ services:
       TH_RUNNER_URL: http://10.214.250.3:8790
       TH_CONTROL_NET: 10.214.250.0/29
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
-    volumes: ["./generated/engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate"]
+      TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
+    volumes: ["./generated/engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate", "pivot-ctl:/run/corvus-pivot"]
     ports: ["127.0.0.1:8789:8787"]
     networks:
       edge: {}
@@ -57,6 +58,20 @@ services:
       timeout: 4s
       retries: 5
       start_period: 10s
+
+  # The SSH end of an `ssh_tun` pivot: see the main compose.yaml.
+  pivot-ssh:
+    <<: *tools
+    command: ["python", "-m", "turboharness", "pivot-ssh"]
+    user: "65533:65533"
+    environment: { TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock }
+    volumes: ["pivot-ctl:/run/corvus-pivot"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    devices: ["/dev/net/tun"]
+    network_mode: service:gate
+    depends_on:
+      gate: { condition: service_healthy, restart: true }
 
   runner:
     <<: *tools
@@ -103,6 +118,7 @@ services:
 volumes:
   data: {}
   gate-ctl: {}
+  pivot-ctl: {}
 
 networks:
   edge: {}

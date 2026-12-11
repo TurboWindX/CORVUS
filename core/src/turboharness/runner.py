@@ -32,6 +32,7 @@ from .egress import classify_target_routes, route_problems
 from .engagements import resolve_engagement_dir
 from .policy.scope import ActionClass, ScopeEngine, Verdict, load_scope
 from .settings import Settings
+from .pivot_ssh import KeyscanRequest, keyscan_argv, parse_keyscan
 from .tools import (
     addcomputer, adaccount, certipy, certlogin, dnsrecords, esc5, gettgt, gpoabuse, cracker, dacl, dcsync, delegation, dpapi, fileread, gpp, kerberoast, ldap_enum, lsass, nmap,
     mssql, netexec, nxc_reads, tickets,
@@ -1288,6 +1289,29 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             _shred(workdir)
             job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+    async def run_keyscan(job: dict, workdir: Path, req: KeyscanRequest, lock: dict) -> None:
+        """Read the jump host's public host keys with ssh-keyscan, and send back type, key and
+        fingerprint per key. Nothing is written anywhere: the scan sends no credential."""
+        result = job["keyscan"]
+        try:
+            out = await _exec(job, keyscan_argv(req), workdir=workdir)
+            if out is None:
+                return
+            found = parse_keyscan(out, req.host, req.port)
+            result["host_keys"] = found
+            job["note"] = "" if found else f"ssh-keyscan got no host key from {req.host}:{req.port}"
+            if job["status"] != "cancelled":
+                job["status"] = "done"
+            after = await gate()
+            if job["status"] == "done" and (broke := _egress_broke(lock, after)):
+                job.update(status="failed", keyscan={}, stderr=broke + "Result discarded; run it again.")
+        except Exception as exc:
+            job.update(status="failed", stderr=job.get("stderr") or f"keyscan failed: {exc}")
+        finally:
+            procs.pop(job["id"], None)
+            _shred(workdir)
+            job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
     async def run_snaffle(job: dict, workdir: Path, req: snaffle.SnaffleRequest, lock: dict) -> None:
         """Run Snaffler's classifiers over the shares of the hosts, and split what it wrote in
         two, HERE, in the job: the hit's metadata (host, share, path, triage, rule, size) for the
@@ -2373,6 +2397,10 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             targets.append(_address(req.dc_ip, "read_files with a Kerberos login needs the domain controller"))
         return targets
 
+    def _keyscan_targets(req: KeyscanRequest) -> list[str]:
+        """The jump host, and nothing else."""
+        return [_address(req.host, "the host key scan needs the host")]
+
     def _snaffle_targets(req: snaffle.SnaffleRequest) -> list[str]:
         """Only the hosts: the tool talks to their SMB and to nothing else."""
         return [_address(host, "snaffle needs the hosts") for host in req.hosts]
@@ -2721,6 +2749,13 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                       initial={"host": request.host, "files": [], "records": [], "counts": {}, "credentials": 0,
                                "guest": False},
                       ticket=request.ccache_b64)
+
+    @app.post("/keyscan")
+    async def create_keyscan(request: KeyscanRequest) -> dict:
+        # A passive lookup: the scope policy must allow the host outright.
+        egress = await _gate(_keyscan_targets(request), nmap.ACTION_CLASS, read=True)
+        return _start("keyscan", " ".join(keyscan_argv(request)),
+                      lambda job, wd: run_keyscan(job, wd, request, egress), initial={"host_keys": []})
 
     @app.post("/snaffle")
     async def create_snaffle(request: snaffle.SnaffleRequest) -> dict:

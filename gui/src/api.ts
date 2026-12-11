@@ -338,7 +338,7 @@ export type PivotStatus =
 
 export interface PivotSession {
   id: string;
-  kind: "ligolo";
+  kind: "ligolo" | "ssh";
   playbook: string;
   action_class: string;
   status: PivotStatus;
@@ -365,6 +365,11 @@ export interface PivotSession {
   note: string;
   agent_commands?: { linux?: string; windows?: string };
   cleanup_hint?: string;
+  ssh_user?: string;
+  ssh_port?: number;
+  credential_id?: string;
+  host_keys?: { type: string; key: string; fingerprint: string }[];
+  host_key?: { type?: string; key?: string; fingerprint?: string };
 }
 
 export interface Mandate extends CoreMandate {

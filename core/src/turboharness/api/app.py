@@ -82,12 +82,20 @@ class PivotProposeBody(BaseModel):
     reconnect: bool = False
     route_context: str = Field(default="", max_length=4000)
     agent_path: str = Field(default="", max_length=300)
+    # the ssh transport (`ssh_tun`): the tunnel is an SSH session the harness itself opens to the
+    # jump host, with a login the depot holds. Nothing is put on the jump host.
+    transport: str = Field(default="ligolo", pattern=r"^(ligolo|ssh)$")
+    ssh_user: str = Field(default="", max_length=64)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    credential_id: str = Field(default="", max_length=64)
 
 
 class PivotApproveBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     agent_path: str | None = Field(default=None, max_length=300)
+    # an ssh pivot: the SHA256 fingerprint of the jump host's key the operator confirmed
+    host_key: str | None = Field(default=None, max_length=200)
 
 
 class PivotRejectBody(BaseModel):
@@ -1757,6 +1765,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 reconnect=body.reconnect,
                 route_context=body.route_context,
                 agent_path=body.agent_path,
+                transport=body.transport,
+                ssh_user=body.ssh_user,
+                ssh_port=body.ssh_port,
+                credential_id=body.credential_id,
                 requested_by=who,
             )
         except PlaybookError as exc:
@@ -1775,6 +1787,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 pivot_id,
                 who,
                 agent_path=body.agent_path if body else None,
+                host_key=body.host_key if body else None,
             )
         except PlaybookError as exc:
             raise HTTPException(409, str(exc)) from exc

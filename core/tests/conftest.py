@@ -484,6 +484,13 @@ class FakeRunner:
     # text: tests/test_fileread.py gives it the real files).
     FAKE_READ_PASSWORD = "Read-From-Share-5566"
 
+    # -- the host key scan (an ssh pivot's proposal): one ed25519 key, as ssh-keyscan writes it
+    KEY_TYPE, KEY = "ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIJ19i2EUkVoGR9gIlptspIpWP6raVfT6uYFzLCruvWmw"
+
+    async def keyscan(self, host, port: int = 22) -> dict:
+        from turboharness.pivot_ssh import fingerprint
+        return {"host_keys": [{"type": self.KEY_TYPE, "key": self.KEY, "fingerprint": fingerprint(self.KEY_TYPE, self.KEY)}]}
+
     # -- snaffle: the fake answers like a run that classified two files on each host asked
     async def run_snaffle(self, request) -> dict:
         self.snaffles.append(request)

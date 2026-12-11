@@ -54,11 +54,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .engagements import resolve_engagement_dir
 from .pivot_gate import (
     DEFAULT_LEASE_TTL_S,
+    SSH_PROXY_UID,
     PivotGateError,
     PivotManager,
     PivotRuleSpec,
@@ -146,8 +147,26 @@ def ruleset(
         "  counter blocked { }",
         "  chain output {",
         "    type filter hook output priority filter; policy drop;",
-        '    oifname "lo" accept',
     ]
+    # An SSH pivot's SOCKS port is on the loopback the whole namespace shares, and is what turns
+    # any connection into one from the jump host: it is the pivot-ssh uid's alone, and this comes
+    # BEFORE the line that accepts loopback for everyone.
+    for pivot in (p for p in pivots if p.transport == "ssh"):
+        port = int(pivot.socks_port)
+        if not 1024 <= port <= 65535:
+            raise ValueError(f"bad pivot SOCKS port: {port}")
+        lines += [
+            f'    oifname "lo" tcp dport {port} meta skuid {SSH_PROXY_UID} accept',
+            f'    oifname "lo" tcp dport {port} drop',
+        ]
+    lines.append('    oifname "lo" accept')
+    # ... and that uid's own way out is the jump host and nothing else, BEFORE the line that
+    # accepts the egress adapter for every process.
+    for pivot in (p for p in pivots if p.transport == "ssh"):
+        if pivot.carrier:
+            addr = ipaddress.ip_address(pivot.agent_addr)
+            family = "ip" if addr.version == 4 else "ip6"
+            lines.append(f'    oifname "{_ifname(pivot.carrier)}" meta skuid {SSH_PROXY_UID} {family} daddr != {addr} drop')
     names = ", ".join(f'"{_ifname(name)}"' for name in tunnels)
     for carrier, address, port, proto in carriers:
         ip = ipaddress.ip_address(address)
@@ -184,13 +203,13 @@ def ruleset(
         "    type filter hook forward priority filter; policy drop;",
         "  }",
     ]
-    if pivots:
+    if any(p.transport == "ligolo" for p in pivots):
         lines += [
             "  chain input {",
             "    type filter hook input priority filter; policy accept;",
         ]
         ports_seen: list[int] = []
-        for pivot in pivots:
+        for pivot in (p for p in pivots if p.transport == "ligolo"):  # only an agent calls in; an SSH pivot dials out
             carrier = _ifname(pivot.carrier)
             addr = ipaddress.ip_address(pivot.agent_addr)
             port = int(pivot.listen_port)
@@ -1005,6 +1024,7 @@ class Gate:
         listen_port: int = 11601,
         lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
         carrier: str | None = None,
+        transport: str = "ligolo",
     ) -> dict:
         with self._lock:
             state = self._refresh()
@@ -1019,6 +1039,7 @@ class Gate:
                 cidrs=cidrs,
                 carrier=chosen_carrier,
                 listen_port=listen_port,
+                transport=transport,
                 scope=scope_engine,
                 interfaces=interfaces,
                 control_net=self.control_net,
@@ -1031,6 +1052,12 @@ class Gate:
     def renew_pivot(self, pivot_id: str, lease_ttl_s: float = DEFAULT_LEASE_TTL_S) -> dict:
         with self._lock:
             return self.pivots.renew_lease(pivot_id, lease_ttl_s=lease_ttl_s)
+
+    def report_pivot_state(self, pivot_id: str, state: str) -> dict:
+        with self._lock:
+            out = self.pivots.set_state(pivot_id, state)
+            self._refresh()
+            return out
 
     def stop_pivot(self, pivot_id: str) -> dict:
         with self._lock:
@@ -1056,9 +1083,22 @@ class _PivotStartBody(BaseModel):
     pivot_id: str = Field(min_length=3, max_length=64)
     agent_addr: str
     cidrs: list[str] = Field(min_length=1, max_length=64)
-    listen_port: int = Field(default=11601, ge=1024, le=65535)
+    listen_port: int = Field(default=11601, ge=0, le=65535)  # 0: no listener (the ssh transport dials out)
     lease_ttl_s: float = Field(default=DEFAULT_LEASE_TTL_S, ge=15.0, le=300.0)
     carrier: str | None = None
+    transport: str = Field(default="ligolo", pattern=r"^(ligolo|ssh)$")
+
+    @model_validator(mode="after")
+    def _port_for_the_transport(self) -> "_PivotStartBody":
+        if self.transport == "ligolo" and not 1024 <= self.listen_port <= 65535:
+            raise ValueError("listen_port must be 1024..65535 for a ligolo pivot")
+        return self
+
+
+class _PivotStateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: str = Field(pattern=r"^(active|lost)$")
 
 
 class _PivotRenewBody(BaseModel):
@@ -1094,7 +1134,15 @@ def create_gate_ctl_app(gate: Gate) -> FastAPI:
                 listen_port=body.listen_port,
                 lease_ttl_s=body.lease_ttl_s,
                 carrier=body.carrier,
+                transport=body.transport,
             )
+        except PivotGateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @ctl.post("/pivots/{pivot_id}/state")
+    async def report_state(pivot_id: str, body: _PivotStateBody) -> dict:
+        try:
+            return await asyncio.to_thread(gate.report_pivot_state, pivot_id, body.state)
         except PivotGateError as exc:
             raise HTTPException(409, str(exc)) from exc
 

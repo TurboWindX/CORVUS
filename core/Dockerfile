@@ -85,7 +85,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       nmap iproute2 nftables openvpn wireguard-tools openssl libxml2 libxslt1.1 libffi8 \
+       nmap iproute2 nftables openvpn wireguard-tools openssl libxml2 libxslt1.1 libffi8 openssh-client \
     && rm -rf /var/lib/apt/lists/*
 # NetExec (`nxc`) from NetExec's official image. Its whole Python environment is copied into
 # an isolated /opt/nxc so its many deps never mix with (or downgrade) the core's own
@@ -312,10 +312,32 @@ RUN /opt/pysnaffler/bin/pip install --no-cache-dir --no-deps /tmp/pysnaffler.tar
     && /opt/pysnaffler/bin/python -c "import pysnaffler.ruleset, pysnaffler.scanner, aiosmb, asyauth, anfs" \
     && /opt/pysnaffler/bin/pysnaffler --help >/dev/null
 
+# The SSH end of an `ssh_tun` pivot is OpenSSH (openssh-client, with the other packages of the
+# tools stage) and this harness's own TUN stack (core/src/turboharness/pivot_tun.py), both run by
+# the `pivot-ssh` container (core/src/turboharness/pivot_ssh.py). No tun2socks: it was tried
+# first, and through it every port of every host read "open" (pivot_tun.py says why).
+RUN ssh -V
+
 # Runner: the only image that carries tools and sits on a target network. The egress gate is built
 # from this same target (compose.yaml).
 FROM tools AS runner
 COPY core/pyproject.toml ./
 COPY core/src ./src
 RUN pip install --no-cache-dir .
+# The mount point of the pivot-ssh control volume, owned by the uid that service runs as: a new
+# named volume takes the ownership of the directory the image has there (the service cannot make
+# the socket in a directory root owns, and it holds no capability to take one).
+# ... and the account of that uid: OpenSSH refuses to run as a uid that has no passwd entry
+# ("No user exists for uid"), seen in the pivot lab.
+RUN mkdir -p /run/corvus-pivot \
+    && useradd --system --uid 65533 --no-create-home --home-dir /run/corvus-pivot --shell /usr/sbin/nologin pivot-ssh \
+    && chown 65533:65533 /run/corvus-pivot && chmod 755 /run/corvus-pivot
+# The askpass program of an SSH pivot: what ssh runs to be given its password. It holds none -- it
+# prints the process's own TH_PW -- so it is a file of the image and no secret ever is. (It cannot
+# live in /dev/shm beside the key: Docker mounts that noexec, and ssh reported
+# "ssh_askpass: exec(...): Permission denied" in the pivot lab.)
+RUN printf '#!/bin/sh\n# TurboHarness pivot-ssh: the password ssh asks for, from this process environment.\nprintf %%s "$TH_PW"\n' \
+        > /usr/libexec/th-askpass \
+    && chmod 755 /usr/libexec/th-askpass \
+    && TH_PW=check /usr/libexec/th-askpass | grep -qx check
 CMD ["python", "-m", "turboharness", "runner"]

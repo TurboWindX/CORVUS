@@ -42,6 +42,13 @@ export function NetworkTab({
   const [listenPort, setListenPort] = useState("11601");
   const [agentPath, setAgentPath] = useState("");
   const [reconnect, setReconnect] = useState(false);
+  const [transport, setTransport] = useState<"ligolo" | "ssh">("ligolo");
+  const [sshUser, setSshUser] = useState("");
+  const [sshPort, setSshPort] = useState("22");
+  const [credentialId, setCredentialId] = useState("");
+  // per pivot id: the host key fingerprint the operator confirmed for it (an SSH pivot is pinned to it)
+  const [confirmed, setConfirmed] = useState<Record<string, string>>({});
+  const isSsh = transport === "ssh";
 
   if (error) return <div className="banner error">{error}</div>;
   if (!data) return <div className="empty">Loading…</div>;
@@ -66,11 +73,14 @@ export function NetworkTab({
           listen_port: Number(listenPort) || 11601,
           reconnect,
           agent_path: agentPath.trim(),
+          ...(isSsh ? { transport: "ssh", ssh_user: sshUser.trim(), ssh_port: Number(sshPort) || 22, credential_id: credentialId.trim() } : {}),
         }),
       });
       setAgentAddr("");
       setCidrsText("");
       setAgentPath("");
+      setSshUser("");
+      setCredentialId("");
       await pivotsPoll.refresh();
     });
   };
@@ -172,8 +182,10 @@ export function NetworkTab({
 
       <section className="card">
         <div className="card-head">
-          <h3>Governed pivots (ligolo-ng TUN)</h3>
-          <span className="muted">operator-only · zero-cap proxy in gate · CIDR-locked nftables</span>
+          <h3>Governed pivots (TUN in the gate)</h3>
+          <span className="muted">
+            operator-only · nothing privileged in the gate or the runner · CIDR-locked nftables
+          </span>
         </div>
         {pivots.length === 0 ? (
           <p className="muted">
@@ -197,7 +209,7 @@ export function NetworkTab({
                   </strong>
                   <span className="badge kind">{p.status.replace(/_/g, " ")}</span>
                   <span className="muted">
-                    {p.id} · port {p.listen_port}
+                    {p.id} · {p.kind === "ssh" ? `ssh ${p.ssh_user}@${p.agent_addr}:${p.ssh_port ?? 22}` : `ligolo · port ${p.listen_port}`}
                     {p.requested_by ? ` · by ${p.requested_by}` : ""}
                   </span>
                   {signedIn && act && p.status === "pending_approval" && (
@@ -205,14 +217,19 @@ export function NetworkTab({
                       <button
                         type="button"
                         className="primary"
+                        disabled={p.kind === "ssh" && !confirmed[p.id]}
+                        title={p.kind === "ssh" && !confirmed[p.id] ? "Confirm one of the jump host's keys first" : undefined}
                         onClick={() =>
                           void act(async () => {
-                            await api(`/pivots/${p.id}/approve`, { method: "POST", body: JSON.stringify({}) });
+                            await api(`/pivots/${p.id}/approve`, {
+                              method: "POST",
+                              body: JSON.stringify(p.kind === "ssh" ? { host_key: confirmed[p.id] } : {}),
+                            });
                             await pivotsPoll.refresh();
                           })
                         }
                       >
-                        Approve & Start
+                        {p.kind === "ssh" ? "Approve & log in" : "Approve & Start"}
                       </button>
                       <button
                         type="button"
@@ -253,6 +270,49 @@ export function NetworkTab({
                       <tr>
                         <th>Trimmed (excluded)</th>
                         <td className="error-text">{p.excluded_cidrs.join(", ")}</td>
+                      </tr>
+                    )}
+                    {p.kind === "ssh" && (
+                      <tr>
+                        <th>SSH login</th>
+                        <td>
+                          <code>
+                            {p.ssh_user}@{p.agent_addr}:{p.ssh_port ?? 22}
+                          </code>{" "}
+                          <span className="muted">with depot item {p.credential_id}; nothing is put on the jump host</span>
+                        </td>
+                      </tr>
+                    )}
+                    {p.kind === "ssh" && p.host_key?.fingerprint && p.status !== "pending_approval" && (
+                      <tr>
+                        <th>Pinned host key</th>
+                        <td>
+                          <code>{p.host_key.fingerprint}</code>
+                        </td>
+                      </tr>
+                    )}
+                    {p.kind === "ssh" && p.status === "pending_approval" && (
+                      <tr>
+                        <th>
+                          Jump host's keys
+                          <br />
+                          <span className="muted">confirm one against what you know of this host</span>
+                        </th>
+                        <td style={{ display: "grid", gap: "0.3rem" }}>
+                          {(p.host_keys ?? []).map((key) => (
+                            <label key={key.fingerprint} style={{ display: "flex", gap: "0.4rem", alignItems: "center" }}>
+                              <input
+                                type="radio"
+                                name={`hostkey-${p.id}`}
+                                checked={confirmed[p.id] === key.fingerprint}
+                                onChange={() => setConfirmed((old) => ({ ...old, [p.id]: key.fingerprint }))}
+                              />
+                              <span>
+                                {key.type} <code>{key.fingerprint}</code>
+                              </span>
+                            </label>
+                          ))}
+                        </td>
                       </tr>
                     )}
                     {p.fingerprint && (
@@ -330,29 +390,60 @@ export function NetworkTab({
                 value={cidrsText}
                 onChange={(e) => setCidrsText(e.target.value)}
               />
-              <input
-                type="number"
-                style={{ width: "6.5rem" }}
-                placeholder="Port"
-                value={listenPort}
-                onChange={(e) => setListenPort(e.target.value)}
-              />
-              <input
-                type="text"
-                placeholder="Remote binary path (optional, for Left open)"
-                value={agentPath}
-                onChange={(e) => setAgentPath(e.target.value)}
-              />
+              <select value={transport} onChange={(e) => setTransport(e.target.value as "ligolo" | "ssh")} title="How the tunnel is carried">
+                <option value="ligolo">ligolo agent on the jump host</option>
+                <option value="ssh">SSH login from the harness</option>
+              </select>
+              {isSsh ? (
+                <>
+                  <input type="text" placeholder="SSH user" value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
+                  <input
+                    type="number"
+                    style={{ width: "6.5rem" }}
+                    placeholder="SSH port"
+                    value={sshPort}
+                    onChange={(e) => setSshPort(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Depot item id (password or private key)"
+                    value={credentialId}
+                    onChange={(e) => setCredentialId(e.target.value)}
+                  />
+                </>
+              ) : (
+                <>
+                  <input
+                    type="number"
+                    style={{ width: "6.5rem" }}
+                    placeholder="Port"
+                    value={listenPort}
+                    onChange={(e) => setListenPort(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Remote binary path (optional, for Left open)"
+                    value={agentPath}
+                    onChange={(e) => setAgentPath(e.target.value)}
+                  />
+                </>
+              )}
             </div>
             <div style={{ display: "flex", gap: "1rem", alignItems: "center" }}>
-              <label className="muted" style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}>
-                <input type="checkbox" checked={reconnect} onChange={(e) => setReconnect(e.target.checked)} />
-                Allow 5 min agent reconnect (off by default for immediate kill-switch exit)
-              </label>
+              {isSsh ? (
+                <span className="muted">
+                  The jump host's keys are read by a scan that sends nothing; you confirm one before the login.
+                </span>
+              ) : (
+                <label className="muted" style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}>
+                  <input type="checkbox" checked={reconnect} onChange={(e) => setReconnect(e.target.checked)} />
+                  Allow 5 min agent reconnect (off by default for immediate kill-switch exit)
+                </label>
+              )}
               <button
                 type="button"
                 className="primary"
-                disabled={!agentAddr.trim() || !cidrsText.trim()}
+                disabled={!agentAddr.trim() || !cidrsText.trim() || (isSsh && (!sshUser.trim() || !credentialId.trim()))}
                 onClick={proposePivot}
               >
                 Propose pivot

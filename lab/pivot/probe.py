@@ -3,12 +3,14 @@
     probe.py wait                       until the primary egress lock is up
     probe.py status                     the gate's view, pivots included
     probe.py tcp HOST:PORT...           what the runner can connect to
+    probe.py fetch URL                  sha256 of what the URL returns, its size, and how long it took
     probe.py job MODE TARGET... [--ports 80,443] [--all-protocols]
                                         one nmap job; prints its argv and what it found
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import sys
@@ -42,6 +44,15 @@ def tcp(where: str) -> str:
             return "CONNECTED"
     except OSError as exc:
         return f"no ({type(exc).__name__})"
+
+
+def fetch(url: str) -> str:
+    started, digest, size = time.time(), hashlib.sha256(), 0
+    with urllib.request.urlopen(url, timeout=120) as reply:
+        while chunk := reply.read(1 << 16):
+            digest.update(chunk)
+            size += len(chunk)
+    return f"{digest.hexdigest()} {size} bytes in {time.time() - started:.2f}s"
 
 
 def job(mode: str, targets: list[str], ports: list[int] | None) -> dict:
@@ -100,6 +111,9 @@ def main() -> None:
     elif what == "tcp":
         for where in rest:
             print(f"{where:24} {tcp(where)}")
+    elif what == "fetch":
+        for where in rest:
+            print(f"{where:44} {fetch(where)}")
     elif what == "job":
         ports = None
         if "--ports" in rest:

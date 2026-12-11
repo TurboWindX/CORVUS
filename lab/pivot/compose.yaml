@@ -4,9 +4,12 @@
 #                                                      \-> witness 10.215.120.200 (reachable from
 #                                                           the jump host, outside the approved CIDRs)
 #
-# The gate runs the ligolo-ng proxy without capabilities on a TUN it made itself (pivot0), routes
-# only the approved CIDRs into it, and admits one agent source address. The runner scans through
-# pivot0 with nmap's --unprivileged. A second agent (decoy, 10.215.77.21) must never get in.
+# Two ways through the same jump host, both ending in a TUN the gate made (pivot0):
+#   ligolo: an agent on the jump host calls the ligolo-ng proxy the gate runs (without privileges);
+#   ssh:    the pivot-ssh container logs in to the jump host's SSH (the self-test starts it with
+#           user jdoe) and answers the TUN from that session.
+# In both, the gate routes only the approved CIDRs into the TUN. The runner scans through it with
+# nmap's --unprivileged. A second agent (decoy, 10.215.77.21) must never get in.
 #
 #   docker compose -f lab/pivot/compose.yaml build gate
 #   docker build -f lab/pivot/Dockerfile -t th-pivotlab-jump .
@@ -28,7 +31,8 @@ services:
       TH_RUNNER_URL: http://10.215.250.3:8790
       TH_CONTROL_NET: 10.215.250.0/29
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
-    volumes: ["./engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate"]
+      TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
+    volumes: ["./engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate", "pivot-ctl:/run/corvus-pivot"]
     ports: ["127.0.0.1:8798:8787"]
     networks:
       edge: {}
@@ -55,6 +59,21 @@ services:
       retries: 5
       start_period: 10s
 
+  # The SSH end of an `ssh_tun` pivot: see the main compose.yaml. It shares the gate's namespace.
+  pivot-ssh:
+    <<: *tools
+    command: ["python", "-m", "turboharness", "pivot-ssh"]
+    user: "65533:65533"
+    # TH_PIVOT_TRACE: the TUN stack says every packet (the self-test reads it when a tunnel misbehaves)
+    environment: { TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock, TH_PIVOT_TRACE: "1" }
+    volumes: ["pivot-ctl:/run/corvus-pivot"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    devices: ["/dev/net/tun"]
+    network_mode: service:gate
+    depends_on:
+      gate: { condition: service_healthy, restart: true }
+
   runner:
     <<: *tools
     environment:
@@ -68,10 +87,12 @@ services:
     depends_on:
       gate: { condition: service_healthy, restart: true }
 
-  # A host on the client segment that also sits on an isolated segment: the jump host. Its
-  # agent (started by the self-test) calls the proxy on the gate's lab address.
+  # A host on the client segment that also sits on an isolated segment: the jump host. It runs an
+  # SSH server (the `ssh_tun` transport logs in to it), and the self-test starts a ligolo agent on
+  # it that calls the proxy on the gate's lab address.
   jump:
     image: th-pivotlab-jump
+    command: ["sh", "/lab/jump.sh"]
     volumes: [".:/lab:ro"]
     networks:
       lab: { ipv4_address: 10.215.77.20 }
@@ -94,6 +115,15 @@ services:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     networks: { inner: { ipv4_address: 10.215.120.10 } }
 
+  # A file server with nothing but port 8000, and a 16 MB file of random bytes with its digest
+  # beside it: what comes through a tunnel is compared with it, byte for byte.
+  files:
+    <<: *tools
+    command: >-
+      sh -c "head -c 16777216 /dev/urandom > /srv/big.bin && sha256sum /srv/big.bin > /srv/big.sha
+      && python -m http.server 8000 --directory /srv"
+    networks: { inner: { ipv4_address: 10.215.120.14 } }
+
   # Alive with every port closed: a host discovery must still say "up" for it.
   idle:
     image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
@@ -108,6 +138,7 @@ services:
 volumes:
   data: {}
   gate-ctl: {}
+  pivot-ctl: {}
 
 networks:
   edge: {}

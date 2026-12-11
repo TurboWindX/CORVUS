@@ -44,6 +44,14 @@ MAX_PIVOTS = 1
 # "nobody" in the image; it owns nothing there and belongs to no group.
 PROXY_UID = 65534
 PROXY_GID = 65534
+# The uid of the `pivot-ssh` container's service (ssh and pivot-tun), the other tunnel transport
+# (`ssh_tun`). Its own uid, so that the one proxy can never use what is admitted to the other: the
+# SOCKS port on the loopback is this uid's alone, and its way out is the jump host alone.
+SSH_PROXY_UID = 65533
+SOCKS_BASE_PORT = 10800  # ssh listens here for pivot-tun: pivot0 on 10800, pivot1 on 10801, ...
+SSH_TUN_ADDRESS = "198.18.0.1/30"  # the gate's own address on an SSH pivot's TUN: packets need a source
+SSH_TUN_MTU = 60000  # the tunnel is a stream inside SSH: big packets mean few of them for pivot-tun
+TRANSPORTS = ("ligolo", "ssh")
 DEFAULT_LEASE_TTL_S = 60.0
 MIN_LEASE_TTL_S = 15.0
 MAX_LEASE_TTL_S = 300.0
@@ -73,6 +81,8 @@ class PivotRuleSpec:
     agent_addr: str
     listen_port: int
     cidrs: tuple[str, ...]
+    transport: str = "ligolo"  # ligolo: an input rule admits the agent. ssh: the SOCKS port is one uid's
+    socks_port: int = 0
 
 
 def drop_all_caps_and_nnp() -> None:
@@ -508,6 +518,8 @@ class LivePivot:
     state: str = "waiting_agent"  # waiting_agent | active | lost | stopped
     problem: str = ""
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    transport: str = "ligolo"
+    socks_port: int = 0
 
 
 class PivotManager:
@@ -555,15 +567,28 @@ class PivotManager:
                 return name
         raise PivotGateError("no pivot TUN interface slots available")
 
-    def _create_tun_and_routes(self, interface: str, cidrs: list[str]) -> None:
+    def _create_tun_and_routes(self, interface: str, cidrs: list[str], transport: str = "ligolo") -> None:
+        """The TUN, owned by the uid that opens it, with a route per CIDR.
+
+        transport decides the owner: the ligolo proxy's uid, or the pivot-ssh service's. An SSH
+        pivot's TUN carries an address (its packets leave the runner with that source) and a large
+        MTU: the tunnel is a stream inside SSH, and pivot-tun handles one packet per read."""
+        ssh = transport == "ssh"
         self._run("ip", "link", "del", interface)  # clean any stale interface with the same name
-        code, _, err = self._run("ip", "tuntap", "add", "dev", interface, "mode", "tun", "user", str(PROXY_UID))
+        add = ["ip", "tuntap", "add", "dev", interface, "mode", "tun", "user", str(SSH_PROXY_UID if ssh else PROXY_UID)]
+        code, _, err = self._run(*add)
         if code != 0:
             raise PivotGateError(f"failed to create TUN {interface}: {err.strip()[:200]}")
         code, _, err = self._run("ip", "link", "set", interface, "up")
         if code != 0:
             self._run("ip", "link", "del", interface)
             raise PivotGateError(f"failed to bring UP {interface}: {err.strip()[:200]}")
+        if ssh:
+            self._run("ip", "link", "set", interface, "mtu", str(SSH_TUN_MTU))
+            code, _, err = self._run("ip", "addr", "add", SSH_TUN_ADDRESS, "dev", interface)
+            if code != 0:
+                self._run("ip", "link", "del", interface)
+                raise PivotGateError(f"failed to give {interface} its address: {err.strip()[:200]}")
         for cidr in cidrs:
             code, _, err = self._run("ip", "route", "replace", cidr, "dev", interface)
             if code != 0:
@@ -588,8 +613,16 @@ class PivotManager:
         control_net: str | None,
         lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
         on_before_start: Callable[[], None] | None = None,
+        transport: str = "ligolo",
     ) -> dict:
+        """Make the TUN, its routes and its place in the rules; for a ligolo pivot, start the proxy.
+
+        transport "ssh": the gate makes everything and starts nothing. The ssh and pivot-tun that
+        carry the tunnel run in the pivot-ssh container, started by the core; until it reports the
+        login, the pivot is "waiting_agent", and a job into it is refused."""
         with self._lock:
+            if transport not in TRANSPORTS:
+                raise PivotGateError(f"transport: one of {', '.join(TRANSPORTS)}")
             live_count = sum(1 for p in self._pivots.values() if p.state in ("waiting_agent", "active"))
             if pivot_id in self._pivots:
                 raise PivotGateError(f"pivot {pivot_id} is already present on gate")
@@ -601,8 +634,10 @@ class PivotManager:
             except ValueError as exc:
                 raise PivotGateError(f"invalid agent_addr: {exc}") from exc
             agent_norm = str(agent_ip)
-            if not 1024 <= int(listen_port) <= 65535:
+            if transport == "ligolo" and not 1024 <= int(listen_port) <= 65535:
                 raise PivotGateError(f"listen_port must be 1024..65535, got {listen_port}")
+            if transport == "ssh" and not carrier:
+                raise PivotGateError("an ssh pivot needs the egress adapter: ssh reaches the jump host through it")
 
             # 1. Re-check scope.yaml directly in gate (trim exclusions, refuse if empty).
             allowed, excluded = filter_scope_cidrs(cidrs, scope)
@@ -622,9 +657,12 @@ class PivotManager:
             if not listen_addr:
                 raise PivotGateError(f"carrier adapter {carrier!r} has no IPv{agent_ip.version} address")
 
-            cert_path, key_path, fingerprint = self.cert.ensure()
             interface = self._allocate_interface()
-            self._create_tun_and_routes(interface, allowed)
+            socks_port = SOCKS_BASE_PORT + int(interface[len(_PIVOT_PREFIX):])
+            cert_path = key_path = fingerprint = ""
+            if transport == "ligolo":
+                cert_path, key_path, fingerprint = self.cert.ensure()
+            self._create_tun_and_routes(interface, allowed, transport)
 
             ttl = max(MIN_LEASE_TTL_S, min(MAX_LEASE_TTL_S, float(lease_ttl_s)))
             live = LivePivot(
@@ -641,8 +679,14 @@ class PivotManager:
                 lease_expires=self._clock() + ttl,
                 process=None,
                 state="waiting_agent",
+                transport=transport,
+                socks_port=socks_port if transport == "ssh" else 0,
             )
             self._pivots[pivot_id] = live
+            if transport == "ssh":
+                if on_before_start is not None:
+                    on_before_start()  # the rules of the new pivot are installed before anything uses it
+                return self._view(live, interfaces)
             try:
                 if on_before_start is not None:
                     on_before_start()
@@ -674,6 +718,24 @@ class PivotManager:
                 raise PivotGateError(f"unknown pivot: {pivot_id}")
             ttl = max(MIN_LEASE_TTL_S, min(MAX_LEASE_TTL_S, float(lease_ttl_s)))
             live.lease_expires = self._clock() + ttl
+            return self._view(live, [])
+
+    def set_state(self, pivot_id: str, state: str) -> dict:
+        """What the core reports for a pivot the gate starts nothing for (ssh): its tunnel is up,
+        or it is gone. "lost" takes the pivot down here, as a dead proxy would."""
+        with self._lock:
+            live = self._pivots.get(pivot_id)
+            if live is None:
+                raise PivotGateError(f"unknown pivot: {pivot_id}")
+            if live.transport != "ssh":
+                raise PivotGateError(f"pivot {pivot_id} reports its own state")
+            if state == "active" and live.state == "waiting_agent":
+                live.state = "active"
+            elif state == "lost" and live.state != "stopped":
+                live.problem = "the ssh tunnel ended"
+                self._teardown_tun(live.interface, live.cidrs)
+                del self._pivots[pivot_id]
+                return {"id": pivot_id, "state": "lost"}
             return self._view(live, [])
 
     def stop_pivot(self, pivot_id: str) -> dict:
@@ -774,6 +836,8 @@ class PivotManager:
                     agent_addr=p.agent_addr,
                     listen_port=p.listen_port,
                     cidrs=tuple(p.cidrs),
+                    transport=p.transport,
+                    socks_port=p.socks_port,
                 )
                 for p in self._pivots.values()
                 if p.state in ("waiting_agent", "active") and p.cidrs
@@ -799,6 +863,8 @@ class PivotManager:
             "excluded_cidrs": list(live.excluded_cidrs),
             "state": live.state,
             "problem": live.problem,
+            "transport": live.transport,
+            "socks_port": live.socks_port or None,
             "started_at": live.started_at,
             "lease_remaining_s": max(0, int(live.lease_expires - self._clock())),
             "agent_info": agent_info,

@@ -14,3 +14,10 @@ RUN mkdir -p /tmp/ligolo-extract \
     && install -m 0755 /tmp/ligolo-extract/agent /opt/ligolo-agent \
     && rm -rf /tmp/ligolo-extract /tmp/ligolo-agent.tar.gz \
     && /opt/ligolo-agent -version
+
+# An SSH server, for the `ssh_tun` transport. The distribution's package floats with the
+# distribution: this is a lab host, not something the harness ships.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/sbin/sshd
