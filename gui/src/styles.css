@@ -1,15 +1,15 @@
 :root {
-  --bg: #0f1216;
-  --panel: #171c22;
-  --panel-soft: #13181e;
-  --surface-hover: rgba(255, 255, 255, 0.045);
-  --line: #27303b;
-  --text: #dfe5ec;
-  --muted: #8b97a5;
-  --accent: #4da3ff;
-  --allow: #3fb97a;
-  --ask: #e0a93b;
-  --deny: #e5584f;
+  --bg: #0b090b;
+  --panel: #151114;
+  --panel-soft: #100d10;
+  --surface-hover: rgba(255, 255, 255, 0.05);
+  --line: #2a2026;
+  --text: #ece6e8;
+  --muted: #9a8d94;
+  --accent: #e53945;
+  --allow: #34c77b;
+  --ask: #e8a838;
+  --deny: #ff5460;
   --rail-w: 184px;
   color-scheme: dark;
 }
@@ -17,7 +17,7 @@
 * {
   box-sizing: border-box;
   scrollbar-width: thin;
-  scrollbar-color: #2c3541 transparent;
+  scrollbar-color: #362830 transparent;
 }
 
 *::-webkit-scrollbar {
@@ -30,12 +30,12 @@
 }
 
 *::-webkit-scrollbar-thumb {
-  background: #2c3541;
+  background: #362830;
   border-radius: 999px;
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: #3b4757;
+  background: #4e3843;
 }
 
 body {
@@ -149,15 +149,46 @@ header {
 .brand-mark-img {
   width: 28px;
   height: 28px;
+  border-radius: 6px;
   object-fit: contain;
   flex: none;
-  filter: drop-shadow(0 0 6px rgba(220, 38, 38, 0.35));
+  filter: drop-shadow(0 0 6px rgba(229, 57, 69, 0.35));
 }
 
 .brand-name {
-  letter-spacing: 0.14em;
-  font-weight: 700;
+  letter-spacing: 0.16em;
+  font-weight: 750;
   font-size: 13.5px;
+  color: #f4eef0;
+}
+
+.auth-hero {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 10px;
+}
+
+.corvus-hero-logo {
+  width: 240px;
+  max-width: 100%;
+  height: auto;
+  filter: drop-shadow(0 4px 18px rgba(229, 57, 69, 0.28));
+}
+
+.graph-empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.corvus-empty-logo {
+  width: 220px;
+  max-width: 60%;
+  height: auto;
+  opacity: 0.85;
+  filter: drop-shadow(0 4px 20px rgba(229, 57, 69, 0.22));
 }
 
 .app.rail-collapsed .brand-name {
@@ -1358,9 +1389,9 @@ header .spacer {
 }
 
 .rail-item.active {
-  background: rgba(77, 163, 255, 0.12);
+  background: rgba(229, 57, 69, 0.12);
   color: #eef5ff;
-  border-color: rgba(77, 163, 255, 0.22);
+  border-color: rgba(229, 57, 69, 0.22);
   font-weight: 550;
 }
 
@@ -1426,9 +1457,9 @@ header .spacer {
 }
 
 .rail-pill.tone-accent {
-  background: rgba(77, 163, 255, 0.18);
+  background: rgba(229, 57, 69, 0.18);
   color: #8cc4ff;
-  border: 1px solid rgba(77, 163, 255, 0.35);
+  border: 1px solid rgba(229, 57, 69, 0.35);
 }
 
 .rail-pill.tone-muted {
@@ -1582,7 +1613,7 @@ main.work {
   flex: 1;
   min-height: 0;
   position: relative;
-  background: radial-gradient(circle at 50% 45%, #12171e 0%, var(--bg) 78%);
+  background: radial-gradient(circle at 50% 45%, #171014 0%, var(--bg) 78%);
 }
 
 .graph-toolbar {
@@ -1596,7 +1627,7 @@ main.work {
   padding: 3px;
   border-radius: 8px;
   border: 1px solid var(--line);
-  background: rgba(19, 24, 30, 0.86);
+  background: rgba(18, 14, 17, 0.86);
   backdrop-filter: blur(6px);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
 }
@@ -1624,7 +1655,7 @@ main.work {
 }
 
 .graph-view-seg {
-  background: rgba(11, 15, 20, 0.65);
+  background: rgba(11, 9, 11, 0.65);
 }
 
 .graph-view-seg button {
@@ -1658,12 +1689,12 @@ main.work {
 .host-ports-toggle:hover {
   color: var(--text);
   border-color: var(--accent);
-  background: rgba(77, 163, 255, 0.12);
+  background: rgba(229, 57, 69, 0.12);
 }
 
 .host-ports-toggle.expanded {
   color: var(--accent);
-  border-color: rgba(77, 163, 255, 0.45);
+  border-color: rgba(229, 57, 69, 0.45);
 }
 
 .host-port-pills {
@@ -1679,7 +1710,7 @@ main.work {
   padding: 1px 6px;
   border-radius: 5px;
   border: 1px solid var(--line);
-  background: rgba(11, 15, 20, 0.72);
+  background: rgba(11, 9, 11, 0.72);
   color: var(--text);
   font-size: 10.5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -1695,19 +1726,19 @@ main.work {
 .port-pill.more {
   color: var(--accent);
   border-style: dashed;
-  border-color: rgba(77, 163, 255, 0.45);
-  background: rgba(77, 163, 255, 0.08);
+  border-color: rgba(229, 57, 69, 0.45);
+  background: rgba(229, 57, 69, 0.08);
   cursor: pointer;
 }
 
 .port-pill.more:hover {
-  background: rgba(77, 163, 255, 0.16);
+  background: rgba(229, 57, 69, 0.16);
 }
 
 .react-flow__node.service.ephemeral {
   border-style: dashed;
   border-color: rgba(139, 151, 165, 0.45);
-  background: rgba(19, 24, 30, 0.78);
+  background: rgba(18, 14, 17, 0.78);
   color: var(--muted);
 }
 
@@ -1739,7 +1770,7 @@ main.work {
 }
 
 .react-flow__controls-button {
-  background: rgba(19, 24, 30, 0.9) !important;
+  background: rgba(18, 14, 17, 0.9) !important;
   border-bottom-color: var(--line) !important;
   color: var(--muted) !important;
   fill: currentColor !important;
@@ -1760,7 +1791,7 @@ main.work {
 }
 
 .react-flow__node.node.selected {
-  box-shadow: 0 0 0 2px rgba(77, 163, 255, 0.4), 0 4px 14px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 0 0 2px rgba(229, 57, 69, 0.4), 0 4px 14px rgba(0, 0, 0, 0.45);
 }
 
 .side {
@@ -1781,10 +1812,10 @@ main.work {
 @keyframes th-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(77, 163, 255, 0.6);
+    box-shadow: 0 0 0 0 rgba(229, 57, 69, 0.6);
   }
   50% {
-    box-shadow: 0 0 0 7px rgba(77, 163, 255, 0);
+    box-shadow: 0 0 0 7px rgba(229, 57, 69, 0);
   }
 }
 
@@ -2170,13 +2201,13 @@ main.work {
 .send-btn {
   padding: 6px 16px;
   font-weight: 550;
-  background: rgba(77, 163, 255, 0.16);
-  border-color: rgba(77, 163, 255, 0.45);
+  background: rgba(229, 57, 69, 0.16);
+  border-color: rgba(229, 57, 69, 0.45);
   color: #d8ebff;
 }
 
 .send-btn:hover:not(:disabled) {
-  background: rgba(77, 163, 255, 0.25);
+  background: rgba(229, 57, 69, 0.25);
   border-color: var(--accent);
   color: #ffffff;
 }
@@ -2727,8 +2758,8 @@ button.primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: rgba(77, 163, 255, 0.1);
-  border: 1px solid rgba(77, 163, 255, 0.22);
+  background: rgba(229, 57, 69, 0.1);
+  border: 1px solid rgba(229, 57, 69, 0.22);
   color: var(--accent);
   flex: none;
 }
@@ -2841,8 +2872,8 @@ button.primary {
 
 .provider-card.selected {
   border-color: var(--accent);
-  background: rgba(77, 163, 255, 0.08);
-  box-shadow: 0 0 0 1px rgba(77, 163, 255, 0.25);
+  background: rgba(229, 57, 69, 0.08);
+  box-shadow: 0 0 0 1px rgba(229, 57, 69, 0.25);
 }
 
 .provider-card.is-active {
@@ -2947,8 +2978,8 @@ button.primary {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: rgba(77, 163, 255, 0.16);
-  border: 1px solid rgba(77, 163, 255, 0.4);
+  background: rgba(229, 57, 69, 0.16);
+  border: 1px solid rgba(229, 57, 69, 0.4);
   color: var(--accent);
   font-size: 11.5px;
   font-weight: 700;
@@ -2987,8 +3018,8 @@ button.primary {
   align-items: center;
   padding: 5px 12px;
   border-radius: 6px;
-  background: rgba(77, 163, 255, 0.18);
-  border: 1px solid rgba(77, 163, 255, 0.48);
+  background: rgba(229, 57, 69, 0.18);
+  border: 1px solid rgba(229, 57, 69, 0.48);
   color: #e4f1ff;
   text-decoration: none;
   font-weight: 550;
@@ -2996,7 +3027,7 @@ button.primary {
 }
 
 .oauth-open-btn:hover {
-  background: rgba(77, 163, 255, 0.28);
+  background: rgba(229, 57, 69, 0.28);
   border-color: var(--accent);
   color: #fff;
 }
@@ -3094,7 +3125,7 @@ button.primary {
 }
 
 .eng-drop-item.active {
-  background: rgba(77, 163, 255, 0.12);
+  background: rgba(229, 57, 69, 0.12);
   color: #eef5ff;
   opacity: 1;
 }
@@ -3131,7 +3162,7 @@ button.primary {
 
 .eng-row.selected {
   border-color: var(--accent);
-  background: rgba(77, 163, 255, 0.08);
+  background: rgba(229, 57, 69, 0.08);
 }
 
 .eng-row.is-active {
@@ -3303,8 +3334,8 @@ button.primary {
   align-items: center;
   padding: 4px 10px;
   border-radius: 6px;
-  border: 1px solid rgba(77, 163, 255, 0.45);
-  background: rgba(77, 163, 255, 0.14);
+  border: 1px solid rgba(229, 57, 69, 0.45);
+  background: rgba(229, 57, 69, 0.14);
   color: #d8ebff;
   font-size: 12px;
   font-weight: 550;
@@ -3808,7 +3839,7 @@ table.scope td {
 .intel-feed-pill {
   border: 1px solid var(--line);
   border-radius: 7px;
-  background: rgba(11, 15, 20, 0.55);
+  background: rgba(11, 9, 11, 0.55);
   padding: 9px 12px;
   display: grid;
   gap: 4px;
@@ -3865,12 +3896,12 @@ table.scope td {
 .intel-row {
   border: 1px solid var(--line);
   border-radius: 7px;
-  background: rgba(11, 15, 20, 0.48);
+  background: rgba(11, 9, 11, 0.48);
   overflow: hidden;
 }
 
 .intel-row.open {
-  border-color: rgba(77, 163, 255, 0.45);
+  border-color: rgba(229, 57, 69, 0.45);
 }
 
 .intel-row-head {
@@ -3914,7 +3945,7 @@ table.scope td {
   padding: 10px 12px 12px;
   display: grid;
   gap: 10px;
-  background: rgba(11, 15, 20, 0.35);
+  background: rgba(11, 9, 11, 0.35);
 }
 
 .intel-row-body p {
@@ -4009,7 +4040,7 @@ table.scope td {
   gap: 8px;
   padding: 6px 8px;
   border-radius: 6px;
-  background: rgba(11, 15, 20, 0.5);
+  background: rgba(11, 9, 11, 0.5);
   border: 1px solid var(--line);
   font-size: 12.5px;
 }
@@ -4028,7 +4059,7 @@ table.scope td {
   border: 1px solid var(--line);
   border-radius: 7px;
   padding: 10px;
-  background: rgba(11, 15, 20, 0.35);
+  background: rgba(11, 9, 11, 0.35);
   display: grid;
   gap: 8px;
 }

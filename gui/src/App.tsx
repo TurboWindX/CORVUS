@@ -163,6 +163,9 @@ function SetupForm({ act, done }: { act: Act; done: () => void }) {
         });
       }}
     >
+      <div className="auth-hero">
+        <img src="/corvus-logo.png" alt="CORVUS" className="corvus-hero-logo" />
+      </div>
       <h3>First run: set the operator passphrase</h3>
       <p className="muted">
         The one-time setup token is printed in the core log (<code>docker compose logs core</code>). The passphrase is

@@ -463,8 +463,13 @@ export function LiveGraph({
       <DirectoryBar info={data?.directory} feed={directory.feed} state={directory.state} />
       <div className="graph-canvas" ref={canvas}>
         {surface === "assets" && hosts === 0 && (
-          <div className="empty">
-            {activity.length ? "Looking for live hosts…" : "No hosts yet. Start with the first step in the Mission panel, or ask the assistant below."}
+          <div className="empty graph-empty-hero">
+            <img src="/corvus-logo.png" alt="" aria-hidden="true" className="corvus-empty-logo" />
+            <div>
+              {activity.length
+                ? "Looking for live hosts…"
+                : "No hosts yet. Start with the first step in the Mission panel, or ask the assistant below."}
+            </div>
           </div>
         )}
         <div className="graph-toolbar">
@@ -563,7 +568,7 @@ export function LiveGraph({
               }}
               onPaneClick={() => select(null)}
             >
-              <Background color="#25303e" gap={22} size={1.25} />
+              <Background color="#2f2128" gap={22} size={1.25} />
               <Controls showInteractive={false} />
             </ReactFlow>
           </>
