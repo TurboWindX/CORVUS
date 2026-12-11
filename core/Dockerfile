@@ -1,13 +1,13 @@
 # Build context is the repository root (see compose.yaml).
 
-FROM node:22-alpine AS gui
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS gui
 WORKDIR /gui
 COPY gui/package.json gui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY gui/ ./
 RUN npm run build
 
-FROM python:3.13-slim AS base
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY core/pyproject.toml ./
@@ -80,7 +80,7 @@ FROM ghcr.io/pennyw0rth/netexec:latest@sha256:e890122547098ad02aaec2c59020d6f8f3
 # The tools, on the bare Python image and under a stage of their own. The harness's own code goes
 # in on top of them at the very end (the runner stage below): installing the tools takes minutes,
 # and while they sat above the code every change to the code reinstalled all of them.
-FROM python:3.13-slim AS tools
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS tools
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN apt-get update \
@@ -201,6 +201,44 @@ RUN mkdir -p /opt/adidnsdump /opt/pygpoabuse \
     && for name in ntlmrelayx.py getST.py ticketer.py secretsdump.py; do \
          "$name" --help >/dev/null || { echo "impacket example does not answer --help any more: $name" >&2; exit 1; }; \
        done
+
+# Responder is in the image (lgandx/Responder): the LLMNR/NBT-NS/mDNS poisoner and its
+# authentication-capture servers, run as a listener session (tools/responder.py, playbooks/
+# relay_session.py). Not on PyPI under its own name ("responder" is taken there), so the archive of
+# one commit is unpacked, pinned by that commit and by the digest of the archive. Its extra tools
+# (tools/: MultiRelay, the ICMP redirect, the SQL and SMB fingerers) are not taken: the harness calls
+# Responder.py alone, and none of those is wired. A venv of its own, because utils.py exits at import
+# without netifaces and aioquic, whatever the configuration says; netifaces publishes no wheel for
+# this platform, so it is compiled and the compiler is removed again. pyasn1 is here at the version
+# impacket's venv pins, for the RDP server. The HTTPS server's certificate and key are not in the
+# archive (upstream generates them and keeps them out of its repository): the tool's own script
+# makes them at build, a self-signed pair with no name in it. The build-time check prints the
+# tool's help from another directory (nothing else is written under /opt/responder); none runs an
+# attack.
+# A session copies the tree into its own workspace and rewrites the copy's configuration: who it may
+# answer is never a file of the image's. tools/responder.py's command line and configuration are
+# held to the tool's own files by tests/test_responder.py, and its options to the manifest by USES.
+ADD --checksum=sha256:df06ec0fbe922f0d4d9b80dd8b7a2d2a3bd3c9eb930ac67450846bfc46b15d39 \
+    https://codeload.github.com/lgandx/Responder/tar.gz/424fbe53d6a61824e3c7685fe5f69668721b821e /tmp/responder.tar.gz
+RUN mkdir -p /opt/responder \
+    && tar xzf /tmp/responder.tar.gz -C /opt/responder --strip-components=1 \
+    && rm /tmp/responder.tar.gz \
+    && rm -rf /opt/responder/tools /opt/responder/logs /opt/responder/macOS_Launcher.sh \
+    && python3 -m venv /opt/responder-venv \
+    && /opt/responder-venv/bin/pip install --no-cache-dir aioquic==1.9.3 pyasn1==0.6.5 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && /opt/responder-venv/bin/pip install --no-cache-dir netifaces==0.11.0 \
+    && apt-get purge -y --auto-remove gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && cd /opt/responder \
+    && bash certs/gen-self-signed-cert.sh \
+    && cd /tmp \
+    && /opt/responder-venv/bin/python /opt/responder/Responder.py --help >/dev/null \
+    && /opt/responder-venv/bin/python -c "import netifaces, aioquic, pyasn1" \
+    && test -f /opt/responder/Responder.conf \
+    && test -s /opt/responder/certs/responder.crt \
+    && test -s /opt/responder/certs/responder.key
 
 # The remote SharpHound collector (sharphound.py execs `bloodhound-ce-python`): BloodHound CE's
 # Python ingestor, the format GOAD and BloodHound CE read. In a venv of its own, like the others:

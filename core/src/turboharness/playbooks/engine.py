@@ -86,7 +86,7 @@ class PlaybookDef(BaseModel):
 # registry), and the definitions that are not acting plans at all.
 _ACTING_KIND_OF = {"collection": "collect", "recon_asrep": "enum", "adcs_find": "certipy_find",
                    "adcs_exploit": "certipy_esc", "adcs_adwrite": "certipy_adwrite"}
-_NOT_ACTING = ("network_scan", "relay")  # prefixes: the nmap scan; the relay subsystem (relay:<scenario>)
+_NOT_ACTING = ("network_scan", "relay", "responder")  # prefixes: the nmap scan; the relay subsystem (relay:<scenario>); Responder sessions
 
 
 def load_acting_tools() -> list[str]:

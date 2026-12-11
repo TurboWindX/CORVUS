@@ -48,6 +48,19 @@ FINISHED = (
 # of them. The sentences are fixed; the numbers are counted here, off the depot's and the plan's
 # own metadata. Nothing from a target goes into them.
 HEAD = "[From the harness, not typed by the operator.] {plans} finished. "
+# Said once per engagement, after the first scan that found live hosts. Responder in analyze mode is
+# The Hacker Recipes' first Responder step (ad/recon/responder.md), and the harness runs it as a
+# passive listener: nothing is answered. It is the precondition check for the poisoning mode.
+RESPONDER_HINT = (
+    "The first Responder step in The Hacker Recipes is its analyze mode, and the harness runs it as a "
+    "passive listener: relay_start with scenario responder_listen watches LLMNR, NBT-NS and mDNS "
+    "requests and answers nothing (it is passive, so it comes up on its own). Its relay_status says "
+    "within minutes whether those protocols are in use here, which hosts use them and which names "
+    "they fail to resolve: what the poisoning mode (responder_poison, targets only) needs to be "
+    "worth proposing, and what a host that asks is a host a coercion may work on. It hears only what "
+    "reaches the runner's own link: behind a routed VPN a count of zero means nothing, so say which "
+    "of the two it is. relay_stop it when the picture is there. "
+)
 # A murder of crows. The words are fixed; what varies (a murder id core made, a crow's name, its
 # status word, counts) the harness made too. What a crow REPORTED is never quoted here: it is a
 # worker's text, written under what the target printed, and the brain reads it through
@@ -213,6 +226,7 @@ class Proposer:
         self._file = Path(harness.dir) / "assistant.json"
         self.enabled, self.kicked_off = True, False
         self._announced: list[str] = []  # the domains already announced as taken (objective reached)
+        self._responder_said = False    # the passive-listener hint: once per engagement
         self._host_facts_said: set = set()  # (address, signing, is a DC) already said for a host
         self._load()
         # plans that were already over when the core started are old news
@@ -235,13 +249,15 @@ class Proposer:
             data = json.loads(self._file.read_text(encoding="utf-8"))
             self.enabled, self.kicked_off = bool(data.get("enabled", True)), bool(data.get("kicked_off", False))
             self._announced = [str(name) for name in data.get("objective_announced", [])][:50]
+            self._responder_said = bool(data.get("responder_hint", False))
         except (OSError, ValueError):
             pass
 
     def _save(self) -> None:
         self._file.parent.mkdir(parents=True, exist_ok=True)
         self._file.write_text(json.dumps({"enabled": self.enabled, "kicked_off": self.kicked_off,
-                                         "objective_announced": self._announced}), encoding="utf-8")
+                                         "objective_announced": self._announced,
+                                         "responder_hint": self._responder_said}), encoding="utf-8")
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
@@ -348,6 +364,7 @@ class Proposer:
             self._objective(taken)
             self._campaign(taken)
             self._advisories(taken)
+            self._responder_hint(taken)
             return FINISHED.format(plans=said) + "".join(taken)
         sentences, uncracked = [], self._uncracked()
         for plan in finished:
@@ -696,6 +713,21 @@ class Proposer:
                 "call procedure('advisory-triage') and intel_matches to review them and separate exact-version hits "
                 "from product-only patch-verification leads. "
             )
+
+    def _responder_hint(self, sentences: list) -> None:
+        """The passive listener, suggested once: after a scan found live hosts, when no Responder
+        listen session was ever proposed here. Nothing from a target is in it."""
+        try:
+            hosts = getattr(self.harness, "store", None).hosts
+            live = sum(1 for host in hosts.values() if isinstance(host, dict) and host.get("ports"))
+            sessions = self.harness.relays.list() if getattr(self.harness, "relays", None) is not None else []
+        except Exception:  # noqa: BLE001 -- never let a hint break a nudge
+            return
+        if self._responder_said or not live or any(s.scenario.value == "responder_listen" for s in sessions):
+            return
+        self._responder_said = True
+        self._save()
+        sentences.append(RESPONDER_HINT)
 
     def _host_facts(self, plan, sentences: list) -> None:
         """What NetExec said about the hosts this plan's tool connected to over SMB -- said once per

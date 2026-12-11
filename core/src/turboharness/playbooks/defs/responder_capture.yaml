@@ -1,0 +1,39 @@
+# Responder (lgandx/Responder) in analyze mode with its capture servers on, run as a session of the
+# relay subsystem (relay_start, scenario responder_capture). Not run through PlaybookEngine steps;
+# this def exists so "responder:capture" is a LOADABLE playbook a mandate can list, and for the
+# tradecraft. steps is empty by design.
+id: "responder:capture"
+title: "Responder: capture servers (no poisoning)"
+description: >
+  Authentication-capture servers on the runner (SMB, HTTP and HTTPS, LDAP, DNS, RPC, RDP, WinRM,
+  Kerberos, MSSQL, FTP, POP, IMAP, SMTP, SNMP, MQTT): a host made to authenticate toward the
+  listener has its challenge/response written down, with a fixed challenge so it can be cracked.
+  No name request is answered. MITRE ATT&CK T1557 (adversary-in-the-middle): an NTLM response is
+  captured at a server the host was brought to.
+action_class: intrusive
+tradecraft:
+  when: >
+    When a host can be made to authenticate toward the runner (a coercion works on it) and there is
+    no relay target worth pointing it at, or the relay was refused (SMB signing, a patched
+    channel). What the host sends is a challenge/response of one of its accounts: crack it for the
+    password, or keep the cleartext a simple protocol hands over.
+  prerequisites:
+    - "A host to coerce, in scope, and a held login to reach its RPC (`credential_id`): the same as for any coercion."
+    - "A `listener_ip`: an address of the runner itself, one the host can reach."
+    - "`targets`: the addresses or ranges the session is about. They are its record against the scope policy; the servers themselves answer ANY host that connects to them (Responder's servers do not read the list)."
+    - "No NTLM relay listener up: both bind the same ports (445, 80, 443, 389, 88). `relay_stop` the other first; the harness refuses the second."
+  selection:
+    - "Drive it with `relay_coerce` at the session (`session_id`, a victim, a method), or with a `coerce` plan whose `listener_ip` is the runner's address: both make the host authenticate toward the capture servers."
+    - "Use `responder_poison` instead when no host can be coerced: it brings hosts in by answering their name requests."
+    - "Use an NTLM relay scenario instead when the authentication is worth more replayed than cracked."
+  chain:
+    - "Nothing is collected before the stop. `relay_stop` files every capture in the depot: an NTLM response as a hash item (`netntlmv2`, or `netntlmv1`), a cleartext password as a password item, both found on the host that sent them (loot_list by host)."
+    - "Propose `crack` for the hash items. The challenge is fixed (`1122334455667788`), the form hashcat takes as one job."
+    - "A cracked user's password is a login for that user on every host of its domain; a machine account's response does not crack in practice."
+  cautions:
+    - "The servers answer any host that reaches them, in scope or not: nothing is sent to a host first (no poisoning), so only a host already pointed here, or coerced here, ever talks to them."
+    - "A capture is a refused logon on the client's side: the share, the printer or the session it wanted fails. After the first authentication of a connection is captured, the server answers ACCOUNT_DISABLED (Responder's upstream default, kept), so that the client offers its other accounts; that can break what the client was doing."
+    - "A row Responder writes in a format the depot does not crack (a Kerberos pre-auth) is kept in the depot as an `other` item with that said in its note: it is for the operator to convert, not for `crack`."
+    - "A listener is a live foothold: `relay_stop` it when the work is done; the kill switch stops every listener."
+    - "Proven only on the harness's own throwaway network (core/scripts/e2e_stack.py): Responder started on the configuration the harness writes, heard a real LLMNR query from one container, and in poison mode answered it for the target and not for a host outside the targets. It has never run on an engagement's segment, and no real authentication has been captured yet: the capture rows are filed by code written against the tool's source."
+steps: []

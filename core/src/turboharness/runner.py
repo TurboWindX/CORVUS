@@ -34,8 +34,8 @@ from .settings import Settings
 from .tools import (
     addcomputer, adaccount, certipy, certlogin, dnsrecords, esc5, gettgt, gpoabuse, cracker, dacl, dcsync, delegation, dpapi, fileread, gpp, kerberoast, ldap_enum, lsass, nmap,
     mssql, netexec, nxc_reads, tickets,
-    nopac, relay, remote_exec, resolver, secretsdump, sharphound, shadowcred, spider, spray, ticketer,
-    trust_abuse,
+    nopac, relay, remote_exec, resolver, responder, secretsdump, sharphound, shadowcred, spider, spray,
+    ticketer, trust_abuse,
     zerologon,
 )
 
@@ -2166,7 +2166,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         """The status a poll may see: liveness + the AD-write METADATA, never a secret. Parses the
         buffer but drops the secret-bearing fields (passwords, PFX paths, cert ids)."""
         outcome = relay.parse_relay_outcome(rec["stdout"])
-        return {
+        status = {
             "id": rec["id"], "status": rec["status"], "scenario": rec["scenario"],
             "started": rec["started"], "note": rec.get("note", ""),
             "changes": outcome["changes"],                       # metadata only (rbcd/computer/shadowcred)
@@ -2183,6 +2183,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                            "LAPS passwords" in rec["stdout"], "gMSA passwords" in rec["stdout"],
                            "Executing SQL:" in rec["stdout"], "DONE - attack finished" in rec["stdout"]]),
         }
+        if responder.is_responder(str(rec["scenario"])):
+            # counts and the names asked for: a poll never sees a capture. The database is read
+            # while the process writes to it; a moment it cannot be read is said, not hidden.
+            try:
+                status["responder"] = responder.summarize(
+                    responder.read_session(Path(rec["workdir"]) / "responder"))
+            except Exception as exc:  # noqa: BLE001 -- a poll must not fail the status
+                status["responder"] = {"unavailable": type(exc).__name__}
+        return status
 
     # -- what the runner checks before it starts anything ---------------------------------------
     # One helper per endpoint, all the same shape: the addresses the scope policy and the egress
@@ -2658,7 +2667,30 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                       lambda job, wd: run_zerologon(job, wd, request, egress))
 
     def _relay_targets(req: relay.RelayStartSpec) -> list[str]:
+        """The addresses checked before a listener comes up: a relay's target; a Responder
+        session's targets, which may be ranges (each written back as a strict network: no host bits)."""
+        if responder.is_responder(req.scenario.value):
+            out = []
+            for target in req.targets:
+                try:
+                    out.append(str(ipaddress.ip_network(str(target).strip(), strict=True)))
+                except ValueError:
+                    raise HTTPException(409, f"{target} is not an address or a range with no host bits. Nothing was sent.")
+            return out
         return [_address(req.relay_target, "the relay needs its target")]
+
+    def _responder_ports_taken(mode: str) -> str:
+        """Why a Responder session cannot start now ("" when it can): its poisoners are the only
+        ones on three UDP ports, and its servers bind the same ports an NTLM relay's listener does.
+        The second to start would lose them without a word, and a capture lost that way reads as
+        "nothing came in"."""
+        for other in relays.values():
+            if other["status"] != "listening":
+                continue
+            other_mode = responder.mode_of(str(other.get("scenario")))
+            if other_mode or mode != "listen":
+                return f"the listener {other['id']} ({other.get('scenario')}) is up and holds what this one binds: stop it first"
+        return ""
 
     def _nxc_reads_targets(req: nxc_reads.NxcReadRequest) -> list[str]:
         return [_address(req.host, "nxc_reads needs the host's address")]
@@ -2689,16 +2721,39 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         It runs in a workspace of its own (the same environment policy as every tool), which is
         shredded when the session ends, and stays up until stopped. No secret is in its argv: a
         relay uses the victim's own authentication."""
-        await _gate(_relay_targets(request), request.action_class(), read=False, cap=False)
+        egress = await _gate(_relay_targets(request), request.action_class(), read=False, cap=False)
         if len([r for r in relays.values() if r["status"] == "listening"]) >= settings.max_parallel_jobs:
             raise HTTPException(429, "too many listeners running")
+        mode = responder.mode_of(request.scenario.value)
+        if mode or any(responder.is_responder(str(r.get("scenario"))) and r["status"] == "listening"
+                       for r in relays.values()):
+            taken = _responder_ports_taken(mode or "")
+            if taken:
+                raise HTTPException(409, taken + ". Nothing was started.")
 
         sid = f"relay-{uuid.uuid4().hex[:8]}"
         try:
             workdir = _workspace(sid, memory=True)
         except OSError as exc:
             raise HTTPException(507, f"could not create the listener's workspace: {exc}")
-        argv = relay.build_relay_argv(request, output_base=str(workdir / "loot"))
+        if mode:
+            # Responder runs from a copy of its own directory inside the workspace: it reads its
+            # configuration, and writes its database and logs, next to its script. The copy holds
+            # the session's whole configuration (who it may answer) and, later, every capture;
+            # it is in memory and goes with the workspace.
+            try:
+                upstream = (responder.RESPONDER_TREE / "Responder.conf").read_text(encoding="utf-8")
+                poison = mode == "poison"
+                responder.stage(workdir / "responder", upstream, mode,
+                                targets=request.targets if poison else None,
+                                names=request.names if poison else None)
+                argv = responder.build_argv(workdir / "responder", interface=egress["interface"], mode=mode,
+                                            wpad=request.wpad)
+            except (OSError, ValueError) as exc:
+                _shred(workdir)
+                raise HTTPException(507, f"Responder could not be prepared: {exc}") from exc
+        else:
+            argv = relay.build_relay_argv(request, output_base=str(workdir / "loot"))
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
@@ -2775,8 +2830,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 await proc.wait()
         workdir = Path(rec["workdir"])
         try:
-            payload = _relay_collect(rec) if workdir.exists() else {
-                "hashes": [], "pfx": {}, "outcome": relay.parse_relay_outcome(rec["stdout"])}
+            if responder.is_responder(str(rec.get("scenario"))) and workdir.exists():
+                # what Responder heard and captured is in the copy's database: read it whole and
+                # hand it to the core; the copy itself goes with the workspace, below
+                payload = {"responder": responder.read_session(workdir / "responder")}
+            else:
+                payload = _relay_collect(rec) if workdir.exists() else {
+                    "hashes": [], "pfx": {}, "outcome": relay.parse_relay_outcome(rec["stdout"])}
+                if responder.is_responder(str(rec.get("scenario"))):
+                    payload = {"responder": {"requests": [], "captures": []}}
         except Exception as exc:
             # The listener is down and the workspace goes below either way. What it relayed is then
             # lost to the depot: say so in the payload instead of failing the request, so that the
@@ -2784,6 +2846,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             # looking live or reporting a clean stop with nothing stored.
             payload = {"hashes": [], "pfx": {},
                        "lost": f"the runner could not read the listener's loot back ({type(exc).__name__})"}
+            if responder.is_responder(str(rec.get("scenario"))):
+                payload["responder"] = {"requests": [], "captures": []}
         finally:
             _shred(workdir)                       # wipe cleartext loot even on a collect error
             if rec["status"] != "failed":

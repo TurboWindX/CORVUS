@@ -1,0 +1,41 @@
+# Responder (lgandx/Responder) answering LMNR, NBT-NS and mDNS requests, run as a session of the
+# relay subsystem (relay_start, scenario responder_poison). Not run through PlaybookEngine steps;
+# this def exists so "responder:poison" is a LOADABLE playbook a mandate can list, and for the
+# tradecraft. steps is empty by design.
+id: "responder:poison"
+title: "Responder: poison name requests (targets only)"
+description: >
+  Answer the LLMNR, NBT-NS and mDNS requests of the hosts named in `targets`, so that they take the
+  runner for the name they asked for and authenticate to its capture servers. No other host on the
+  link is answered. MITRE ATT&CK T1557.001 (LLMNR/NBT-NS/mDNS poisoning).
+action_class: intrusive
+tradecraft:
+  when: >
+    When `responder:listen` showed name requests on the segment (the protocol is in use), when no
+    host can be coerced, and when a login or a hash is worth more than the noise: a host that fails
+    to resolve a name in DNS asks the link, takes the answer, and authenticates to what answered.
+    The first minutes of a working day are when users open shares and printers.
+  prerequisites:
+    - "The runner on the SAME link as the targets (see `responder:listen`): over a routed link nothing is answered, because nothing is heard."
+    - "`targets`: the addresses, or ranges, to answer, in scope. They are Responder's own `RespondTo` list: a host not in it is never answered, whatever it asks."
+    - "A `listener_ip`: an address of the runner itself."
+    - "No NTLM relay listener and no other Responder session up: both hold the same ports, and two poisoners race for the segment's requests. `relay_stop` them first; the harness refuses the second."
+    - "Intrusive: nothing comes up until the operator approves, unless a mandate lists `responder` or `responder:poison` (`autonomy_status`). A `relay` mandate does not cover it."
+  selection:
+    - "`targets` is the choice that matters. Single addresses for chosen hosts; the engagement's own range for every host in scope. An address the scope policy leaves out is dropped and named on the session's note."
+    - "`names` narrows it further: answer requests for these names only (WPAD, a file server, a print server). Without it every name a target fails to resolve is answered, typos included: the most visible way to run it."
+    - "`wpad` starts the WPAD rogue proxy too: the targets' browsers then send their requests through the runner. The most productive option and the most visible one (a proxy sign-in on each desktop); off by default."
+    - "Use `responder:capture` when the hosts can be coerced instead: the same servers, no answer on the link."
+  chain:
+    - "`relay_status` shows what was answered and what came in, live. Nothing is collected before the stop."
+    - "`relay_stop` files every capture in the depot: an NTLM response as a hash item (`netntlmv2`, `netntlmv1`), a cleartext password as a password item, found on the host that sent it. Propose `crack` for the hash items: the challenge is fixed (`1122334455667788`)."
+    - "A cracked password is a login for that account. A machine account's response does not crack in practice."
+    - "The requests a target asked for are kept as an artifact of the engagement at the stop: which host wanted which name is a map of what the segment uses."
+  cautions:
+    - "Every answer breaks the lookup it answers: the share, printer or session the user or the program wanted is not found, it is the runner. That is the attack, and it is visible on every target at once."
+    - "Responder here captures; it does not relay. To replay an authentication rather than crack it, `relay_stop` this session and start an NTLM relay scenario: the two cannot be up together."
+    - "Not offered, on purpose: DHCP and DHCPv6 poisoning, router advertisements, forced WPAD authentication, the proxy's own authentication, Basic auth, and the LM and ESS downgrades. Each is a prompt on a user's desktop, a network disruption, or code served to a host."
+    - "A host outside `targets` is never answered, and its requests are not shown either (Responder drops them first): read `responder:listen` for the whole segment."
+    - "A listener is a live foothold: `relay_stop` it when the work is done; the kill switch stops every listener."
+    - "Proven only on the harness's own throwaway network (core/scripts/e2e_stack.py): Responder started on the configuration the harness writes, heard a real LLMNR query from one container, and in poison mode answered it for the target and not for a host outside the targets. It has never run on an engagement's segment, and no real authentication has been captured yet: the capture rows are filed by code written against the tool's source."
+steps: []

@@ -60,6 +60,7 @@ USES = {
     "gpp": ["nxc smb"], "spider": ["nxc smb"], "dcsync": ["nxc smb"],
     "lsass": ["nxc smb"], "dpapi": ["nxc smb"], "nopac": ["nxc smb"], "zerologon": ["nxc smb"],
     "relay": ["nxc smb", "ntlmrelayx.py"],
+    "responder": ["Responder.py"],
     "ticketer": ["ticketer.py"], "trust_abuse": ["raiseChild.py"],
     "secretsdump": ["nxc smb", "secretsdump.py"],  # both routes the recipe lists
     "cracker": ["hashcat"],
@@ -183,7 +184,12 @@ def test_the_manifest_was_taken_from_the_versions_the_image_pins():
 def test_every_tool_module_is_accounted_for():
     """A new tool module that nobody added to USES would not be checked at all. There is no
     allowance for a module that is written but not wired: wire it and add it in the same change.
-    (There used to be one, pinned to a handoff note that lived outside the published tree.)"""
+    (There used to be one, pinned to a handoff note that lived outside the published tree.)
+
+    `relay` is the one standing exception: ntlmrelayx's vector is pinned by tests/test_relay.py
+    against impacket's own argparse, listener by listener. Responder is in the manifest like every
+    other tool; what the manifest cannot hold -- the configuration the harness writes into the
+    tool's own Responder.conf -- is pinned by tests/test_responder.py against the tool's files."""
     unchecked = sorted(p.stem for p in TOOLS.glob("*.py")
                        if p.stem not in USES and p.stem not in ("__init__", "relay", "tickets", "ticketlogin"))  # tickets, ticketlogin: no command of their own
     assert not unchecked, f"tool modules with no usage check: {unchecked}"

@@ -317,9 +317,11 @@ export interface RelayLive {
   started?: string;
 }
 
-export interface RelaySession extends Omit<CoreRelaySession, "live" | "start_spec"> {
+export interface RelaySession extends Omit<CoreRelaySession, "live" | "start_spec" | "resolver"> {
   start_spec: Partial<RelayStartSpec> & Record<string, unknown>;
   live?: RelayLive;
+  // what a Responder session heard (counts and names); absent on an NTLM relay and until it starts
+  resolver?: Record<string, unknown>;
 }
 
 export interface Mandate extends CoreMandate {

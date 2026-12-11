@@ -66,6 +66,26 @@ first = ipaddress.ip_address(found["addresses"]["example.com"][0])
 print("example.com=%s (%s) unresolved=%s nothing_answered=%s" % (first, "IPv4" if first.version == 4 else "IPv6!", found["unresolved"], found["nothing_answered"]))
 """
 
+# Run inside a throwaway container of this stack, with its own python: one LLMNR query for `name`,
+# sent to the multicast group and, unicast, to the runner's listener; then it waits four seconds
+# for an answer. RFC 4795's header: id, flags 0, one question; the name as DNS labels; type A, class IN.
+IN_ASK = """
+import socket, struct, sys
+name = {name!r}.encode()
+query = struct.pack(">HHHHHH", 0x4242, 0, 1, 0, 0, 0) + bytes([len(name)]) + name + b"\\x00" + struct.pack(">HH", 1, 1)
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+sock.settimeout(4)
+sock.sendto(query, ("224.0.0.252", 5355))
+sock.sendto(query, ("{runner}", 5355))
+got = b""
+try:
+    got, _who = sock.recvfrom(512)
+except socket.timeout:
+    pass
+print("query for " + name.decode() + " sent; answered=" + ("yes, " + str(len(got)) + " bytes" if got else "no"))
+"""
+
 # Run inside the throwaway core, with its own python.
 IN_CORE = """
 import base64, glob
@@ -459,6 +479,61 @@ def main(work: Path) -> int:
     print(f"{'resolve (parser)':20}", resolved)
     assert "example.com=" in resolved and "no-such-host.invalid" in resolved.split("unresolved=")[1] \
         and "nothing_answered=False" in resolved, resolved
+
+    # Responder, on a real segment -- the throwaway network these containers share. The share
+    # server's container plays a host that fails to resolve a name: it sends one LLMNR query (to the
+    # multicast group and, unicast, to the listener). In listen mode the request is written down and
+    # nothing is answered; in poison mode, with that one host as the target and that one name as the
+    # name, it is answered; and the core's container, which is not a target, asks and gets nothing.
+    def ask(container: str, name: str) -> str:
+        script = IN_ASK.replace("{name!r}", repr(name)).replace("{runner}", GATE)
+        return docker("exec", container, "python", "-c", script).strip()
+
+    code, heard = api("POST", "/api/relay", {"scenario": "responder_listen", "listener_ip": GATE,
+                                              "targets": ["10.99.0.0/24"]}, token)
+    assert code == 200 and heard["status"] == "pending_approval", (code, heard)
+    assert api("POST", f"/api/relay/{heard['id']}/approve", token=token)[0] == 200
+    time.sleep(6)                                             # the poisoners are up
+    print(f"{'responder ask':20}", ask("th-e2e-smb", "filesrv01"))
+    for _ in range(30):
+        heard = api("GET", f"/api/relay/{heard['id']}", token=token)[1]
+        if (heard.get("resolver") or {}).get("requests"):
+            break
+        time.sleep(0.5)
+    seen = heard.get("resolver") or {}
+    print(f"{'responder listen':20}", heard["status"], "| requests:", seen.get("requests"),
+          "| hosts:", seen.get("asking_hosts"), "| answered:", seen.get("answered"), "| names:", seen.get("names"))
+    assert heard["status"] == "listening" and seen.get("requests", 0) >= 1, heard
+    assert ["filesrv01", seen["requests"]] in seen.get("names", []), heard
+    assert api("POST", f"/api/relay/{heard['id']}/stop", token=token)[0] == 200
+
+    code, poison = api("POST", "/api/relay", {"scenario": "responder_poison", "listener_ip": GATE,
+                                               "targets": [SMB], "names": ["filesrv01"]}, token)
+    assert code == 200 and poison["status"] == "pending_approval", (code, poison)
+    assert api("POST", f"/api/relay/{poison['id']}/approve", token=token)[0] == 200
+    time.sleep(6)
+    code, second = api("POST", "/api/relay", {"scenario": "responder_capture", "listener_ip": GATE,
+                                               "targets": [SMB]}, token)
+    assert code == 200 and api("POST", f"/api/relay/{second['id']}/approve", token=token)[0] == 409
+    answered = ask("th-e2e-smb", "filesrv01")
+    not_a_target = ask("th-e2e-core", "filesrv01")
+    time.sleep(2)
+    poison = api("GET", f"/api/relay/{poison['id']}", token=token)[1]
+    seen = poison.get("resolver") or {}
+    print(f"{'responder poison':20}", poison["status"], "| target asked ->", answered, "| other host asked ->", not_a_target,
+          "| requests:", seen.get("requests"), "| answered:", seen.get("answered"))
+    assert "answered=yes" in answered, answered                     # the target's request was answered
+    assert "answered=no" in not_a_target, not_a_target              # a host outside the targets: nothing
+    assert seen.get("requests", 0) >= 1 and seen.get("answered", 0) >= 1, poison
+    stopped = api("POST", f"/api/relay/{poison['id']}/stop", token=token)[1]
+    kept = docker("exec", "th-e2e-core", "python", "-c",
+                  "import json, pathlib; "
+                  "eng = next(p for p in pathlib.Path('/data').iterdir() if p.is_dir()); "
+                  f"rows = json.loads((eng / 'raw' / 'responder-{heard['id']}' / 'requests.json').read_text()); "
+                  "print('kept requests: %d, names: %s' % (len(rows), sorted({r['name'] for r in rows})))").strip()
+    print(f"{'responder kept':20}", kept, "| stopped with", len(stopped["loot"]), "loot item(s)")
+    assert kept.startswith("kept requests: 1") and "filesrv01" in kept, kept
+    assert stopped["status"] == "stopped" and stopped["loot"] == [], stopped
 
     after = docker("exec", "th-e2e-gate", "python", "-c", IN_RUNNER).strip()
     print("after:       ", after)

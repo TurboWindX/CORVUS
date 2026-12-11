@@ -38,9 +38,10 @@ import ipaddress
 import re
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..policy.scope import ActionClass
+from . import responder
 
 # A relay (and the coercion that feeds it) forces authentication and can act as the victim: intrusive.
 ACTION_CLASS = ActionClass.intrusive
@@ -88,6 +89,18 @@ class Scenario(str, Enum):
     # /6/7 + ELEVATE-1 = smb_exec/smb_dump at the site DB/SMS provider/passive node; TAKEOVER-3 =
     # adcs_esc8; TAKEOVER-8 = the ldap_* scenarios at the DC. TAKEOVER-5 (relay to the AdminService
     # REST API) has no ntlmrelayx module and is out of scope here.
+
+    # Responder (lgandx/Responder) as a listener of its own: not an NTLM relay. It is run through
+    # the same session lifecycle (proposed, approved, stopped, torn down with the kill switch)
+    # because it is the same kind of thing: a process that stays up on the runner and answers
+    # whatever reaches it. What each mode may answer is in tools/responder.py.
+    responder_listen = "responder_listen"    # watch name-resolution requests; answers nothing (PASSIVE)
+    responder_capture = "responder_capture"  # capture servers for coerced authentications; no poisoning
+    responder_poison = "responder_poison"    # answer LLMNR/NBT-NS/mDNS, for the targets given only
+
+
+RESPONDER_SCENARIOS: frozenset[Scenario] = frozenset(
+    {Scenario.responder_listen, Scenario.responder_capture, Scenario.responder_poison})
 
 
 # Scenarios that MODIFY Active Directory. One run leaves state behind: it needs a ChangeRecord +
@@ -144,9 +157,15 @@ class RelayStartSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    relay_target: str          # host we relay TO (IP/FQDN); the scheme is derived from the scenario
+    relay_target: str = ""     # host we relay TO (IP/FQDN); the scheme is derived from the scenario.
+                               # EMPTY for a Responder scenario, which relays to nothing.
     scenario: Scenario
     listener_ip: str           # local interface the listener binds / the victim is coerced toward
+    # Responder scenarios only
+    targets: list[str] = Field(default_factory=list)  # addresses/ranges watched (listen, capture)
+                                # or answered (poison): the policy targets of the session
+    names: list[str] = Field(default_factory=list)    # poison: answer requests for these names only
+    wpad: bool = False                               # poison: start the WPAD rogue proxy as well
 
     # scenario-scoped options (validated against the scenario in _options)
     template: str | None = None          # adcs_esc8: certificate template (else the CA default)
@@ -163,7 +182,28 @@ class RelayStartSpec(BaseModel):
     @field_validator("relay_target")
     @classmethod
     def _target(cls, value: str) -> str:
-        return _host(value)
+        return _host(value) if value.strip() else ""
+
+    @field_validator("targets")
+    @classmethod
+    def _targets(cls, value: list[str]) -> list[str]:
+        if not 1 <= len(value) <= 64:
+            raise ValueError("targets: one to sixty-four addresses or ranges")
+        out = []
+        for item in value:
+            try:
+                out.append(str(ipaddress.ip_network(item.strip(), strict=True)))
+            except ValueError as exc:
+                raise ValueError(f"targets: IPv4 addresses or ranges with no host bits, not {item!r}") from exc
+        return list(dict.fromkeys(out))
+
+    @field_validator("names")
+    @classmethod
+    def _names(cls, value: list[str]) -> list[str]:
+        if len(value) > 64:
+            raise ValueError("names: at most sixty-four")
+        responder.names_list(value)            # raises on anything that is not a plain name
+        return list(dict.fromkeys(n.strip().upper() for n in value))
 
     @field_validator("listener_ip")
     @classmethod
@@ -204,6 +244,19 @@ class RelayStartSpec(BaseModel):
     @model_validator(mode="after")
     def _options(self) -> RelayStartSpec:
         s = self.scenario
+        if s in RESPONDER_SCENARIOS:
+            if self.relay_target:
+                raise ValueError(f"{s.value} relays to nothing: give targets, not relay_target")
+            if not self.targets:
+                raise ValueError(f"{s.value} needs targets: the addresses or ranges it is about "
+                                 "(the hosts it may answer, for a poisoning session)")
+            if s is not Scenario.responder_poison and (self.names or self.wpad):
+                raise ValueError("names and wpad are options of responder_poison only")
+            return self
+        if not self.relay_target:
+            raise ValueError("relay_target: the host to relay TO is missing")
+        if self.targets or self.names or self.wpad:
+            raise ValueError("targets, names and wpad are options of the Responder scenarios only")
         if s is Scenario.smb_exec and not self.command:
             raise ValueError("smb_exec needs a command")
         if s is Scenario.mssql_query and not self.query:
@@ -236,6 +289,8 @@ class RelayStartSpec(BaseModel):
         return self
 
     def action_class(self) -> ActionClass:
+        if self.scenario is Scenario.responder_listen:
+            return ActionClass.passive       # it answers nothing, on any port
         return ACTION_CLASS
 
     def is_ad_write(self) -> bool:

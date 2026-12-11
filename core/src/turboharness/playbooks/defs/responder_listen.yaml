@@ -1,0 +1,36 @@
+# Responder (lgandx/Responder) in analyze mode with every server off, run as a session of the relay
+# subsystem (relay_start, scenario responder_listen). Like the relay defs this is not run through
+# PlaybookEngine steps: it exists so the id "responder:listen" is a LOADABLE playbook a mandate can
+# list, and so the brain can read the tradecraft with the playbook tool. steps is empty by design.
+id: "responder:listen"
+title: "Responder: listen (answer nothing)"
+description: >
+  Watch the link's name-resolution requests (LLMNR, NBT-NS, mDNS) and write down which host asked
+  for which name. Nothing is answered, on any port: Responder's analyze mode with all of its
+  servers off. Passive. MITRE ATT&CK T1018 (remote system discovery) by listening.
+action_class: passive
+tradecraft:
+  when: >
+    At the start of an engagement, beside the first scans, and kept up while other work runs: it
+    says in a few minutes whether LLMNR, NBT-NS or mDNS is in use on the segment, which hosts use
+    them, and which names they fail to resolve in DNS (a share, a printer, a server someone types).
+    It is also the step before the other two Responder modes: a segment where nothing asks is a
+    segment where poisoning has nothing to answer.
+  prerequisites:
+    - "Responder hears only what reaches the runner's interface: it must be on the SAME link (broadcast domain) as the hosts. Behind a routed VPN it hears nothing, and an empty result there means nothing. The harness cannot tell the two cases apart: say so when the count stays at zero."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage)."
+    - "`targets`: the addresses or ranges to watch. They are the session's record against the scope policy; nothing is answered, so they do not limit what is heard."
+    - "Passive, so it comes up without the operator at autonomy level 1 and above; it still goes through the same proposal and the same evidence."
+  selection:
+    - "It is run with `relay_start` (scenario `responder_listen`) and read with `relay_status` and `relay_stop`, like a relay: it is a listener, not a plan."
+    - "Only one Responder session runs at a time. This one fits beside an NTLM relay listener; the capture and poison modes do not."
+  chain:
+    - "`relay_status` gives the counts live: requests heard, by protocol, from how many hosts, and the names most asked for. The names are the network's text: they arrive framed, as data."
+    - "A protocol with no requests is switched off on the segment (a hardened one): do not propose `responder_poison` for it."
+    - "A host that asks for a name is a host that falls back from DNS: it is a target for `responder_poison`, and for `coerce` when it is a server."
+    - "`relay_stop` keeps the whole list of requests as an artifact of the engagement and the counts on the session. The last 2000 requests are kept."
+  cautions:
+    - "Every request on the link is heard and written down, from hosts outside the engagement's scope too: reading a broadcast is not touching the host that sent it, and nothing is ever sent back in this mode."
+    - "A listener is a process up on the segment. `relay_stop` it when the work is done; the kill switch stops every listener."
+    - "Proven only on the harness's own throwaway network (core/scripts/e2e_stack.py): Responder started on the configuration the harness writes, heard a real LLMNR query from one container, and in poison mode answered it for the target and not for a host outside the targets. It has never run on an engagement's segment, and no real authentication has been captured yet: the capture rows are filed by code written against the tool's source."
+steps: []

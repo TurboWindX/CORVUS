@@ -19,14 +19,17 @@ logged. Only changes[] and the dump-done bools are loggable.
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
 
+from ..depot import DepotError
 from ..policy.scope import ActionClass, Verdict
 from ..relay_models import (
     ChangeRecord, CoerceRecord, CoerceStatus, LootRef, RelaySession, RelayStatus, playbook_id,
 )
-from ..tools.relay import EXEC_OUTPUT_CAP, CoerceRequest, CoercionMethod, RelayStartSpec, Scenario
+from ..tools import responder as responder_tool
+from ..tools.relay import EXEC_OUTPUT_CAP, RESPONDER_SCENARIOS, CoerceRequest, CoercionMethod, RelayStartSpec, Scenario
 
 _INTRUSIVE = ActionClass.intrusive
 
@@ -55,9 +58,41 @@ def _secret_kwargs(revealed: dict) -> dict:
 
 # -- bring-up ----------------------------------------------------------------------------------
 
+def _binds_ports(scenario: Scenario) -> bool:
+    """Whether a scenario's listener binds the ports only one process can hold at a time (445, 80,
+    443, 389, 88 ...): every NTLM relay, and Responder in capture or poison mode. Responder's
+    listen mode binds three UDP ports and nothing else, so it fits beside any other listener."""
+    return scenario not in RESPONDER_SCENARIOS or scenario is not Scenario.responder_listen
+
+
+def _conflict(relay_store, session: RelaySession) -> str:
+    """Why this listener cannot come up while another one is up ("" when it can). Two poisoners
+    would race for the segment's name requests, and a relay's and Responder's servers bind the
+    same ports: the second to start would lose them silently, and a capture lost that way reads
+    as "nothing came in"."""
+    for other in relay_store.live():
+        if other.id == session.id:
+            continue
+        if (session.scenario in RESPONDER_SCENARIOS and other.scenario in RESPONDER_SCENARIOS) or (
+                _binds_ports(session.scenario) and _binds_ports(other.scenario)):
+            return (f"the listener {other.id} ({other.scenario.value}) is up and holds what this one "
+                    "binds: relay_stop it first")
+    return ""
+
+
 async def _bring_up(engine, relay_store, session: RelaySession, approver: str) -> None:
     """Start the live listener on the runner and record the id it knows it by."""
-    info = await engine.runner.relay_start(session.start_spec)
+    from .engine import PlaybookError
+
+    why = _conflict(relay_store, session)
+    if why:
+        raise PlaybookError(why)
+    spec = session.start_spec
+    if session.scenario in RESPONDER_SCENARIOS:
+        # only what the scope policy allowed is ever handed to the runner: for a poisoning
+        # session that list IS the one it answers
+        spec = spec.model_copy(update={"targets": list(session.targets)})
+    info = await engine.runner.relay_start(spec)
     session.runner_sid = info.get("id", "")
     session.status = RelayStatus.listening
     session.approved_by = approver
@@ -75,7 +110,11 @@ async def start_relay(
     requested_by: str = "brain", **options,
 ) -> RelaySession:
     """Propose (and, if a mandate covers it, bring up) a relay listener. Intrusive: scope + approval
-    + the autonomy ceiling gate the TARGET. The listener is a persistent process on the runner."""
+    + the autonomy ceiling gate the TARGET. The listener is a persistent process on the runner.
+
+    A Responder scenario (tools/responder.py) has no host to relay to: its policy targets are the
+    `targets` it was given. For a poisoning session they are also the ONLY hosts it answers
+    (Responder's own list): a target the scope policy trims is a host that is not answered."""
     from .engine import PlaybookError
 
     try:
@@ -88,27 +127,50 @@ async def start_relay(
         raise PlaybookError(str(exc)) from exc
 
     scope_engine = engine._scope()
-    try:
-        part = scope_engine.partition(spec.relay_target, _INTRUSIVE)
-    except ValueError as exc:
-        raise PlaybookError(str(exc)) from exc
-    allowed = part.networks(Verdict.allow) + part.networks(Verdict.ask)
+    action_class = spec.action_class()
+    if scen in RESPONDER_SCENARIOS:
+        partitions = []
+        for target in spec.targets:
+            try:
+                partitions.append(scope_engine.partition(target, action_class))
+            except ValueError as exc:
+                raise PlaybookError(str(exc)) from exc
+        allowed = [n for part in partitions for n in part.networks(Verdict.allow) + part.networks(Verdict.ask)]
+        requested = ", ".join(p.target for p in partitions)      # as asked, not as trimmed
+    else:
+        try:
+            part = scope_engine.partition(spec.relay_target, action_class)
+        except ValueError as exc:
+            raise PlaybookError(str(exc)) from exc
+        partitions = [part]
+        allowed = part.networks(Verdict.allow) + part.networks(Verdict.ask)
+        requested = part.target
 
     session = RelaySession(
         scenario=scen, playbook=playbook_id(scen), start_spec=spec, listener_ip=listener_ip,
-        requested_target=part.target, targets=[str(n) for n in allowed], scope=[part],
+        action_class=action_class,
+        requested_target=requested, targets=allowed, scope=partitions,
         requested_by=requested_by,
     )
     if not allowed:
         session.status = RelayStatus.blocked
-        session.note = f"The scope policy does not allow a relay to {spec.relay_target}."
+        session.note = (f"The scope policy does not allow this Responder session for {requested}."
+                        if scen in RESPONDER_SCENARIOS else
+                        f"The scope policy does not allow a relay to {requested}.")
+    elif scen in RESPONDER_SCENARIOS:
+        dropped = [p.target for p in partitions if not p.networks(Verdict.allow) + p.networks(Verdict.ask)]
+        if dropped:
+            # said on the session, so that nobody reads a trimmed list as the one that was asked for
+            session.note = (f"Outside the scope policy, and left out: {', '.join(dropped[:8])}"
+                            + (" ..." if len(dropped) > 8 else "") + ".")
     relay_store.add(session)
     engine.evidence.append(
         "relay_created",
         {"session": session.id, "playbook": session.playbook, "scenario": scen.value,
-         "requested": part.target, "allowed": session.targets, "listener_ip": listener_ip,
+         "requested": requested, "allowed": session.targets, "listener_ip": listener_ip,
+         "action_class": action_class.value,
          "ad_write": session.is_ad_write(), "status": session.status.value,
-         "scope": [part.model_dump(mode="json")]},
+         "scope": [p.model_dump(mode="json") for p in partitions]},
         operator=requested_by,
     )
     if session.status is RelayStatus.blocked:
@@ -223,6 +285,64 @@ async def coerce(
 
 
 # -- ingest (the stop path) --------------------------------------------------------------------
+
+MAX_CAPTURES = 5000   # captures read into the depot from one Responder session
+
+
+def _ingest_responder(engine, session: RelaySession, found: dict) -> dict:
+    """A Responder session's database, split three ways. Every authentication its servers
+    captured goes to the DEPOT (a challenge/response as a hash item, a cleartext password as a
+    password item, a row of a format the depot does not crack as an "other" item the operator can
+    still read); the name requests it heard go to an engagement-local artifact and to counts on
+    the session; counts alone come back, for the evidence log."""
+    requests = [r for r in (found.get("requests") or []) if isinstance(r, dict)]
+    captures = [c for c in (found.get("captures") or []) if isinstance(c, dict)]
+    origin = f"responder:{session.id}"
+    counts = {"hashes": 0, "passwords": 0, "unfiled": 0}
+    unfiled_why = ""
+    for row in captures[:MAX_CAPTURES]:
+        kind, hash_type = responder_tool.classify(row)
+        if not kind:
+            kind, hash_type = "other", ""       # a Kerberos pre-auth row: kept, for the operator to convert
+        who = str(row.get("user") or "")
+        realm, _, account = who.rpartition("\\") if "\\" in who else ("", "", who)
+        try:
+            if kind == "password":
+                item = engine.depot.add_manual(
+                    "password", str(row["cleartext"]), account=account, realm=realm, origin=origin,
+                    tool="responder", found_on=str(row.get("client") or ""),
+                    note=f"cleartext sent to the {row.get('module')} capture server",
+                )
+            else:
+                item = engine.depot.add_manual(
+                    kind, str(row.get("fullhash") or ""), account=account, realm=realm,
+                    hash_type=hash_type, origin=origin, tool="responder", found_on=str(row.get("client") or ""),
+                    note="" if kind == "hash" else "a format the depot does not crack: convert it by hand",
+                )
+        except DepotError as exc:
+            counts["unfiled"] += 1
+            unfiled_why = unfiled_why or str(exc)[:160]
+            continue
+        counts["hashes" if kind == "hash" else "passwords" if kind == "password" else "unfiled"] += 1
+        session.loot.append(LootRef(kind=kind, loot_id=item["id"], account=account))
+    if counts["unfiled"] and not session.loot:
+        # every capture was lost on the way to the depot: said, so that it is not read as "nothing came in"
+        session.note = (session.note + " | WARNING: " + (unfiled_why or "the depot refused the captures")).strip(" |")
+    # the name requests: the network's own text, kept whole in the engagement's directory and as
+    # counts on the session; never a line of it in the evidence log
+    if requests:
+        raw_dir = engine.raw_dir / f"responder-{session.id}"
+        try:
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            (raw_dir / "requests.json").write_text(json.dumps(requests, indent=1), encoding="utf-8")
+        except OSError as exc:
+            session.note = (session.note + f" | the name requests could not be kept ({type(exc).__name__})").strip(" |")
+    session.resolver = responder_tool.summarize({"requests": requests, "captures": captures,
+                                                 "truncated": found.get("truncated")})
+    return {"requests": len(requests), "answered": session.resolver["answered"],
+            "asking_hosts": session.resolver["asking_hosts"], "captures": len(captures),
+            "hashes": counts["hashes"], "passwords": counts["passwords"], "unfiled": counts["unfiled"]}
+
 
 def _ingest(engine, session: RelaySession, payload: dict) -> dict:
     """Route a stopped listener's loot to the depot and record AD-write metadata. Returns a
@@ -362,12 +482,15 @@ def _ingest(engine, session: RelaySession, payload: dict) -> dict:
         "files": sum(1 for r in session.loot if r.kind == "file"),
         "files_skipped": int(payload.get("files_skipped") or 0),
         "lost": payload.get("lost", ""),     # why nothing was collected, when the runner could not
+        # a Responder session: counts (what it heard, what it captured, what reached the depot)
+        "responder": _ingest_responder(engine, session, payload["responder"]) if isinstance(
+            payload.get("responder"), dict) else None,
     }
 
 
 # What the runner's status answer may tell a session: flags and AD-write metadata, never a secret.
 _LIVE_KEYS = ("status", "note", "sam_done", "lsa_done", "exec_done", "cert_minted", "computer_added",
-              "landed", "adcs_services", "started")
+              "landed", "adcs_services", "started", "responder")
 
 
 async def refresh(engine, relay_store, session: RelaySession) -> dict:
@@ -385,6 +508,10 @@ async def refresh(engine, relay_store, session: RelaySession) -> dict:
     except Exception as exc:  # the runner unreachable: said, not hidden; the session is left as it is
         live = {"status": "unreachable", "note": f"the runner could not be asked: {type(exc).__name__}"}
     session.live = {key: live[key] for key in _LIVE_KEYS if key in live}
+    if isinstance(live.get("responder"), dict):
+        # what the Responder session has heard so far: counts and names, kept on the session as
+        # the last known state (the stop replaces it with the full count)
+        session.resolver = live["responder"]
     for ch in live.get("changes") or []:
         if isinstance(ch, dict) and not any(c.kind == ch.get("kind") and c.object == ch.get("object")
                                             for c in session.changes):

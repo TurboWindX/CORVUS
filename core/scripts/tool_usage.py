@@ -43,7 +43,8 @@ CERTIPY_SUBCOMMANDS = ["find", "req", "auth", "account", "ca", "template", "forg
 # recorded as unreadable without failing the run.
 REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "ticketer.py", "raiseChild.py",
             "findDelegation.py", "rbcd.py", "getST.py", "getTGT.py", "dacledit.py", "owneredit.py",
-            "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py"]
+            "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py",
+            "Responder.py"]
 # argparse renders an option as "-x" or "--long", in the usage line and in the option list.
 OPTION = re.compile(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?![\w-])")
 # `nxc <proto> -L` prints each module as "[*] name   description" under category headings
@@ -114,13 +115,22 @@ def main() -> int:
         commands[script.name] = {"flags": options_of(text) if code == 0 else [], "ok": code == 0}
     for name, argv in (("ntlmrelayx.py", ["/opt/impacket/bin/python", "/opt/impacket/bin/ntlmrelayx.py", "--help"]),
                        ("bloodhound-ce-python", ["/opt/bloodhound/bin/bloodhound-ce-python", "--help"]),
-                       ("nmap", ["nmap", "--help"]), ("hashcat", ["hashcat", "--help"])):
+                       ("nmap", ["nmap", "--help"]), ("hashcat", ["hashcat", "--help"]),
+                       # Responder: optparse answers --help and exits before it reads its configuration
+                       # or touches its directory, so asking it here writes nothing under /opt/responder
+                       ("Responder.py", ["/opt/responder-venv/bin/python", "/opt/responder/Responder.py", "--help"])):
         # hashcat ends its --help with the status -1, like everything it does; the help is on the
         # standard output either way.
         code, text = run(argv)
         read = code == 0 or (name == "hashcat" and "--hash-type" in text)
         commands[name] = {"flags": options_of(text) if read else [], "ok": read}
-    manifest = {"versions": versions(), "commands": commands, "module_options": module_options}
+    found = versions()
+    # Responder's own version string (settings.__version__, "Responder x.y.z.w"), read as text
+    code, out = run(["/opt/responder-venv/bin/python", "-c",
+                     "import re, pathlib; print(re.search(r\"__version__ = 'Responder ([^']+)'\", "
+                     "pathlib.Path('/opt/responder/settings.py').read_text()).group(1))"])
+    found["responder"] = out.strip().splitlines()[-1] if code == 0 else "unreadable"
+    manifest = {"versions": found, "commands": commands, "module_options": module_options}
     print(json.dumps(manifest, indent=1, sort_keys=True))
     unreadable = [c for c in REQUIRED if not commands.get(c, {}).get("ok")]
     unreadable += [f"{proto}: {m}" for proto in NXC_PROTOCOLS if not commands[f"nxc {proto}"]["ok"]]

@@ -10,7 +10,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import __version__
@@ -640,9 +640,14 @@ class AdcsAdWriteBody(BaseModel):
 
 
 class RelayStartBody(BaseModel):
-    relay_target: str          # the host we relay TO: the policy target for the listener
+    relay_target: str = ""      # the host we relay TO: the policy target for the listener
+                                # (empty for a Responder scenario, which relays to nothing)
     scenario: str              # one of the relay Scenario values
     listener_ip: str           # the interface the listener binds / the victim is coerced toward
+    # Responder scenarios: the addresses/ranges watched or answered; poison only: names, wpad
+    targets: list[str] = Field(default_factory=list)
+    names: list[str] = Field(default_factory=list)
+    wpad: bool = False
     # scenario-scoped options (validated against the scenario by RelayStartSpec)
     template: str | None = None
     escalate_user: str | None = None
@@ -1646,10 +1651,12 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         credential of ours is used — a relay steals the victim's."""
         options: dict = {}
         for name in ("template", "escalate_user", "add_computer",
-                     "shadow_target", "command", "query"):
+                     "shadow_target", "command", "query", "targets", "names"):
             value = getattr(body, name)
-            if value is not None:
+            if value:
                 options[name] = value
+        if body.wpad:
+            options["wpad"] = True
         try:
             created = await relay_session.start_relay(
                 harness.playbooks, harness.relays, relay_target=body.relay_target,

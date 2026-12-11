@@ -33,12 +33,15 @@ from enum import Enum
 from pydantic import BaseModel, ConfigDict, Field
 
 from .policy.scope import ActionClass, Partition
-from .tools.relay import CoercionMethod, RelayStartSpec, Scenario
+from .tools.relay import RESPONDER_SCENARIOS, CoercionMethod, RelayStartSpec, Scenario
 
 PLAYBOOK_PREFIX = "relay"  # the umbrella id; a scenario's playbook is f"{PLAYBOOK_PREFIX}:{scenario}"
+RESPONDER_PREFIX = "responder"   # Responder scenarios are their own family: a "relay" mandate does not cover them
 
 
 def playbook_id(scenario: Scenario) -> str:
+    if scenario in RESPONDER_SCENARIOS:
+        return f"{RESPONDER_PREFIX}:{scenario.value[len('responder_'):]}"
     return f"{PLAYBOOK_PREFIX}:{scenario.value}"
 
 
@@ -126,7 +129,7 @@ class RelaySession(BaseModel):
     scenario: Scenario
     playbook: str                       # f"relay:{scenario}" — the mandate-match id
     start_spec: RelayStartSpec
-    action_class: ActionClass = ActionClass.intrusive
+    action_class: ActionClass = ActionClass.intrusive   # passive for responder_listen: it answers nothing
     status: RelayStatus = RelayStatus.pending_approval
 
     listener_ip: str
@@ -149,6 +152,10 @@ class RelaySession(BaseModel):
     coercions: list[CoerceRecord] = Field(default_factory=list)
     loot: list[LootRef] = Field(default_factory=list)
     changes: list[ChangeRecord] = Field(default_factory=list)   # AD-writes, read by teardown
+    # A Responder session's findings that are not secrets: how many name requests it heard, from how
+    # many hosts, for which names (the network's own text: shown framed), and how many
+    # authentications it captured. What was captured is in the depot, as LootRefs.
+    resolver: dict = Field(default_factory=dict)
     note: str = ""
 
     def is_ad_write(self) -> bool:

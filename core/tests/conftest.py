@@ -78,6 +78,9 @@ class FakeRunner:
         self.delegations: list = []
         self.addcomputers: list = []
         self.standalone_coerces: list = []       # coercions run as plans of their own (not the relay's)
+        # Responder sessions: what the fake runner says a poll sees, and what a stop hands back
+        self.responder_payloads: dict[str, dict] = {}
+        self.responder_live: dict[str, dict] = {}
         self.cert_auths: list = []
         self.mssqls: list = []
         self.gettgts: list = []
@@ -589,10 +592,13 @@ Stopped: Wed Dec  9 00:37:10 2026
 
     async def relay_status(self, session_id: str) -> dict:
         spec = self.relay_specs.get(session_id)
-        return {"id": session_id, "status": "listening",
+        live = {"id": session_id, "status": "listening",
                 "scenario": spec.scenario.value if spec else "", "changes": [],
                 "sam_done": False, "lsa_done": False, "exec_done": False,
                 "cert_minted": False, "computer_added": False, "started": "", "note": ""}
+        if session_id in self.responder_live:        # a Responder session: what a poll may see (counts)
+            live["responder"] = self.responder_live[session_id]
+        return live
 
     async def relay_coerce(self, session_id: str, request) -> dict:
         self.coerces.append((session_id, request))
@@ -603,6 +609,10 @@ Stopped: Wed Dec  9 00:37:10 2026
         spec = self.relay_specs.get(session_id)
         empty = {"sam_done": False, "lsa_done": False, "exec_done": False,
                  "changes": [], "computer": None, "shadowcred": None, "adcs": None}
+        if spec is not None and spec.scenario.value.startswith("responder_"):
+            # a Responder session: the runner hands back what the tool's database held (requests,
+            # and captures -- the second list holds secrets, for the core's ingest and nothing else)
+            return {"responder": self.responder_payloads.get(session_id, {"requests": [], "captures": []})}
         if spec is None:
             return {"hashes": [], "pfx": {}, "outcome": empty}
         s = spec.scenario.value

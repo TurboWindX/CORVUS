@@ -6,7 +6,10 @@ type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
 // The scenarios, with the scenario-scoped option fields each one takes. Mirrors RelayStartSpec's
 // per-scenario validation; the form shows only the options that belong to the chosen scenario.
-const SCENARIOS: { value: string; label: string; adWrite?: boolean; opts: string[] }[] = [
+// `responder` marks the three Responder modes: they have no relay target, the first field holds
+// the targets instead (addresses or ranges, comma-separated).
+type ScenarioRow = { value: string; label: string; adWrite?: boolean; opts: string[]; responder?: boolean };
+const SCENARIOS: ScenarioRow[] = [
   { value: "smb_dump", label: "SMB → dump SAM hashes", opts: [] },
   { value: "smb_exec", label: "SMB → execute command", opts: ["command"] },
   { value: "ldap_rbcd", label: "LDAP → RBCD (AD write)", adWrite: true, opts: ["add_computer", "escalate_user"] },
@@ -16,11 +19,16 @@ const SCENARIOS: { value: string; label: string; adWrite?: boolean; opts: string
   { value: "mssql_query", label: "MSSQL → run query", opts: ["query"] },
   { value: "sccm_policies", label: "SCCM MP → NAA creds (CRED-8)", opts: [] },
   { value: "sccm_dp", label: "SCCM DP → loot files (CRED-6)", opts: [] },
+  { value: "responder_listen", label: "Responder → listen (answers nothing, passive)", opts: [], responder: true },
+  { value: "responder_capture", label: "Responder → capture servers (no poisoning)", opts: [], responder: true },
+  { value: "responder_poison", label: "Responder → poison name requests (targets only)", opts: ["names", "wpad"], responder: true },
 ];
 
 const METHODS = ["All", "Petitpotam", "Printerbug", "DFSCoerce", "ShadowCoerce", "MSEven"];
 
 const OPT_LABEL: Record<string, string> = {
+  names: "names to answer, comma-separated (optional: every name when empty)",
+  wpad: "WPAD rogue proxy: type ON to start it",
   command: "command to run on the target",
   add_computer: "computer account to add (e.g. EVIL$)",
   escalate_user: "existing account to grant delegation",
@@ -182,12 +190,35 @@ function SessionCard({ session, act, refresh }: { session: RelaySession; act: Ac
 
       {active.note && <p className={view.warn ? "error-text" : "note"}>{active.note}</p>}
 
+      {SCENARIOS.find((s) => s.value === active.scenario)?.responder && active.resolver && (
+        <p className="note">
+          {active.status === "listening" ? "Heard so far" : "Heard"}:{" "}
+          {Number(active.resolver.requests ?? 0)} name request(s) from {Number(active.resolver.asking_hosts ?? 0)} host(s)
+          {active.scenario === "responder_poison" && `, ${Number(active.resolver.answered ?? 0)} answered`}
+          {`, ${Number(active.resolver.captures ?? 0)} authentication(s) captured`}
+          {Array.isArray(active.resolver.names) && active.resolver.names.length > 0 && (
+            <>
+              {" · most asked for: "}
+              {active.resolver.names
+                .slice(0, 8)
+                .map((entry) => (Array.isArray(entry) ? `${entry[0]} (${entry[1]})` : String(entry)))
+                .join(", ")}
+            </>
+          )}
+          . Names are text hosts printed on the network. Captures reach the depot at the stop.
+        </p>
+      )}
+
       {active.status === "pending_approval" && (
         <div className="decide">
           <button className="approve" onClick={() => act1("approve")}>
             Approve &amp; start listener
           </button>
-          <span className="muted">Intrusive. Bringing the listener up draws one from the mandate's plan budget.</span>
+          <span className="muted">
+            {active.scenario === "responder_listen"
+              ? "Passive: it answers nothing. It stays up until it is stopped."
+              : "Intrusive. Bringing the listener up draws one from the mandate's plan budget."}
+          </span>
         </div>
       )}
 
@@ -287,13 +318,26 @@ export function RelayTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
 
   const create = () =>
     act(async () => {
+      const list = (text: string) =>
+        text
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
       const body: Record<string, unknown> = {
-        relay_target: relayTarget.trim(),
         scenario,
         listener_ip: listenerIp.trim(),
       };
+      if (current.responder) {
+        body.targets = list(relayTarget); // a Responder session has no relay target: it has targets
+      } else {
+        body.relay_target = relayTarget.trim();
+      }
       for (const name of current.opts) {
-        if (opts[name]?.trim()) body[name] = opts[name].trim();
+        const value = opts[name]?.trim();
+        if (!value) continue;
+        if (name === "names") body.names = list(value);
+        else if (name === "wpad") body.wpad = !/^(off|no|false|0)$/i.test(value);
+        else body[name] = value;
       }
       await api("/relay", body);
       setRelayTarget("");
@@ -328,7 +372,17 @@ export function RelayTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
             </option>
           ))}
         </select>
-        <input placeholder="relay target (host we relay TO)" value={relayTarget} onChange={(e) => setRelayTarget(e.target.value)} />
+        <input
+          placeholder={
+            current.responder
+              ? current.value === "responder_poison"
+                ? "targets to answer: addresses or ranges, comma-separated"
+                : "targets watched: addresses or ranges, comma-separated"
+              : "relay target (host we relay TO)"
+          }
+          value={relayTarget}
+          onChange={(e) => setRelayTarget(e.target.value)}
+        />
         <input placeholder="listener IP (victim is coerced here)" value={listenerIp} onChange={(e) => setListenerIp(e.target.value)} />
         {current.opts.map((name) => (
           <input

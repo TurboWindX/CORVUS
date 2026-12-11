@@ -48,7 +48,7 @@ export interface NmapRequest {
 
 export type PlanStatus = "blocked" | "pending_approval" | "approved" | "running" | "waiting_output" | "done" | "rejected" | "failed" | "cancelled";
 
-export type PortRange = "top" | "all";
+export type PortRange = "top" | "internal" | "all";
 
 export type Profile = "careful" | "normal" | "fast";
 
@@ -63,6 +63,9 @@ export interface RelayStartSpec {
   relay_target: string;
   scenario: Scenario;
   listener_ip: string;
+  targets: string[];
+  names: string[];
+  wpad: boolean;
   template: string | null;
   escalate_user: string | null;
   add_computer: string | null;
@@ -76,7 +79,7 @@ export type RelayStatus = "pending_approval" | "listening" | "stopped" | "blocke
 
 export type RetestVerdict = "reproduced" | "fixed" | "inconclusive";
 
-export type Scenario = "smb_dump" | "smb_exec" | "ldap_rbcd" | "ldap_shadowcred" | "ldap_dump" | "adcs_esc8" | "mssql_query" | "sccm_policies" | "sccm_dp";
+export type Scenario = "smb_dump" | "smb_exec" | "ldap_rbcd" | "ldap_shadowcred" | "ldap_dump" | "adcs_esc8" | "mssql_query" | "sccm_policies" | "sccm_dp" | "responder_listen" | "responder_capture" | "responder_poison";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
@@ -270,6 +273,7 @@ export interface RelaySession {
   coercions: CoerceRecord[];
   loot: LootRef[];
   changes: ChangeRecord[];
+  resolver: Record<string, unknown>;
   note: string;
 }
 

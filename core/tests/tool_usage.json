@@ -141,6 +141,57 @@
    ],
    "ok": true
   },
+  "Responder.py": {
+   "flags": [
+    "--AnswerName",
+    "--DHCP",
+    "--DHCP-DNS",
+    "--ErrorCode",
+    "--ForceWpadAuth",
+    "--ProxyAuth",
+    "--analyze",
+    "--basic",
+    "--dhcpv6",
+    "--disable-ess",
+    "--dnssl",
+    "--externalip",
+    "--externalip6",
+    "--help",
+    "--interface",
+    "--ip",
+    "--lm",
+    "--quiet",
+    "--rdnss",
+    "--ttl",
+    "--upstream-proxy",
+    "--verbose",
+    "--version",
+    "--wpad",
+    "-A",
+    "-Av",
+    "-D",
+    "-E",
+    "-F",
+    "-I",
+    "-N",
+    "-P",
+    "-Pv",
+    "-Pvd",
+    "-Q",
+    "-b",
+    "-d",
+    "-e",
+    "-h",
+    "-i",
+    "-t",
+    "-u",
+    "-v",
+    "-vP",
+    "-w",
+    "-wFv"
+   ],
+   "ok": true
+  },
   "addcomputer.py": {
    "flags": [
     "--help",
@@ -2745,6 +2796,7 @@
   "hashcat": "v6.2.6",
   "impacket": "0.13.1",
   "netexec": "1.5.1+1401.4c083c32",
-  "nxc": "1.5.1"
+  "nxc": "1.5.1",
+  "responder": "3.2.2.0"
  }
 }
