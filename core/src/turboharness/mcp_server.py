@@ -1903,6 +1903,21 @@ def build_mcp(
                 }
             )
 
+        cfg = harness.config
+        scope_cidrs = sorted(
+            {
+                *cfg.in_scope.cidrs,
+                *cfg.auth_dependency.cidrs,
+                *cfg.third_party_infra.cidrs,
+                *cfg.excluded.cidrs,
+                *(
+                    [harness.settings.control_net]
+                    if getattr(harness.settings, "control_net", "")
+                    else []
+                ),
+            }
+        )[:128]
+
         try:
             res = await assistant_call(
                 "POST",
@@ -1912,6 +1927,7 @@ def build_mcp(
                     "tasks": wire_tasks,
                     "tokens": tokens,
                     "crow_ids": crow_ids,
+                    "denied_cidrs": scope_cidrs,
                 },
                 timeout=30.0,
             )

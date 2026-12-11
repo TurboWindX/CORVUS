@@ -132,22 +132,27 @@ async def run_turn(
         if reply.text:
             last_text = reply.text
 
+        # Enforce exact pre-dispatch call cap: never emit or dispatch tool calls beyond `lim.calls`.
+        remaining_calls = max(0, lim.calls - calls_used)
+        executable_calls = reply.tool_calls[:remaining_calls]
+        hit_call_cap = len(reply.tool_calls) > remaining_calls
+
         # Build canonical Anthropic-style content blocks for the emitted `assistant` event.
         assistant_blocks: list[dict[str, Any]] = []
         if reply.text:
             assistant_blocks.append({"type": "text", "text": reply.text})
 
         openai_assistant_msg: dict[str, Any] = {"role": "assistant", "content": reply.text or None}
-        if reply.tool_calls:
+        if executable_calls:
             openai_assistant_msg["tool_calls"] = [
                 {
                     "id": tc.id,
                     "type": "function",
                     "function": {"name": tc.name, "arguments": tc.raw_arguments},
                 }
-                for tc in reply.tool_calls
+                for tc in executable_calls
             ]
-            for tc in reply.tool_calls:
+            for tc in executable_calls:
                 try:
                     parsed_preview = json.loads(tc.raw_arguments)
                     if not isinstance(parsed_preview, dict):
@@ -195,25 +200,24 @@ async def run_turn(
             }
             return
 
+        if not executable_calls and hit_call_cap:
+            yield {
+                "type": "result",
+                "subtype": "capped",
+                "is_error": True,
+                "result": last_text,
+                "reason": f"tool-call cap ({lim.calls})",
+                "total_cost_usd": total_cost,
+                "cost_known": cost_known,
+                "usage": total_usage.as_dict(),
+                "usage_estimated": total_usage.estimated,
+            }
+            return
+
         messages.append(openai_assistant_msg)
         user_result_blocks: list[dict[str, Any]] = []
 
-        for tc in reply.tool_calls:
-            # Exact pre-dispatch call cap check (unlike CLI subprocess which only kills after the fact).
-            if calls_used >= lim.calls:
-                yield {
-                    "type": "result",
-                    "subtype": "capped",
-                    "is_error": True,
-                    "result": last_text,
-                    "reason": f"tool-call cap ({lim.calls})",
-                    "total_cost_usd": total_cost,
-                    "cost_known": cost_known,
-                    "usage": total_usage.as_dict(),
-                    "usage_estimated": total_usage.estimated,
-                }
-                return
-
+        for tc in executable_calls:
             calls_used += 1
             clipped = _clip_name(tc.name)
 
@@ -259,6 +263,20 @@ async def run_turn(
             messages.append({"role": "tool", "tool_call_id": tc.id, "content": result_text})
 
         yield {"type": "user", "message": {"content": user_result_blocks}}
+
+        if hit_call_cap:
+            yield {
+                "type": "result",
+                "subtype": "capped",
+                "is_error": True,
+                "result": last_text,
+                "reason": f"tool-call cap ({lim.calls})",
+                "total_cost_usd": total_cost,
+                "cost_known": cost_known,
+                "usage": total_usage.as_dict(),
+                "usage_estimated": total_usage.estimated,
+            }
+            return
 
     yield {
         "type": "result",

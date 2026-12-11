@@ -497,7 +497,8 @@ export interface AssistantEvent {
   /** Murder of Crows event fields (kind === "crow") */
   crow?: string;
   murder?: string;
-  event?: "started" | "tool" | "finished";
+  runtime?: "claude_cli" | "augur_openai";
+  event?: "started" | "tool" | "local_reject" | "finished";
   tool?: string;
   call?: number;
   status?: string;
@@ -505,6 +506,8 @@ export interface AssistantEvent {
   plans?: string[];
   calls?: number;
   reason?: string;
+  cost_known?: boolean;
+  usage_estimated?: boolean;
   addresses?: string[];
   tools?: string[];
 }

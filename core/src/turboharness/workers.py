@@ -45,15 +45,19 @@ import asyncio
 import contextlib
 import ipaddress
 import json
+import os
 import re
 import time
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable
+from typing import Any
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .assistant import MCP_SERVER, PROVIDERS, Brain, ModelError
+from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
 from .crowfence import REFUSED_BY_CORE
 
 MAX_TEXT = 20000     # characters of a crow's text kept for the console
@@ -225,20 +229,34 @@ class CrowRun:
     """One crow: its task, and everything known about its run. Shown by `view()` without the
     task's full text and without anything that could hold a secret (nothing here can)."""
 
-    def __init__(self, task: CrowTask, murder_id: str, token: str = "", crow_id: str = "") -> None:
+    def __init__(
+        self,
+        task: CrowTask,
+        murder_id: str,
+        token: str = "",
+        crow_id: str = "",
+        *,
+        runtime: str = "claude_cli",
+        cost_known: bool = True,
+        denied_cidrs: tuple[str, ...] = (),
+    ) -> None:
         # core may name the crow itself, so that it knows the id before the crow's first call
         self.id = crow_id or f"crow-{uuid.uuid4().hex[:10]}"
         self.murder_id = murder_id
         self.task = task
         self.token = token            # the token it calls the harness with; never shown
+        self.runtime = runtime        # "claude_cli" | "augur_openai"
+        self.denied_cidrs = denied_cidrs
         self.status = QUEUED
         self.reason = ""
         self.calls = 0
         self.tool_names: list[str] = []
-        self.tokens_in = 0            # summed over the run's turns: the cap's counter
+        self.tokens_in = 0            # summed over the run's turns: the cap's counter (read incl. cache)
         self.tokens_out = 0
         self.usage: dict[str, int] = {}   # the run's own final total, for the engagement's budget
-        self.cost_usd = 0.0           # what the run says it cost (0.0 when the provider reports none)
+        self.cost_usd: float | None = 0.0 if cost_known else None
+        self.cost_known = cost_known
+        self.usage_estimated = False
         self.started = ""
         self.finished = ""
         self.text = ""                # what it wrote along the way (bounded)
@@ -251,9 +269,13 @@ class CrowRun:
     def view(self) -> dict:
         return {
             "id": self.id, "murder_id": self.murder_id, "name": self.task.name,
+            "runtime": self.runtime,
             "status": self.status, "reason": self.reason, "calls": self.calls,
             "tool_names": self.tool_names[-12:], "tokens_in": self.tokens_in, "tokens_out": self.tokens_out,
-            "usage": dict(self.usage), "cost_usd": round(self.cost_usd, 6),
+            "usage": dict(self.usage),
+            "cost_usd": round(self.cost_usd, 6) if self.cost_usd is not None else None,
+            "cost_known": self.cost_known,
+            "usage_estimated": self.usage_estimated,
             "started": self.started, "finished": self.finished,
             "addresses": self.task.addresses, "tools": self.task.tools,
             "report": self.report, "plans": list(self.plans), "text": _clip(self.text, 2000),
@@ -263,14 +285,21 @@ class CrowRun:
 class Murder:
     """The murder: the crows of this assistant, their caps and their records."""
 
-    def __init__(self, brain: Brain, *, spawn: Callable[..., Awaitable[Any]] | None = None,
-                 clock: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        brain: Brain,
+        *,
+        spawn: Callable[..., Awaitable[Any]] | None = None,
+        clock: Callable[[], float] | None = None,
+        augur_source: Callable[[CrowRun], AsyncIterator[dict[str, Any]]] | None = None,
+    ) -> None:
         self.brain = brain
         self._role_file = brain.state_dir / "crow.json"
         self.crows: dict[str, CrowRun] = {}
         self.order: list[str] = []           # crow ids, oldest first; what is still open is kept
         self._spawn = spawn or asyncio.create_subprocess_exec
         self._clock = clock or time.monotonic
+        self._augur_source_override = augur_source
         self.provider, self.model, self.limits = self._load_role()
 
     # -- the role: which provider and model the crows run on -------------------------------
@@ -296,7 +325,9 @@ class Murder:
         """The crow role as the Assistant tab shows it: never a token."""
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
         ready, why = self.brain.ready_for(self.provider)
+        cost_known = True if (spec.runtime == "claude_cli" or spec.local) else False
         return {"provider": self.provider, "label": spec.label, "model": self.model,
+                "runtime": spec.runtime, "cost_known": cost_known,
                 "limits": self.limits.model_dump(), "ready": ready, "why": why,
                 "active": sum(1 for c in self.crows.values() if c.status == RUNNING),
                 "queued": sum(1 for c in self.crows.values() if c.status == QUEUED)}
@@ -328,13 +359,21 @@ class Murder:
 
     def _emit(self, run: CrowRun, event: str, **extra: Any) -> None:
         self.brain.emit({"kind": "crow", "crow": run.id, "murder": run.murder_id,
-                         "name": run.task.name, "event": event, "status": run.status, **extra})
+                         "name": run.task.name, "runtime": run.runtime,
+                         "event": event, "status": run.status, **extra})
 
     def _running(self) -> int:
         return sum(1 for c in self.crows.values() if c.status == RUNNING)
 
-    def dispatch(self, murder_id: str, tasks: list[CrowTask], tokens: dict[str, str] | None = None,
-                 crow_ids: dict[str, str] | None = None) -> list[CrowRun]:
+    def dispatch(
+        self,
+        murder_id: str,
+        tasks: list[CrowTask],
+        tokens: dict[str, str] | None = None,
+        crow_ids: dict[str, str] | None = None,
+        *,
+        denied_cidrs: list[str] | None = None,
+    ) -> list[CrowRun]:
         """Start a murder's crows. As many as the cap allows run at once; the rest wait in the
         queue and start as others end.
 
@@ -345,10 +384,20 @@ class Murder:
         id given here is kept as given."""
         murder_id = (murder_id or "").strip()[:64] or f"murder-{uuid.uuid4().hex[:8]}"
         tokens, crow_ids = tokens or {}, crow_ids or {}
+        spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        cost_known = True if (spec.runtime == "claude_cli" or spec.local) else False
+        denied = tuple(c.strip() for c in (denied_cidrs or []) if isinstance(c, str) and c.strip())
         started: list[CrowRun] = []
         for task in tasks:
-            run = CrowRun(task, murder_id, token=tokens.get(task.name, ""),
-                          crow_id=crow_ids.get(task.name, ""))
+            run = CrowRun(
+                task,
+                murder_id,
+                token=tokens.get(task.name, ""),
+                crow_id=crow_ids.get(task.name, ""),
+                runtime=spec.runtime,
+                cost_known=cost_known,
+                denied_cidrs=denied,
+            )
             if run.id in self.crows:
                 raise ValueError(f"crow id {run.id!r} is already used")
             self.crows[run.id] = run
@@ -419,67 +468,199 @@ class Murder:
         env["CAVEMAN_DEFAULT_MODE"] = "off"
         return env
 
+    def _core_base_url(self) -> str:
+        addr = os.environ.get("TH_CORE_ADDR", "127.0.0.1:8787").strip()
+        if addr.startswith(("http://", "https://")):
+            return addr.rstrip("/")
+        return f"http://{addr}"
+
+    def _netguard_denied_cidrs(self, run: CrowRun) -> tuple[str, ...]:
+        """Build the deny list for AUGUR outbound provider requests: caller-passed engagement scope
+        CIDRs + control net + internal brain addresses (no hardcoded subnets in augur/)."""
+        denied: list[str] = list(run.denied_cidrs)
+        ctrl = os.environ.get("TH_CONTROL_NET", "").strip()
+        if ctrl:
+            denied.append(ctrl)
+        for env_key in ("TH_ASSISTANT_BIND", "TH_CORE_ADDR"):
+            raw = os.environ.get(env_key, "").strip()
+            if not raw:
+                continue
+            host = raw.removeprefix("http://").removeprefix("https://").split("/", 1)[0].split(":", 1)[0]
+            with contextlib.suppress(ValueError):
+                ip = ipaddress.ip_address(host)
+                denied.append(f"{ip}/{32 if ip.version == 4 else 128}")
+        return tuple(dict.fromkeys(denied))
+
+    def _augur_system_prompt(self) -> str:
+        """Host-owned tight system prompt for AUGUR crows (operator workspace rules + CROW_RULES)."""
+        parts: list[str] = []
+        claude_md = self.brain.workspace / "CLAUDE.md"
+        with contextlib.suppress(OSError):
+            if claude_md.is_file():
+                parts.append(claude_md.read_text(encoding="utf-8").strip())
+        parts.append(CROW_RULES.strip())
+        return "\n\n".join(p for p in parts if p)
+
+    async def _cli_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        """Subprocess event source for `claude -p` (preserves self._spawn and test_workers.py untouched)."""
+        proc = await self._spawn(
+            *self.command(run),
+            cwd=self.brain.workspace,
+            env=self.env(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        run.proc = proc
+        assert proc.stdin and proc.stdout and proc.stderr
+        try:
+            proc.stdin.write(self.prompt(run).encode("utf-8"))
+            await proc.stdin.drain()
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    yield event
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            yield {"type": "_exit", "returncode": proc.returncode}
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+
+    async def _augur_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        """In-process AUGUR MCP-only event source for OpenAI-wire providers."""
+        if self._augur_source_override is not None:
+            async for event in self._augur_source_override(run):
+                yield event
+            return
+
+        spec = self.brain.augur_spec_for(self.provider, self.model)
+        core_base = self._core_base_url()
+        bearer = run.token or os.environ.get("TH_MCP_TOKEN", "").strip()
+        net_cfg = NetGuardConfig(denied_cidrs=self._netguard_denied_cidrs(run), allow_local=spec.local)
+        wire = OpenAIWire(netguard_config=net_cfg)
+        lim = TurnLimits(
+            calls=self.limits.calls,
+            tokens=self.limits.tokens,
+            seconds=float(self.limits.seconds),
+            idle_seconds=float(IDLE_SECONDS),
+        )
+
+        async def _report_local_reject(tool_name: str, reject_reason: str) -> None:
+            if not run.token:
+                return
+            with contextlib.suppress(Exception):
+                async with httpx.AsyncClient(timeout=5.0) as client:
+                    await client.post(
+                        f"{core_base}/api/murder/local_reject",
+                        headers={"Authorization": f"Bearer {run.token}"},
+                        json={"tool": tool_name, "reason": reject_reason},
+                    )
+
+        async with StreamableMcpClient(f"{core_base}/mcp", bearer_token=bearer) as mcp:
+            async for event in run_turn(
+                provider=spec,
+                mcp=mcp,
+                system_prompt=self._augur_system_prompt(),
+                user_prompt=self.prompt(run),
+                limits=lim,
+                wire=wire,
+                on_local_reject=_report_local_reject,
+                clock=self._clock,
+            ):
+                yield event
+
+    def _event_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        if run.runtime == "augur_openai":
+            return self._augur_source(run)
+        return self._cli_source(run)
+
     async def _run(self, run: CrowRun) -> None:
         limits = self.limits
         reason = ""
         started = self._clock()
         refused = ""
+        exit_code: int | None = 0
+        source = self._event_source(run)
         try:
-            proc = await self._spawn(*self.command(run), cwd=self.brain.workspace, env=self.env(),
-                                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                     stderr=asyncio.subprocess.PIPE)
-            run.proc = proc
-            assert proc.stdin and proc.stdout and proc.stderr
-            proc.stdin.write(self.prompt(run).encode("utf-8"))
-            await proc.stdin.drain()
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
             text: list[str] = []
             while True:
-                # two clocks bound a wait for the next line: the crow's time cap, and an idle
+                # two clocks bound a wait for the next event: the crow's time cap, and an idle
                 # limit (a model turn can be slow; it is not a failure until it is silent)
                 elapsed = self._clock() - started
                 wait = max(1.0, min(IDLE_SECONDS, limits.seconds - elapsed))
                 try:
-                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=wait)
+                    event = await asyncio.wait_for(anext(source), timeout=wait)
+                except StopAsyncIteration:
+                    break
                 except asyncio.TimeoutError:
                     reason = (f"time cap ({limits.seconds}s)" if self._clock() - started >= limits.seconds
                               else f"no output for {IDLE_SECONDS}s")
-                    with contextlib.suppress(Exception):
-                        proc.kill()
                     break
-                if not line:
-                    break                   # end of output: the run is over
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
                 if not isinstance(event, dict):
                     continue
                 kind = event.get("type")
+                if kind == "_exit":
+                    exit_code = event.get("returncode")
+                    continue
+                if kind == "local_reject":
+                    self._emit(
+                        run,
+                        "local_reject",
+                        tool=str(event.get("tool") or "")[:80],
+                        reason=str(event.get("reason") or "")[:40],
+                    )
+                    continue
                 if kind == "assistant":
                     usage = event.get("message", {}).get("usage") or {}
+                    if event.get("usage_estimated"):
+                        run.usage_estimated = True
                     before = run.calls
                     run.calls += self._read_assistant(event, run, text)
                     for at in range(before, run.calls):      # one event per call, for the Console
                         self._emit(run, "tool", tool=run.tool_names[at], call=at + 1)
-                    run.tokens_in += int(usage.get("input_tokens") or 0)
+                    run.tokens_in += (
+                        int(usage.get("input_tokens") or 0)
+                        + int(usage.get("cache_read_input_tokens") or 0)
+                        + int(usage.get("cache_creation_input_tokens") or 0)
+                    )
                     run.tokens_out += int(usage.get("output_tokens") or 0)
                 elif kind == "user":
                     refused = self._read_tool_results(event, run) or ""
                 elif kind == "result":
-                    run.report = _clip(str(event.get("result")), MAX_REPORT)
+                    run.report = _clip(str(event.get("result") or ""), MAX_REPORT)
                     run.is_error = bool(event.get("is_error"))
-                    # the run's own totals: what it says it cost, and what it used
-                    try:
-                        run.cost_usd = max(0.0, float(event.get("total_cost_usd") or 0))
-                    except (TypeError, ValueError):
-                        run.cost_usd = 0.0
+                    if event.get("usage_estimated"):
+                        run.usage_estimated = True
+                    if "cost_known" in event:
+                        run.cost_known = bool(event.get("cost_known"))
+                    raw_cost = event.get("total_cost_usd")
+                    if not run.cost_known or raw_cost is None:
+                        run.cost_usd = None if not run.cost_known else 0.0
+                    else:
+                        try:
+                            run.cost_usd = max(0.0, float(raw_cost))
+                        except (TypeError, ValueError):
+                            run.cost_usd = 0.0
                     held = event.get("usage") if isinstance(event.get("usage"), dict) else {}
                     run.usage = {k: int(held.get(k) or 0) for k in (
                         "input_tokens", "output_tokens", "cache_read_input_tokens",
                         "cache_creation_input_tokens")}
-                # the caps, counted here: end the process the moment one is reached
+                    if event.get("subtype") == "capped" and event.get("reason"):
+                        reason = str(event["reason"])[:200]
+                        break
+                # the caps, counted here: end the source the moment one is reached
                 if refused:
                     reason = REFUSED_BY_CORE + refused
                 elif run.calls > limits.calls:
@@ -489,11 +670,9 @@ class Murder:
                 elif self._clock() - started > limits.seconds:
                     reason = f"time cap ({limits.seconds}s)"
                 if reason:
-                    with contextlib.suppress(Exception):
-                        proc.kill()
                     break
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=10)
+                await source.aclose()
             run.text = _clip("\n".join(text), MAX_TEXT)
             if not run.report:
                 run.report = _clip(run.text[-2000:], MAX_REPORT)
@@ -504,26 +683,26 @@ class Murder:
                 run.status, run.reason = STOPPED, reason
             elif reason:
                 run.status, run.reason = CAPPED, reason
-            elif getattr(run, "is_error", False) or proc.returncode not in (0, None):
-                run.status, run.reason = FAILED, f"the run ended with code {proc.returncode}"
+            elif getattr(run, "is_error", False) or exit_code not in (0, None):
+                run.status, run.reason = FAILED, f"the run ended with code {exit_code}"
             else:
                 run.status = DONE
         except asyncio.CancelledError:
             reason = "stopped"
             run.status, run.reason = STOPPED, reason
             with contextlib.suppress(Exception):
-                run.proc.kill()
+                await source.aclose()
             run.finished = _now()
-            self._emit(run, "finished")
+            self._emit(run, "finished", cost_known=run.cost_known, usage_estimated=run.usage_estimated)
             self._pump()
             raise
         except Exception as exc:                 # noqa: BLE001 -- a crow's failure is its record
             run.status, run.reason = FAILED, f"{type(exc).__name__}: {str(exc)[:200]}"
             with contextlib.suppress(Exception):
-                run.proc.kill()
+                await source.aclose()
         run.finished = _now()
         self._emit(run, "finished", report=run.report, plans=list(run.plans), calls=run.calls,
-                   reason=run.reason)
+                   reason=run.reason, cost_known=run.cost_known, usage_estimated=run.usage_estimated)
         self._pump()
 
     @staticmethod
@@ -629,6 +808,8 @@ class MurderBody(BaseModel):
     tokens: dict[str, str] = Field(default_factory=dict)
     # per task name: the crow's id, chosen by core when it mints the token (kept as given)
     crow_ids: dict[str, str] = Field(default_factory=dict)
+    # active engagement scope & control CIDRs so AUGUR's netguard blocks target bypasses
+    denied_cidrs: list[str] = Field(default_factory=list, max_length=128)
 
 
 class CrowRoleBody(BaseModel):
@@ -675,7 +856,13 @@ def mount(app: Any, murder: Murder) -> Murder:
         if len(set(body.crow_ids.values())) != len(body.crow_ids):
             raise HTTPException(422, "a crow id names one crow: two tasks were given the same id")
         try:
-            runs = murder.dispatch(body.murder_id, body.tasks, body.tokens, body.crow_ids)
+            runs = murder.dispatch(
+                body.murder_id,
+                body.tasks,
+                body.tokens,
+                body.crow_ids,
+                denied_cidrs=body.denied_cidrs,
+            )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"murder_id": runs[0].murder_id, "crows": [run.view() for run in runs]}

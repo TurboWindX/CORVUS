@@ -163,8 +163,11 @@ class Harness:
 
         newly_finished = self.crows.reconcile_views(views)
         for view in newly_finished:
+            cost_known = bool(view.get("cost_known", True))
+            raw_cost = view.get("cost_usd")
+            known_cost = round(float(raw_cost), 6) if (cost_known and raw_cost is not None) else None
             self.autonomy.record_crow_usage(
-                cost_usd=float(view.get("cost_usd") or 0.0),
+                cost_usd=known_cost or 0.0,
                 usage=view.get("usage") if isinstance(view.get("usage"), dict) else None,
             )
             self.evidence.append(
@@ -173,11 +176,14 @@ class Harness:
                     "murder": view.get("murder_id"),
                     "crow": view.get("id"),
                     "name": view.get("name"),
+                    "runtime": view.get("runtime") or "claude_cli",
                     "status": view.get("status"),
                     "reason": str(view.get("reason") or "")[:300],
                     "calls": int(view.get("calls") or 0),
                     "plans": list(view.get("plans") or []),
-                    "cost_usd": round(float(view.get("cost_usd") or 0.0), 6),
+                    "cost_usd": known_cost,
+                    "cost_known": cost_known,
+                    "usage_estimated": bool(view.get("usage_estimated", False)),
                 },
                 operator="brain",
             )
@@ -187,11 +193,14 @@ class Harness:
             mid = str(v.get("murder_id") or "")
             if not mid:
                 continue
+            v_cost_known = bool(v.get("cost_known", True))
+            v_raw_cost = v.get("cost_usd")
             grouped.setdefault(mid, []).append(
                 {
                     "id": v.get("id"),
                     "murder_id": mid,
                     "name": v.get("name"),
+                    "runtime": v.get("runtime") or "claude_cli",
                     "status": v.get("status"),
                     "reason": v.get("reason") or "",
                     "calls": int(v.get("calls") or 0),
@@ -199,7 +208,9 @@ class Harness:
                     "addresses": list(v.get("addresses") or []),
                     "tools": list(v.get("tools") or []),
                     "plans": list(v.get("plans") or []),
-                    "cost_usd": round(float(v.get("cost_usd") or 0.0), 6),
+                    "cost_usd": round(float(v_raw_cost), 6) if (v_cost_known and v_raw_cost is not None) else None,
+                    "cost_known": v_cost_known,
+                    "usage_estimated": bool(v.get("usage_estimated", False)),
                     "usage": dict(v.get("usage") or {}),
                     "started": v.get("started"),
                     "finished": v.get("finished"),

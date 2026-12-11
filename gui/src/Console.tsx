@@ -44,6 +44,16 @@ export function CrowEventCard({ event }: { event: AssistantEvent }) {
       </div>
     );
   }
+  if (event.event === "local_reject") {
+    return (
+      <div className="crow-event tool">
+        <span className="crow-tag">crow · {label}</span>
+        <span className="badge ask">local reject</span>
+        <span className="chat-tool-name">{event.tool || "tool"}</span>
+        {event.reason ? <span className="muted">({event.reason})</span> : null}
+      </div>
+    );
+  }
   const st = event.status || "done";
   const failed = st === "failed" || st === "capped" || st === "stopped";
   const plans = event.plans ?? [];

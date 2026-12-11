@@ -411,7 +411,7 @@ def test_the_seam_does_what_its_contract_says(tmp_path):
     workers.mount(app, murder)
     with TestClient(app) as c:              # kept open: the crows run on the app's own loop
         role = c.get("/murder/role").json()
-        assert set(role) == {"provider", "label", "model", "limits", "ready", "why", "active", "queued"}
+        assert set(role) == {"provider", "label", "model", "runtime", "cost_known", "limits", "ready", "why", "active", "queued"}
         assert c.post("/murder/role", json={"provider": "nope"}).status_code == 422
         assert c.post("/murder/role", json={"provider": "glm", "model": "glm-4.7"}).status_code == 422  # not opted in
         assert c.post("/murder/role", json={"provider": "anthropic", "model": "sonnet"}).json()["model"] == "sonnet"
