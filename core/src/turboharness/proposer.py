@@ -253,6 +253,7 @@ class Proposer:
             taken: list[str] = []  # the stop condition is checked whatever finished
             self._objective(taken)
             self._campaign(taken)
+            self._advisories(taken)
             return FINISHED.format(plans=said) + "".join(taken)
         sentences, uncracked = [], self._uncracked()
         for plan in finished:
@@ -582,6 +583,23 @@ class Proposer:
                 "A check for a single vulnerability (zerologon_check, nopac) is not due yet: it is loud, "
                 "narrow and rare on a maintained network. ")
 
+    def _advisories(self, sentences: list) -> None:
+        """Surface high-signal cached CISA KEV / EPSS matches after service detection."""
+        try:
+            intel = getattr(self.harness, "intel", None)
+            if intel is None:
+                return
+            summary = intel.match_hosts(self.harness.store.hosts)["summary"]
+            high = int(summary.get("unreviewed_high_signal") or 0)
+        except Exception:
+            return
+        if high > 0:
+            sentences.append(
+                f" The local advisory cache flagged {high} high-signal CVE/KEV match(es) against detected services: "
+                "call procedure('advisory-triage') and intel_matches to review them and separate exact-version hits "
+                "from product-only patch-verification leads. "
+            )
+
     def _certificates(self, sentences: list) -> None:
         """Certificates in the depot that nothing logs in with yet: one cert_auth makes each a login."""
         try:
@@ -651,6 +669,10 @@ class Proposer:
             return False
         if not state.get("signed_in") or state.get("problem"):
             self.last = "assistant not signed in"
+            return False
+        budget = self.harness.autonomy.budget_status(state.get("usage"))
+        if budget["exceeded"]:
+            self.last = f"paused: engagement budget reached ({'; '.join(budget['reasons'])})"
             return False
         if state.get("busy"):
             self.last = "assistant busy; will speak when it is done"

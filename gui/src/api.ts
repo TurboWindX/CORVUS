@@ -326,6 +326,26 @@ export interface Mandate extends CoreMandate {
   state: "active" | "revoked" | "expired" | "used_up";
 }
 
+export interface BudgetStatus {
+  budget: {
+    max_turns: number | null;
+    max_cost_usd: number | null;
+    max_tokens: number | null;
+  };
+  usage: {
+    turns: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    last_turn_at: string | null;
+  };
+  exceeded: boolean;
+  reasons: string[];
+}
+
 export interface AutonomyStatus {
   level: number;
   name: string;
@@ -333,6 +353,7 @@ export interface AutonomyStatus {
   description: string;
   engagement_kind: "client" | "lab" | "ctf";
   max_mandate_hours: number;
+  budget?: BudgetStatus;
   levels: { level: number; name: string; ceiling: string | null; description: string; locked: string | null }[];
   mandates: Mandate[];
 }
@@ -491,6 +512,7 @@ export interface AssistantState {
   auto_note?: string;
   /** the answer being written right now; replaced by an event when the message is whole */
   partial?: string;
+  budget?: BudgetStatus;
   events: AssistantEvent[];
 }
 

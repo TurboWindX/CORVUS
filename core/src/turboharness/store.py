@@ -26,6 +26,20 @@ class Store:
         self.findings: dict[str, Finding] = {}
         self.autonomy_level = 1
         self.mandates: dict[str, Mandate] = {}
+        self.budget: dict[str, int | float | None] = {
+            "max_turns": None,
+            "max_cost_usd": None,
+            "max_tokens": None,
+        }
+        self.usage: dict[str, int | float | str | None] = {
+            "turns": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cost_usd": 0.0,
+            "last_turn_at": None,
+        }
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -36,6 +50,10 @@ class Store:
             self.findings = {k: Finding.model_validate(v) for k, v in data.get("findings", {}).items()}
             self.autonomy_level = int(data.get("autonomy_level", 1))
             self.mandates = {k: Mandate.model_validate(v) for k, v in data.get("mandates", {}).items()}
+            if isinstance(data.get("budget"), dict):
+                self.budget.update({k: data["budget"].get(k) for k in self.budget})
+            if isinstance(data.get("usage"), dict):
+                self.usage.update({k: data["usage"].get(k, self.usage[k]) for k in self.usage})
 
     def save(self) -> None:
         with self._lock:
@@ -47,6 +65,8 @@ class Store:
                 "findings": {k: f.model_dump(mode="json") for k, f in self.findings.items()},
                 "autonomy_level": self.autonomy_level,
                 "mandates": {k: m.model_dump(mode="json") for k, m in self.mandates.items()},
+                "budget": self.budget,
+                "usage": self.usage,
             }
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")

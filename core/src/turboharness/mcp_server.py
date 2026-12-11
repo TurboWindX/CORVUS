@@ -48,6 +48,7 @@ from .playbooks.acting_resolve import create_resolve
 from .playbooks import relay_session
 from .playbooks.engine import PlaybookError
 from .policy.scope import ActionClass
+from .procedures import PROCEDURES, get_procedure, list_procedures
 from .service import Harness
 from .tools.nmap import PortRange, Profile
 
@@ -140,18 +141,20 @@ def _loot_view(item: dict, frame) -> dict:
 
 
 # The tools whose one argument names an entry of a static registry, and so is recorded with the call
-READ_ADVICE = ("playbook",)
+READ_ADVICE = ("playbook", "procedure")
 
 
 def _advice_item(harness: Harness, tool: str, args: tuple, kwargs: dict) -> str:
-    """Which registry entry a `playbook` call asked for: the key, "list" for the call with no id,
-    or "unknown" for a name that is not a key. Never the text as it was given."""
+    """Which registry entry a `playbook` or `procedure` call asked for: the key, "list" for the
+    call with no id, or "unknown" for a name that is not a key. Never the text as it was given."""
     asked = kwargs.get("id")
     if asked is None and args:
         asked = args[0]
     if not asked:
         return "list"
     if isinstance(asked, str) and tool == "playbook" and asked in harness.playbooks.playbooks:
+        return asked
+    if isinstance(asked, str) and tool == "procedure" and asked in PROCEDURES:
         return asked
     return "unknown"
 
@@ -1714,6 +1717,82 @@ def build_mcp(harness: Harness) -> MCPServer:
                 if m["state"] == "active"
             ],
         }
+
+    @tool
+    async def procedure(id: str = "") -> dict:
+        """Cross-tool workflow procedures (coverage review, advisory triage, finding reporting).
+
+        With no id: lists all procedures with their triggers and tools.
+        With an id: returns the full step-by-step checklist, prerequisites, and cautions.
+        """
+        if not id:
+            return {"procedures": list_procedures()}
+        detail = get_procedure(id)
+        if detail is None:
+            return {"error": f"unknown procedure {id!r}", "available": sorted(PROCEDURES)}
+        return detail
+
+    @tool
+    async def intel_matches(
+        host: str = "",
+        kev_only: bool = False,
+        exact_only: bool = False,
+        min_epss: float = 0.0,
+        limit: int = 30,
+    ) -> dict:
+        """Read-only CISA KEV & FIRST EPSS advisories matched against discovered host services.
+
+        Returns summary counts plus prioritized matches (exact_version vs product_only).
+        product_only matches are patch-verification leads, never confirmed findings on their own.
+        """
+        frame = _framer()
+        res = harness.intel.match_hosts(
+            harness.store.hosts,
+            host_filter=host,
+            kev_only=kev_only,
+            exact_only=exact_only,
+            min_epss=max(0.0, min(float(min_epss), 1.0)),
+        )
+        items = []
+        for m in res["matches"][: max(1, min(limit, 100))]:
+            items.append(
+                {
+                    "id": m["id"],
+                    "cve_id": m["cve_id"],
+                    "host": m["host"],
+                    "asset": m["asset"],
+                    "port": m["port"],
+                    "detected": frame(str(m.get("detected") or "")),
+                    "confidence": m["confidence"],
+                    "reason": frame(str(m.get("reason") or "")),
+                    "vendor": m["vendor"],
+                    "product": m["product"],
+                    "title": m["title"],
+                    "kev": m["kev"],
+                    "epss": m["epss"],
+                    "known_ransomware": m["known_ransomware"],
+                    "required_action": m["required_action"],
+                    "fixed_version": m["fixed_version"],
+                    "triage": m["triage"],
+                }
+            )
+        return {
+            "untrusted_content_notice": _UNTRUSTED,
+            "cache": harness.intel_cache.status(),
+            "summary": res["summary"],
+            "matches": items,
+        }
+
+    @tool
+    async def intel_catalog(query: str = "", kev_only: bool = False, min_epss: float = 0.0, limit: int = 20) -> dict:
+        """Search the local CISA KEV / FIRST EPSS advisory cache by CVE id, vendor, or product."""
+        items = harness.intel_cache.search(
+            query,
+            kev_only=kev_only,
+            min_epss=max(0.0, min(float(min_epss), 1.0)),
+            limit=max(1, min(limit, 50)),
+        )
+        return {"total": len(items), "items": items}
 
     @tool
     async def network_status() -> dict:

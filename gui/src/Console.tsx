@@ -230,6 +230,25 @@ export function Console({
           <span className={`chip-dot ${configured && state?.signed_in ? "allow" : "ask"}`} aria-hidden="true" />
           <span>{configured ? `${providerLabel} · ${state?.model || "default"}` : "not configured"}</span>
         </button>
+        {state?.budget &&
+          (state.budget.usage.turns > 0 || state.budget.budget.max_cost_usd !== null || state.budget.budget.max_turns !== null) && (
+            <button
+              type="button"
+              className={`console-model-chip ${state.budget.exceeded ? "warn" : "ok"}`}
+              title={
+                state.budget.exceeded
+                  ? `Budget reached (${state.budget.reasons.join(", ")}) — click to adjust in Autonomy`
+                  : `Engagement spend: ${state.budget.usage.turns} turns, ${state.budget.usage.total_tokens.toLocaleString()} tokens, $${state.budget.usage.cost_usd.toFixed(2)} — click to set caps`
+              }
+              onClick={() => openView("Autonomy")}
+            >
+              <span className={`chip-dot ${state.budget.exceeded ? "deny" : "allow"}`} aria-hidden="true" />
+              <span>
+                {state.budget.usage.turns}t · ${state.budget.usage.cost_usd.toFixed(2)}
+                {state.budget.budget.max_cost_usd !== null ? ` / $${state.budget.budget.max_cost_usd.toFixed(2)}` : ""}
+              </span>
+            </button>
+          )}
         <span className="spacer" />
         {configured && (
           <label

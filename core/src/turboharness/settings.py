@@ -32,6 +32,8 @@ class Settings(BaseModel):
     assistant_url: str | None = None
     assistant_bind: str = "127.0.0.1"
     assistant_port: int = 8792
+    # Optional bearer token required on /mcp requests when set (TH_MCP_TOKEN).
+    mcp_token: str | None = None
 
     max_plan_addresses: int = 65536
     job_timeout_s: int = 7200
@@ -60,6 +62,7 @@ class Settings(BaseModel):
             "TH_ASSISTANT_URL": "assistant_url",
             "TH_ASSISTANT_BIND": "assistant_bind",
             "TH_ASSISTANT_PORT": "assistant_port",
+            "TH_MCP_TOKEN": "mcp_token",
             "TH_MAX_PLAN_ADDRESSES": "max_plan_addresses",
             "TH_JOB_TIMEOUT_S": "job_timeout_s",
             "TH_JOB_RETENTION_S": "job_retention_s",

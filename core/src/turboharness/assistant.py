@@ -476,6 +476,7 @@ def reduce(line: dict) -> list[dict]:
         if isinstance(denied, list) and denied:
             names = sorted({str(d.get("tool_name", "?")) for d in denied if isinstance(d, dict)})
             events.append({"kind": "notice", "text": f"Refused, not a harness tool: {', '.join(names)}."})
+        usage = line.get("usage") if isinstance(line.get("usage"), dict) else {}
         events.append({
             "kind": "done",
             "ok": not failed,
@@ -483,6 +484,10 @@ def reduce(line: dict) -> list[dict]:
             "turns": line.get("num_turns"),
             "duration_ms": line.get("duration_ms"),
             "cost_usd": line.get("total_cost_usd"),
+            "input_tokens": int(usage.get("input_tokens") or 0),
+            "output_tokens": int(usage.get("output_tokens") or 0),
+            "cache_read_tokens": int(usage.get("cache_read_input_tokens") or 0),
+            "cache_creation_tokens": int(usage.get("cache_creation_input_tokens") or 0),
         })
     elif kind == "system" and line.get("subtype") == "init":
         servers = line.get("mcp_servers") or []
@@ -512,8 +517,10 @@ class Brain:
         self._model_file = state_dir / "model.json"
         self._config_file = state_dir / "config.json"
         self._creds_file = state_dir / "providers.json"
+        self._usage_file = state_dir / "usage.json"
         self._log = state_dir / "transcript.jsonl"
         self._creds: dict[str, dict[str, str]] = self._load_creds()
+        self.usage: dict[str, int | float | str | None] = self._load_usage()
         if allow_third_party is None:
             env_opt = os.environ.get("TH_ASSISTANT_ALLOW_THIRD_PARTY", "") not in ("", "0", "false", "no")
             allow_third_party = env_opt or self._load_third_party_opt_in()
@@ -898,6 +905,64 @@ class Brain:
             return self._claude_oauth_signed_in()
         return self._ready(spec)[0]
 
+    def _load_usage(self) -> dict[str, int | float | str | None]:
+        base: dict[str, int | float | str | None] = {
+            "turns": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cost_usd": 0.0,
+            "last_turn_at": None,
+        }
+        if not self._usage_file.is_file():
+            return base
+        try:
+            saved = json.loads(self._usage_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return base
+        if isinstance(saved, dict):
+            for key in ("turns", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
+                if isinstance(saved.get(key), (int, float)):
+                    base[key] = int(saved[key])
+            if isinstance(saved.get("cost_usd"), (int, float)):
+                base["cost_usd"] = round(float(saved["cost_usd"]), 6)
+            if isinstance(saved.get("last_turn_at"), str):
+                base["last_turn_at"] = saved["last_turn_at"]
+        return base
+
+    def _save_usage(self) -> None:
+        tmp = self._usage_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.usage, indent=1), encoding="utf-8")
+        os.replace(tmp, self._usage_file)
+
+    def _record_usage(self, event: dict) -> None:
+        self.usage["turns"] = int(self.usage.get("turns") or 0) + 1
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
+            val = event.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                self.usage[key] = int(self.usage.get(key) or 0) + int(val)
+        cost = event.get("cost_usd")
+        if isinstance(cost, (int, float)) and cost > 0:
+            self.usage["cost_usd"] = round(float(self.usage.get("cost_usd") or 0.0) + float(cost), 6)
+        self.usage["last_turn_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with contextlib.suppress(OSError):
+            self._save_usage()
+
+    def reset_usage(self) -> dict[str, int | float | str | None]:
+        self.usage = {
+            "turns": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cost_usd": 0.0,
+            "last_turn_at": None,
+        }
+        with contextlib.suppress(OSError):
+            self._save_usage()
+        return dict(self.usage)
+
     def state(self, after: int = 0) -> dict:
         return {
             "busy": self.busy,
@@ -912,6 +977,7 @@ class Brain:
             "events": [event for event in self.events if event["seq"] > after],
             # the finished message arrives as an event and replaces this
             "partial": self.partial,
+            "usage": dict(self.usage),
         }
 
     def _partial(self, line: dict) -> None:
@@ -989,6 +1055,28 @@ class Brain:
             env["ANTHROPIC_AUTH_TOKEN"] = token
         return env
 
+    def _mcp_config_path(self) -> Path:
+        base_cfg = self.workspace / ".mcp.json"
+        token = os.environ.get("TH_MCP_TOKEN", "").strip()
+        if not token:
+            return base_cfg
+        try:
+            cfg = json.loads(base_cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return base_cfg
+        server = (cfg.get("mcpServers") or {}).get(MCP_SERVER)
+        if isinstance(server, dict):
+            headers = dict(server.get("headers") or {})
+            headers["Authorization"] = f"Bearer {token}"
+            server["headers"] = headers
+        runtime_cfg = self.state_dir / "mcp.runtime.json"
+        tmp = runtime_cfg.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, runtime_cfg)
+        return runtime_cfg
+
     def command(self) -> list[str]:
         argv = [
             self.claude, "-p", "--output-format", "stream-json", "--verbose",
@@ -996,7 +1084,7 @@ class Brain:
             "--tools", "",  # none of Claude Code's own tools
             "--allowedTools", f"mcp__{MCP_SERVER}",  # every tool of the harness, and only those
             "--permission-mode", "dontAsk",  # anything else that would ask is refused
-            "--mcp-config", str(self.workspace / ".mcp.json"), "--strict-mcp-config",
+            "--mcp-config", str(self._mcp_config_path()), "--strict-mcp-config",
             *self.extra_args,
         ]
         if self.model:
@@ -1053,7 +1141,9 @@ class Brain:
                 if line.get("type") == "assistant":
                     self.partial = ""  # the whole message follows as events
                 for event in reduce(line):
-                    finished = finished or event["kind"] == "done"
+                    if event["kind"] == "done":
+                        finished = True
+                        self._record_usage(event)
                     self.emit(event)
             code = await self.proc.wait()
             await watcher
@@ -1270,5 +1360,9 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     async def reset() -> dict:
         await brain.reset()
         return {"reset": True}
+
+    @app.post("/usage/reset")
+    async def reset_usage() -> dict:
+        return {"usage": brain.reset_usage()}
 
     return app

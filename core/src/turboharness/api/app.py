@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -168,6 +169,12 @@ class IntelTriageBody(BaseModel):
     match_id: str
     status: str
     note: str = ""
+
+
+class BudgetBody(BaseModel):
+    max_turns: int | None = None
+    max_cost_usd: float | None = None
+    max_tokens: int | None = None
 
 
 class EngagementImportBody(BaseModel):
@@ -639,9 +646,21 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
                 if driver:
                     driver.cancel()
 
-    app = FastAPI(title="TurboHarness", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(title="CORVUS", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.harness = harness
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+
+    if settings.mcp_token:
+        expected_mcp = settings.mcp_token
+
+        @app.middleware("http")
+        async def mcp_bearer_guard(request: Request, call_next):
+            if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
+                auth = request.headers.get("authorization", "")
+                supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-mcp-token", "").strip()
+                if not supplied or not hmac.compare_digest(supplied, expected_mcp):
+                    return Response('{"detail":"MCP bearer token required"}', status_code=401, media_type="application/json")
+            return await call_next(request)
 
     def operator(x_operator_token: str = Header(default="")) -> str:
         """Operator-only actions need a session from /api/login."""
@@ -1813,15 +1832,52 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     proposer = Proposer(harness, assistant_call) if settings.assistant_url else None
     app.state.proposer = proposer
 
+    @app.get("/api/budget")
+    async def get_budget() -> dict:
+        live_usage = None
+        if settings.assistant_url:
+            with contextlib.suppress(HTTPException):
+                st = await assistant_call("GET", "/state", params={"after": 10**9})
+                live_usage = st.get("usage")
+        return harness.autonomy.budget_status(live_usage)
+
+    @app.post("/api/budget")
+    def set_budget(body: BudgetBody, who: str = Depends(operator)) -> dict:
+        try:
+            return harness.autonomy.set_budget(
+                max_turns=body.max_turns,
+                max_cost_usd=body.max_cost_usd,
+                max_tokens=body.max_tokens,
+                operator=who,
+            )
+        except AutonomyError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/budget/reset")
+    async def reset_budget_usage(who: str = Depends(operator)) -> dict:
+        if settings.assistant_url:
+            with contextlib.suppress(HTTPException):
+                await assistant_call("POST", "/usage/reset")
+        return harness.autonomy.reset_usage(who)
+
     @app.get("/api/assistant")
     async def assistant_state(after: int = 0) -> dict:
         if not settings.assistant_url:
             return {"configured": False}
         try:
             state = await assistant_call("GET", "/state", params={"after": after})
-            return {"configured": True, "reachable": True, **state, **proposer.state()}
+            budget = harness.autonomy.budget_status(state.get("usage"))
+            return {"configured": True, "reachable": True, **state, **proposer.state(), "budget": budget}
         except HTTPException as exc:
-            return {"configured": True, "reachable": False, "problem": str(exc.detail), "events": [], "busy": False, **proposer.state()}
+            return {
+                "configured": True,
+                "reachable": False,
+                "problem": str(exc.detail),
+                "events": [],
+                "busy": False,
+                **proposer.state(),
+                "budget": harness.autonomy.budget_status(),
+            }
 
     @app.post("/api/assistant/auto")
     async def assistant_auto(body: AutoBody, who: str = Depends(operator)) -> dict:

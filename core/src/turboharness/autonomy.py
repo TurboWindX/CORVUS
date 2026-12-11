@@ -429,6 +429,95 @@ class AutonomyService:
             return f"{action.decided_by} expired; plan stopped"
         return None
 
+    # -- engagement spend / turn budgets -------------------------------------
+
+    def sync_usage(self, live_usage: dict | None) -> dict:
+        """Merge latest live assistant usage counters into engagement state (monotonic max per key)."""
+        if not isinstance(live_usage, dict):
+            return dict(self.store.usage)
+        changed = False
+        for key in ("turns", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
+            val = live_usage.get(key)
+            if isinstance(val, (int, float)) and int(val) > int(self.store.usage.get(key) or 0):
+                self.store.usage[key] = int(val)
+                changed = True
+        cost = live_usage.get("cost_usd")
+        if isinstance(cost, (int, float)) and round(float(cost), 6) > round(float(self.store.usage.get("cost_usd") or 0.0), 6):
+            self.store.usage["cost_usd"] = round(float(cost), 6)
+            changed = True
+        last_at = live_usage.get("last_turn_at")
+        if isinstance(last_at, str) and last_at and last_at != self.store.usage.get("last_turn_at"):
+            self.store.usage["last_turn_at"] = last_at
+            changed = True
+        if changed:
+            self.store.save()
+        return dict(self.store.usage)
+
+    def set_budget(
+        self,
+        *,
+        max_turns: int | None,
+        max_cost_usd: float | None,
+        max_tokens: int | None,
+        operator: str,
+    ) -> dict:
+        if max_turns is not None and (max_turns < 1 or max_turns > 10000):
+            raise AutonomyError("max_turns must be between 1 and 10000 (or null for unlimited)")
+        if max_cost_usd is not None and (max_cost_usd <= 0 or max_cost_usd > 10000):
+            raise AutonomyError("max_cost_usd must be > 0 and <= 10000 (or null for unlimited)")
+        if max_tokens is not None and (max_tokens < 1000 or max_tokens > 1_000_000_000):
+            raise AutonomyError("max_tokens must be between 1000 and 1000000000 (or null for unlimited)")
+        self.store.budget = {
+            "max_turns": int(max_turns) if max_turns is not None else None,
+            "max_cost_usd": round(float(max_cost_usd), 4) if max_cost_usd is not None else None,
+            "max_tokens": int(max_tokens) if max_tokens is not None else None,
+        }
+        self.store.save()
+        self.evidence.append("budget_updated", dict(self.store.budget), operator=operator)
+        return self.budget_status()
+
+    def reset_usage(self, operator: str) -> dict:
+        self.store.usage = {
+            "turns": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "cost_usd": 0.0,
+            "last_turn_at": None,
+        }
+        self.store.save()
+        self.evidence.append("usage_reset", {}, operator=operator)
+        return self.budget_status()
+
+    def budget_status(self, live_usage: dict | None = None) -> dict:
+        usage = self.sync_usage(live_usage) if live_usage is not None else dict(self.store.usage)
+        budget = dict(self.store.budget)
+        turns = int(usage.get("turns") or 0)
+        cost = round(float(usage.get("cost_usd") or 0.0), 4)
+        total_tokens = (
+            int(usage.get("input_tokens") or 0)
+            + int(usage.get("output_tokens") or 0)
+            + int(usage.get("cache_read_tokens") or 0)
+            + int(usage.get("cache_creation_tokens") or 0)
+        )
+        reasons: list[str] = []
+        max_turns = budget.get("max_turns")
+        max_cost = budget.get("max_cost_usd")
+        max_tokens = budget.get("max_tokens")
+        if max_turns is not None and turns >= int(max_turns):
+            reasons.append(f"turns {turns}/{int(max_turns)}")
+        if max_cost is not None and cost >= float(max_cost):
+            reasons.append(f"spend ${cost:.2f}/${float(max_cost):.2f}")
+        if max_tokens is not None and total_tokens >= int(max_tokens):
+            reasons.append(f"tokens {total_tokens:,}/{int(max_tokens):,}")
+        return {
+            "budget": budget,
+            "usage": {**usage, "total_tokens": total_tokens},
+            "exceeded": bool(reasons),
+            "reasons": reasons,
+        }
+
     def status(self) -> dict:
         name, ceiling, text = LEVELS[self.level]
         mandates = sorted(self.store.mandates.values(), key=lambda m: m.created, reverse=True)
@@ -439,6 +528,7 @@ class AutonomyService:
             "description": text,
             "engagement_kind": self.kind.value,
             "max_mandate_hours": MAX_HOURS[self.kind],
+            "budget": self.budget_status(),
             "levels": [
                 {
                     "level": level,

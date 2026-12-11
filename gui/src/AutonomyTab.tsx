@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { api, AutonomyStatus, Engagement, usePoll } from "./api";
+import { useEffect, useState } from "react";
+import { api, AutonomyStatus, BudgetStatus, Engagement, usePoll } from "./api";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
@@ -143,6 +143,136 @@ function MandateForm({
   );
 }
 
+function BudgetCard({
+  budget,
+  act,
+  signedIn,
+  done,
+}: {
+  budget: BudgetStatus | undefined;
+  act: Act;
+  signedIn: boolean;
+  done: () => void;
+}) {
+  const [maxTurns, setMaxTurns] = useState("");
+  const [maxCost, setMaxCost] = useState("");
+  const [maxTokens, setMaxTokens] = useState("");
+  const [synced, setSynced] = useState(false);
+
+  useEffect(() => {
+    if (!budget || synced) return;
+    setMaxTurns(budget.budget.max_turns !== null ? String(budget.budget.max_turns) : "");
+    setMaxCost(budget.budget.max_cost_usd !== null ? String(budget.budget.max_cost_usd) : "");
+    setMaxTokens(budget.budget.max_tokens !== null ? String(budget.budget.max_tokens) : "");
+    setSynced(true);
+  }, [budget, synced]);
+
+  const usage = budget?.usage;
+  const save = () =>
+    act(async () => {
+      await api("/budget", {
+        max_turns: maxTurns.trim() ? Number(maxTurns) : null,
+        max_cost_usd: maxCost.trim() ? Number(maxCost) : null,
+        max_tokens: maxTokens.trim() ? Number(maxTokens) : null,
+      });
+      setSynced(false);
+      done();
+    });
+
+  const resetUsage = () =>
+    act(async () => {
+      await api("/budget/reset", {});
+      done();
+    });
+
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h3>Assistant Spend &amp; Budget Caps</h3>
+        {budget?.exceeded ? (
+          <span className="badge high">budget reached: {budget.reasons.join(" · ")}</span>
+        ) : (
+          <span className="badge done">within budget</span>
+        )}
+      </div>
+      <p className="muted">
+        Caps stop unattended harness nudges automatically once reached (leave any field blank for unlimited).
+      </p>
+      {usage && (
+        <div className="intel-kpis" style={{ marginBottom: 12 }}>
+          <span className="badge">
+            Turns: {usage.turns}
+            {budget?.budget.max_turns ? ` / ${budget.budget.max_turns}` : ""}
+          </span>
+          <span className="badge">
+            Spend: ${usage.cost_usd.toFixed(2)}
+            {budget?.budget.max_cost_usd ? ` / $${budget.budget.max_cost_usd.toFixed(2)}` : ""}
+          </span>
+          <span className="badge">
+            Tokens: {usage.total_tokens.toLocaleString()}
+            {budget?.budget.max_tokens ? ` / ${budget.budget.max_tokens.toLocaleString()}` : ""}
+          </span>
+        </div>
+      )}
+      <form
+        className="mandate-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <fieldset disabled={!signedIn}>
+          <div className="row">
+            <label>
+              Max turns
+              <input
+                type="number"
+                min="1"
+                max="10000"
+                placeholder="unlimited"
+                value={maxTurns}
+                onChange={(e) => setMaxTurns(e.target.value)}
+              />
+            </label>
+            <label>
+              Max spend (USD)
+              <input
+                type="number"
+                min="0.1"
+                step="0.25"
+                max="10000"
+                placeholder="unlimited"
+                value={maxCost}
+                onChange={(e) => setMaxCost(e.target.value)}
+              />
+            </label>
+            <label>
+              Max total tokens
+              <input
+                type="number"
+                min="1000"
+                step="50000"
+                max="1000000000"
+                placeholder="unlimited"
+                value={maxTokens}
+                onChange={(e) => setMaxTokens(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <button type="submit" className="approve">
+              Save budget caps
+            </button>
+            <button type="button" onClick={() => void resetUsage()}>
+              Reset usage counters
+            </button>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+  );
+}
+
 export function AutonomyTab({ act, signedIn, engagement }: { act: Act; signedIn: boolean; engagement: Engagement | null }) {
   const { data, refresh } = usePoll<AutonomyStatus>("/autonomy", 3000);
   if (!data) return <div className="empty">Loading…</div>;
@@ -208,6 +338,8 @@ export function AutonomyTab({ act, signedIn, engagement }: { act: Act; signedIn:
           </div>
         )}
       </section>
+
+      <BudgetCard budget={data.budget} act={act} signedIn={signedIn} done={() => void refresh()} />
 
       <MandateForm status={data} playbooks={engagement?.playbooks ?? []} act={act} signedIn={signedIn} done={() => void refresh()} />
 
