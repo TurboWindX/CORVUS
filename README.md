@@ -90,7 +90,7 @@ sequenceDiagram
     AI->>CORE: Propose typed MCP plan (zero shell, Pydantic allowlist)
     Note over CORE: Scope split (allow / ask / deny) + Operator approval or signed L2/L3 mandate
     CORE->>GR: Dispatch typed job over internal control network (runtime-only credentials)
-    Note over GR: Gate holds nftables default-drop + WireGuard/OpenVPN chain; Runner has no NET_ADMIN
+    Note over GR: Gate holds nftables default-drop + WireGuard/OpenVPN chain, Runner has no NET_ADMIN
     GR-->>CORE: Raw tool artifact + structured result (verified route before & after)
     CORE->>DB: Persist hosts, plans & dead ends in corvus.db (WAL) + hash-chained evidence.jsonl
     DB-->>OP: Plan finished - re-evaluate campaign phase, budget & KEV/EPSS advisories
