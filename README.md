@@ -328,3 +328,29 @@ Authorization metadata is context and audit record—it grants no permissions on
 ## License
 
 Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
+
+## Credits & inspirations
+
+CORVUS builds on ideas, research, and open-source tooling from across the security and AI engineering communities. Special thanks to:
+
+### Architecture & agent runtime inspirations
+
+- **[ARTEX](https://github.com/BaaRai/ARTEX)** ([@BaaRai](https://github.com/BaaRai)) — architectural inspiration for dual-graph exploration tracking, planner/worker orchestration, and multi-thread operator chat.
+- **[Norma](https://github.com/Autumn-27/Norma)** ([@Autumn-27](https://github.com/Autumn-27)) & **[BaaRai/Norma](https://github.com/BaaRai/Norma)** — design inspiration for CORVUS's standalone, multi-provider **AUGUR** agent loop and context compaction.
+- **[caveman](https://github.com/JuliusBrussee/caveman)** ([@JuliusBrussee](https://github.com/JuliusBrussee)) — concise operator chat output plugin integrated into the assistant workspace.
+
+### Offensive tooling, labs & threat intelligence
+
+- **[Nmap](https://nmap.org/)** — host discovery, port scanning, and service detection.
+- **[NetExec](https://github.com/Pennyw0rth/NetExec)** ([@Pennyw0rth](https://github.com/Pennyw0rth) & contributors) — internal/AD protocol enumeration and execution.
+- **[Impacket](https://github.com/fortra/impacket)** (Fortra) — `ntlmrelayx.py`, Kerberos, delegation, DACL, and secrets extraction tooling.
+- **[Certipy](https://github.com/ly4k/Certipy)** ([@ly4k](https://github.com/ly4k)) — Active Directory Certificate Services enumeration and exploitation.
+- **[BloodHound CE](https://github.com/SpecterOps/BloodHound)** (SpecterOps) & **[bloodhound-ce-python](https://github.com/dirkjanm/BloodHound.py)** ([@dirkjanm](https://github.com/dirkjanm)) — Active Directory attack-path collection and graph model.
+- **[krbrelayx](https://github.com/dirkjanm/krbrelayx)** & **[adidnsdump](https://github.com/dirkjanm/adidnsdump)** ([@dirkjanm](https://github.com/dirkjanm)) — Kerberos relay and AD-integrated DNS tooling.
+- **[pyGPOAbuse](https://github.com/Hackndo/pyGPOAbuse)** ([@Hackndo](https://github.com/Hackndo)) — Group Policy Object abuse from Linux.
+- **[Responder](https://github.com/lgandx/Responder)** ([@lgandx](https://github.com/lgandx)) — LLMNR/NBT-NS/mDNS listener and capture tooling.
+- **[Ligolo-ng](https://github.com/nicocha30/ligolo-ng)** ([@nicocha30](https://github.com/nicocha30)) — userland TUN pivoting without proxychains.
+- **[Hashcat](https://hashcat.net/hashcat/)** — offline password cracking.
+- **[GOAD](https://github.com/Orange-Cyberdefense/GOAD)** (Orange Cyberdefense) & **[Ludus](https://ludus.cloud/)** — Active Directory cyber-range environments used to test and validate CORVUS end-to-end.
+- **[CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)** & **[FIRST EPSS](https://www.first.org/epss/)** — vulnerability prioritization feeds powering the **Advisories** tab.
+

@@ -19,11 +19,13 @@ services:
       TH_ENGAGEMENTS_DIR: /engagements
       TH_RUNNER_URL: http://10.213.250.3:8790
       TH_CONTROL_NET: 10.213.250.0/29
+      TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
       TH_ASSISTANT_URL: http://10.213.251.3:8792
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements
       - th-data:/data
+      - th-gate-ctl:/run/corvus-gate
     ports:
       - "127.0.0.1:8787:8787"
     networks:
@@ -42,6 +44,7 @@ services:
     command: ["python", "-m", "turboharness", "assistant-gate"]
     environment:
       TH_CORE_ADDR: 10.213.251.2:8787
+      TH_LOCAL_LLM_ADDR: 10.213.251.4:11434
       TH_ASSISTANT_ALLOW_HOST_LLM: ${TH_ASSISTANT_ALLOW_HOST_LLM:-1}
       TH_ASSISTANT_LOCAL_PORTS: ${TH_ASSISTANT_LOCAL_PORTS:-11434,1234,8000}
     cap_drop: [ALL]
@@ -67,6 +70,7 @@ services:
     environment:
       TH_ASSISTANT_BIND: 10.213.251.3
       TH_CORE_ADDR: 10.213.251.2:8787
+      TH_LOCAL_LLM_URL: http://10.213.251.4:11434
     volumes:
       - th-assistant:/home/th
     cap_drop: [ALL]
@@ -74,6 +78,22 @@ services:
     network_mode: service:assistant-gate
     depends_on:
       assistant-gate: { condition: service_healthy, restart: true }
+    restart: unless-stopped
+
+  # Bundled local model runtime (Ollama): idle footprint is tiny (~30 MB RAM, 0 GB models
+  # until the operator clicks Install in the Assistant tab). Reached by `assistant` on the
+  # internal `brain` network at 10.213.251.4:11434; `brain-out` lets Ollama pull model weights
+  # on demand. Add `-f compose.local-llm.gpu.yaml` for NVIDIA GPU passthrough.
+  local-llm:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_KEEP_ALIVE: 15m
+    volumes:
+      - th-local-llm:/root/.ollama
+    networks:
+      brain: { ipv4_address: 10.213.251.4 }
+      brain-out: {}
     restart: unless-stopped
 
   # Egress gate: owns the network namespace the runner lives in, and installs a
@@ -86,9 +106,11 @@ services:
       TH_ENGAGEMENT_DIR: /engagement
       TH_ENGAGEMENTS_DIR: /engagements
       TH_CONTROL_NET: 10.213.250.0/29
+      TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements:ro
+      - th-gate-ctl:/run/corvus-gate
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun"]
@@ -165,3 +187,5 @@ volumes:
   th-data: {}
   th-engagements: {}
   th-assistant: {}
+  th-gate-ctl: {}
+  th-local-llm: {}

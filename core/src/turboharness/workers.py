@@ -159,6 +159,8 @@ CROW_NEVER = {
     "loot_get": "a worker is given logins by their depot id, never their secret",
     "loot_add_from_evidence": "a worker does not write into the depot",
     "finding_retest": "only the brain records a retest",
+    "pivot_propose": "only the brain or operator proposes a pivot",
+    "pivot_stop": "only the brain or operator tears down a pivot",
 }
 
 
@@ -323,11 +325,14 @@ class Murder:
 
     def role(self) -> dict:
         """The crow role as the Assistant tab shows it: never a token."""
+        from .local_llm import is_provider_local_verified
+
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
         ready, why = self.brain.ready_for(self.provider)
         cost_known = True if (spec.runtime == "claude_cli" or spec.local) else False
         return {"provider": self.provider, "label": spec.label, "model": self.model,
                 "runtime": spec.runtime, "cost_known": cost_known,
+                "local": spec.local, "local_verified": is_provider_local_verified(self.brain, self.provider),
                 "limits": self.limits.model_dump(), "ready": ready, "why": why,
                 "active": sum(1 for c in self.crows.values() if c.status == RUNNING),
                 "queued": sum(1 for c in self.crows.values() if c.status == QUEUED)}

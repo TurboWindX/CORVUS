@@ -60,20 +60,27 @@ _PRIVATE_V6 = (
 )
 
 
-def parse_core_addr(raw: str) -> tuple[str, int]:
-    """Parse `TH_CORE_ADDR` (e.g. `10.213.251.2:8787`) into `(ip, port)`."""
-    clean = (raw or "10.213.251.2:8787").strip().removeprefix("http://").removeprefix("https://").split("/", 1)[0]
+def parse_addr_port(raw: str, default_port: int) -> tuple[str, int]:
+    """Parse an IP:port string (e.g. `10.213.251.2:8787`) into `(ip, port)`."""
+    clean = (raw or "").strip().removeprefix("http://").removeprefix("https://").split("/", 1)[0]
+    if not clean:
+        raise ValueError("address is empty")
     if clean.startswith("[") and "]:" in clean:
         host, port_s = clean[1:].split("]:", 1)
     elif ":" in clean:
         host, port_s = clean.rsplit(":", 1)
     else:
-        host, port_s = clean, "8787"
+        host, port_s = clean, str(default_port)
     ip = ipaddress.ip_address(host.strip())
     port = int(port_s)
     if not 1 <= port <= 65535:
-        raise ValueError(f"core port out of range: {port}")
+        raise ValueError(f"port out of range: {port}")
     return str(ip), port
+
+
+def parse_core_addr(raw: str) -> tuple[str, int]:
+    """Parse `TH_CORE_ADDR` (e.g. `10.213.251.2:8787`) into `(ip, port)`."""
+    return parse_addr_port(raw or "10.213.251.2:8787", 8787)
 
 
 def parse_local_ports(raw: str | None) -> tuple[int, ...]:
@@ -118,6 +125,8 @@ def assistant_ruleset(
     *,
     core_ip: str,
     core_port: int = 8787,
+    local_llm_ip: str | None = None,
+    local_llm_port: int = 11434,
     host_llm_ips: tuple[str, ...] = (),
     host_llm_ports: tuple[int, ...] = DEFAULT_LOCAL_LLM_PORTS,
 ) -> str:
@@ -126,6 +135,21 @@ def assistant_ruleset(
     if not 1 <= int(core_port) <= 65535:
         raise ValueError(f"core port out of range: {core_port}")
     core_fam = "ip6" if parsed_core.version == 6 else "ip"
+
+    parsed_local_llm = None
+    local_llm_fam = ""
+    if local_llm_ip:
+        parsed_local_llm = ipaddress.ip_address(local_llm_ip)
+        if not 1 <= int(local_llm_port) <= 65535:
+            raise ValueError(f"local LLM port out of range: {local_llm_port}")
+        if (
+            parsed_local_llm.is_loopback
+            or parsed_local_llm.is_link_local
+            or parsed_local_llm.is_unspecified
+            or parsed_local_llm.is_multicast
+        ):
+            raise ValueError(f"forbidden local LLM IP: {parsed_local_llm}")
+        local_llm_fam = "ip6" if parsed_local_llm.version == 6 else "ip"
 
     valid_ports = tuple(sorted({int(p) for p in host_llm_ports if 1 <= int(p) <= 65535}))
     v4_host_ips: list[str] = []
@@ -141,6 +165,8 @@ def assistant_ruleset(
         "ct state established,related accept",
         f"{core_fam} daddr {parsed_core} tcp dport {int(core_port)} accept",
     ]
+    if parsed_local_llm is not None:
+        rules.append(f"{local_llm_fam} daddr {parsed_local_llm} tcp dport {int(local_llm_port)} accept")
     if valid_ports and v4_host_ips:
         ips_expr = ", ".join(v4_host_ips)
         ports_expr = ", ".join(str(p) for p in valid_ports)
@@ -211,6 +237,8 @@ class AssistantGate:
         self.problem = ""
         self.core_ip = ""
         self.core_port = 8787
+        self.local_llm_ip = ""
+        self.local_llm_port = 11434
         self.host_llm_ips: tuple[str, ...] = ()
         self.host_llm_ports: tuple[int, ...] = DEFAULT_LOCAL_LLM_PORTS
         self.checked = ""
@@ -220,12 +248,19 @@ class AssistantGate:
             self.checked = datetime.now(timezone.utc).isoformat(timespec="seconds")
             try:
                 self.core_ip, self.core_port = parse_core_addr(os.environ.get("TH_CORE_ADDR", "10.213.251.2:8787"))
+                raw_local_llm = os.environ.get("TH_LOCAL_LLM_ADDR", "").strip()
+                if raw_local_llm:
+                    self.local_llm_ip, self.local_llm_port = parse_addr_port(raw_local_llm, 11434)
+                else:
+                    self.local_llm_ip, self.local_llm_port = "", 11434
                 allow_host = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "1").strip().lower() not in ("0", "false", "no")
                 self.host_llm_ports = parse_local_ports(os.environ.get("TH_ASSISTANT_LOCAL_PORTS"))
                 self.host_llm_ips = resolve_host_llm_ips() if allow_host else ()
                 text = assistant_ruleset(
                     core_ip=self.core_ip,
                     core_port=self.core_port,
+                    local_llm_ip=self.local_llm_ip or None,
+                    local_llm_port=self.local_llm_port,
                     host_llm_ips=self.host_llm_ips,
                     host_llm_ports=self.host_llm_ports,
                 )
@@ -248,6 +283,7 @@ class AssistantGate:
             "locked": self.locked,
             "problem": self.problem,
             "core": f"{self.core_ip}:{self.core_port}" if self.core_ip else "",
+            "local_llm": f"{self.local_llm_ip}:{self.local_llm_port}" if self.local_llm_ip else "",
             "host_llm_ips": list(self.host_llm_ips),
             "host_llm_ports": list(self.host_llm_ports),
             "blocked_packets": self._counter_fn() if self.locked else None,

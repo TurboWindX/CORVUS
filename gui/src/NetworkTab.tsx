@@ -1,4 +1,5 @@
-import { Engagement, NetworkInfo, usePoll } from "./api";
+import { useState } from "react";
+import { api, Engagement, NetworkInfo, PivotSession, usePoll } from "./api";
 
 function List({ title, items, tone, empty }: { title: string; items: string[]; tone: string; empty: string }) {
   return (
@@ -25,14 +26,54 @@ function bytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function NetworkTab({ scope }: { scope?: Engagement["scope"] }) {
+export function NetworkTab({
+  scope,
+  act,
+  signedIn,
+}: {
+  scope?: Engagement["scope"];
+  act?: (fn: () => Promise<unknown>) => Promise<void>;
+  signedIn?: boolean;
+}) {
   const { data, error } = usePoll<NetworkInfo>("/network", 4000);
+  const pivotsPoll = usePoll<{ pivots: PivotSession[] }>("/pivots", 3000);
+  const [agentAddr, setAgentAddr] = useState("");
+  const [cidrsText, setCidrsText] = useState("");
+  const [listenPort, setListenPort] = useState("11601");
+  const [agentPath, setAgentPath] = useState("");
+  const [reconnect, setReconnect] = useState(false);
+
   if (error) return <div className="banner error">{error}</div>;
   if (!data) return <div className="empty">Loading…</div>;
   const vantage = data.vantage;
 
   const lock = vantage.egress;
   const sealed = !data.egress.problem;
+  const pivots = pivotsPoll.data?.pivots ?? [];
+
+  const proposePivot = () => {
+    if (!act) return;
+    const cidrs = cidrsText
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    void act(async () => {
+      await api("/pivots", {
+        method: "POST",
+        body: JSON.stringify({
+          agent_addr: agentAddr.trim(),
+          cidrs,
+          listen_port: Number(listenPort) || 11601,
+          reconnect,
+          agent_path: agentPath.trim(),
+        }),
+      });
+      setAgentAddr("");
+      setCidrsText("");
+      setAgentPath("");
+      await pivotsPoll.refresh();
+    });
+  };
 
   return (
     <div className="network">
@@ -126,6 +167,198 @@ export function NetworkTab({ scope }: { scope?: Engagement["scope"] }) {
               </p>
             )}
           </>
+        )}
+      </section>
+
+      <section className="card">
+        <div className="card-head">
+          <h3>Governed pivots (ligolo-ng TUN)</h3>
+          <span className="muted">operator-only · zero-cap proxy in gate · CIDR-locked nftables</span>
+        </div>
+        {pivots.length === 0 ? (
+          <p className="muted">
+            No pivot sessions yet. Propose one here (or from chat) once you hold a jump host to route an isolated
+            in-scope subnet through <code>pivot0</code>.
+          </p>
+        ) : (
+          pivots.map((p) => {
+            const tone =
+              p.status === "active"
+                ? "allow"
+                : p.status === "waiting_agent" || p.status === "pending_approval"
+                  ? "ask"
+                  : "deny";
+            return (
+              <div key={p.id} className="card" style={{ marginTop: "0.75rem" }}>
+                <div className="card-head">
+                  <span className={`dot ${tone}`} />
+                  <strong>
+                    {p.interface || "pivot"} via {p.agent_addr}
+                  </strong>
+                  <span className="badge kind">{p.status.replace(/_/g, " ")}</span>
+                  <span className="muted">
+                    {p.id} · port {p.listen_port}
+                    {p.requested_by ? ` · by ${p.requested_by}` : ""}
+                  </span>
+                  {signedIn && act && p.status === "pending_approval" && (
+                    <div style={{ marginLeft: "auto", display: "flex", gap: "0.5rem" }}>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() =>
+                          void act(async () => {
+                            await api(`/pivots/${p.id}/approve`, { method: "POST", body: JSON.stringify({}) });
+                            await pivotsPoll.refresh();
+                          })
+                        }
+                      >
+                        Approve & Start
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void act(async () => {
+                            await api(`/pivots/${p.id}/reject`, { method: "POST", body: JSON.stringify({}) });
+                            await pivotsPoll.refresh();
+                          })
+                        }
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  )}
+                  {signedIn && act && (p.status === "waiting_agent" || p.status === "active") && (
+                    <button
+                      type="button"
+                      className="danger"
+                      style={{ marginLeft: "auto" }}
+                      onClick={() =>
+                        void act(async () => {
+                          await api(`/pivots/${p.id}/stop`, { method: "POST" });
+                          await pivotsPoll.refresh();
+                        })
+                      }
+                    >
+                      Stop pivot
+                    </button>
+                  )}
+                </div>
+                <table className="scope">
+                  <tbody>
+                    <tr>
+                      <th>Allowed CIDRs</th>
+                      <td>{p.targets.join(", ") || "—"}</td>
+                    </tr>
+                    {p.excluded_cidrs.length > 0 && (
+                      <tr>
+                        <th>Trimmed (excluded)</th>
+                        <td className="error-text">{p.excluded_cidrs.join(", ")}</td>
+                      </tr>
+                    )}
+                    {p.fingerprint && (
+                      <tr>
+                        <th>Gate TLS fingerprint</th>
+                        <td>
+                          <code>{p.fingerprint}</code>
+                        </td>
+                      </tr>
+                    )}
+                    {p.agent_commands?.linux && (
+                      <tr>
+                        <th>Agent (Linux)</th>
+                        <td>
+                          <div className="command">
+                            <code>{p.agent_commands.linux}</code>
+                            <button
+                              type="button"
+                              onClick={() => void navigator.clipboard.writeText(p.agent_commands?.linux ?? "")}
+                            >
+                              copy
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    {p.agent_commands?.windows && (
+                      <tr>
+                        <th>Agent (Windows)</th>
+                        <td>
+                          <div className="command">
+                            <code>{p.agent_commands.windows}</code>
+                            <button
+                              type="button"
+                              onClick={() => void navigator.clipboard.writeText(p.agent_commands?.windows ?? "")}
+                            >
+                              copy
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    {p.note && (
+                      <tr>
+                        <th>Status note</th>
+                        <td>{p.note}</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+                {p.route_context && (
+                  <details style={{ marginTop: "0.5rem" }}>
+                    <summary className="muted">Jump-host routing context (untrusted operator reference)</summary>
+                    <pre style={{ marginTop: "0.4rem", whiteSpace: "pre-wrap" }}>{p.route_context}</pre>
+                  </details>
+                )}
+              </div>
+            );
+          })
+        )}
+
+        {signedIn && act && (
+          <div style={{ marginTop: "1rem", display: "grid", gap: "0.5rem", maxWidth: "40rem" }}>
+            <h4>Propose new pivot</h4>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <input
+                type="text"
+                placeholder="Jump host IP (e.g. 10.213.77.20)"
+                value={agentAddr}
+                onChange={(e) => setAgentAddr(e.target.value)}
+              />
+              <input
+                type="text"
+                placeholder="Target CIDRs (e.g. 10.220.2.0/24)"
+                value={cidrsText}
+                onChange={(e) => setCidrsText(e.target.value)}
+              />
+              <input
+                type="number"
+                style={{ width: "6.5rem" }}
+                placeholder="Port"
+                value={listenPort}
+                onChange={(e) => setListenPort(e.target.value)}
+              />
+              <input
+                type="text"
+                placeholder="Remote binary path (optional, for Left open)"
+                value={agentPath}
+                onChange={(e) => setAgentPath(e.target.value)}
+              />
+            </div>
+            <div style={{ display: "flex", gap: "1rem", alignItems: "center" }}>
+              <label className="muted" style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}>
+                <input type="checkbox" checked={reconnect} onChange={(e) => setReconnect(e.target.checked)} />
+                Allow 5 min agent reconnect (off by default for immediate kill-switch exit)
+              </label>
+              <button
+                type="button"
+                className="primary"
+                disabled={!agentAddr.trim() || !cidrsText.trim()}
+                onClick={proposePivot}
+              >
+                Propose pivot
+              </button>
+            </div>
+          </div>
         )}
       </section>
 

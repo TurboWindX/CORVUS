@@ -1,5 +1,5 @@
 import { Component, ReactNode, useEffect, useState } from "react";
-import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, Mission, NetworkInfo, Plan, RelaySession, setToken, usePoll } from "./api";
+import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, Mission, NetworkInfo, PivotSession, Plan, RelaySession, setToken, usePoll } from "./api";
 import { AdvisoriesTab } from "./AdvisoriesTab";
 import { AssistantTab } from "./AssistantTab";
 import { AutonomyTab } from "./AutonomyTab";
@@ -218,6 +218,7 @@ export function App() {
   const mission = usePoll<Mission>("/mission", 3000);
   const plans = usePoll<Plan[]>("/plans", 1500);
   const relays = usePoll<{ sessions: RelaySession[] }>("/relays", 5000);
+  const pivots = usePoll<{ pivots: PivotSession[] }>("/pivots", 5000);
   const openView = (view: string) => setTab((TABS as readonly string[]).includes(view) ? (view as Tab) : "Workspace");
   const [notice, setNotice] = useState<string | null>(null);
   const [engMenuOpen, setEngMenuOpen] = useState(false);
@@ -240,6 +241,7 @@ export function App() {
     void mission.refresh();
     void plans.refresh();
     void relays.refresh();
+    void pivots.refresh();
     void network.refresh();
     void intel.refresh();
   };
@@ -289,7 +291,8 @@ export function App() {
   const refreshAuth = () => void auth.refresh();
   const planList = plans.data ?? [];
   const relayList = relays.data?.sessions ?? [];
-  const leftOpenCount = collectLeftOpen(planList, relayList).open.length;
+  const pivotList = pivots.data?.pivots ?? [];
+  const leftOpenCount = collectLeftOpen(planList, relayList, pivotList).open.length;
   const indicators = deriveNavIndicators({
     mission: mission.data,
     plans: planList,
@@ -561,7 +564,7 @@ export function App() {
                   <TabBoundary key={tab}>
                     {tab === "Plans" && <PlansTab act={act} signedIn={signedIn} />}
                     {tab === "Relay" && <RelayTab act={act} signedIn={signedIn} />}
-                    {tab === "Left open" && <LeftOpenTab />}
+                    {tab === "Left open" && <LeftOpenTab act={act} signedIn={signedIn} />}
                     {tab === "Coverage" && <CoverageTab />}
                     {tab === "Advisories" && (
                       <AdvisoriesTab
@@ -579,7 +582,7 @@ export function App() {
                       <EngagementTab act={act} signedIn={signedIn} onChanged={refreshAllAfterEngagementChange} />
                     )}
                     {tab === "Assistant" && <AssistantTab act={act} signedIn={signedIn} />}
-                    {tab === "Network" && <NetworkTab scope={engagement.data?.scope} />}
+                    {tab === "Network" && <NetworkTab scope={engagement.data?.scope} act={act} signedIn={signedIn} />}
                     {tab === "Autonomy" && <AutonomyTab act={act} signedIn={signedIn} engagement={engagement.data} />}
                     {tab === "Evidence" && <EvidenceTab />}
                   </TabBoundary>

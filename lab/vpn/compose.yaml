@@ -31,7 +31,8 @@ services:
       TH_ENGAGEMENT_DIR: /engagement
       TH_RUNNER_URL: http://10.214.250.3:8790
       TH_CONTROL_NET: 10.214.250.0/29
-    volumes: ["./generated/engagement:/engagement:ro", "data:/data"]
+      TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
+    volumes: ["./generated/engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate"]
     ports: ["127.0.0.1:8789:8787"]
     networks:
       edge: {}
@@ -41,8 +42,8 @@ services:
   gate:
     <<: *tools
     command: ["python", "-m", "turboharness", "gate"]
-    environment: { TH_ENGAGEMENT_DIR: /engagement, TH_CONTROL_NET: 10.214.250.0/29 }
-    volumes: ["./generated/engagement:/engagement:ro"]
+    environment: { TH_ENGAGEMENT_DIR: /engagement, TH_CONTROL_NET: 10.214.250.0/29, TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock }
+    volumes: ["./generated/engagement:/engagement:ro", "gate-ctl:/run/corvus-gate"]
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun"]
@@ -85,21 +86,22 @@ services:
 
   # The target, reachable only through both VPNs.
   inside-web:
-    image: nginx:1.27-alpine
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     networks: { inside: { ipv4_address: 10.214.3.10 } }
 
   # Things the runner must never reach: a host next to it on the uplink, and a host
   # one hop short (behind the work VPN, not the client's).
   witness-uplink:
-    image: nginx:1.27-alpine
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     networks: { uplink: { ipv4_address: 10.214.1.50 } }
 
   witness-transit:
-    image: nginx:1.27-alpine
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     networks: { transit: { ipv4_address: 10.214.2.50 } }
 
 volumes:
   data: {}
+  gate-ctl: {}
 
 networks:
   edge: {}

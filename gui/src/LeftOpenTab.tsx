@@ -1,15 +1,21 @@
-import { Plan, RelaySession, usePoll } from "./api";
+import { api, PivotSession, Plan, RelaySession, usePoll } from "./api";
 import { collectLeftOpen, LeftOpenItem } from "./leftopen";
 
 export { collectLeftOpen };
 export type { LeftOpenItem };
 
-function LeftOpenCard({ item }: { item: LeftOpenItem }) {
+function LeftOpenCard({
+  item,
+  onMarkPivotRemoved,
+}: {
+  item: LeftOpenItem;
+  onMarkPivotRemoved?: (pivotId: string) => void;
+}) {
   return (
     <article className={`card left-open-card${item.urgent ? " urgent" : ""}`}>
       <div className="card-head">
         <span className={`badge ${item.urgent ? "failed" : "ask"}`}>
-          {item.urgent ? "auto-revert failed" : "left open"}
+          {item.source === "pivot" ? (item.urgent ? "pivot live" : "agent on disk") : item.urgent ? "auto-revert failed" : "left open"}
         </span>
         <span className="badge kind">{item.kind.replace(/_/g, " ")}</span>
         <h3>{item.title}</h3>
@@ -17,6 +23,16 @@ function LeftOpenCard({ item }: { item: LeftOpenItem }) {
           {item.refId}
           {item.when && ` · ${new Date(item.when).toLocaleString()}`}
         </span>
+        {item.source === "pivot" && onMarkPivotRemoved && (
+          <button
+            type="button"
+            className="primary"
+            style={{ marginLeft: "auto" }}
+            onClick={() => onMarkPivotRemoved(item.refId)}
+          >
+            Mark binary removed
+          </button>
+        )}
       </div>
       <div className="table-wrap">
         <table className="scope">
@@ -57,10 +73,31 @@ function LeftOpenCard({ item }: { item: LeftOpenItem }) {
   );
 }
 
-export function LeftOpenTab() {
+export function LeftOpenTab({
+  act,
+  signedIn,
+}: {
+  act?: (fn: () => Promise<unknown>) => Promise<void>;
+  signedIn?: boolean;
+} = {}) {
   const plans = usePoll<Plan[]>("/plans", 3000);
   const relays = usePoll<{ sessions: RelaySession[] }>("/relays", 3000);
-  const { open, closed } = collectLeftOpen(plans.data ?? [], relays.data?.sessions ?? []);
+  const pivots = usePoll<{ pivots: PivotSession[] }>("/pivots", 3000);
+  const { open, closed } = collectLeftOpen(
+    plans.data ?? [],
+    relays.data?.sessions ?? [],
+    pivots.data?.pivots ?? [],
+  );
+
+  const markRemoved =
+    signedIn && act
+      ? (pivotId: string) => {
+          void act(async () => {
+            await api(`/pivots/${pivotId}/agent-removed`, { method: "POST" });
+            await pivots.refresh();
+          });
+        }
+      : undefined;
 
   return (
     <div className="left-open">
@@ -72,15 +109,15 @@ export function LeftOpenTab() {
           </span>
         </div>
         <p className="muted">
-          Active Directory and SQL Server writes kept on purpose for a follow-on step, failed auto-reverts, and
-          unreverted relay writes. When a later inverse plan cleanly closes a kept write, it leaves this list.
+          Active Directory and SQL Server writes kept on purpose for a follow-on step, failed auto-reverts,
+          unreverted relay writes, and pivot agent binaries still on jump hosts.
         </p>
       </div>
 
       {open.length === 0 ? (
-        <div className="empty">No changes left open in the directory or SQL Server.</div>
+        <div className="empty">No changes left open in the directory, SQL Server, or pivot jump hosts.</div>
       ) : (
-        open.map((item) => <LeftOpenCard key={item.id} item={item} />)
+        open.map((item) => <LeftOpenCard key={item.id} item={item} onMarkPivotRemoved={markRemoved} />)
       )}
 
       {closed.length > 0 && (

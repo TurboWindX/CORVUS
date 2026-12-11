@@ -73,7 +73,7 @@ class CrowLease:
     created_at: str
 
     def allows_tool(self, tool_name: str) -> bool:
-        if not tool_name or tool_name.startswith("murder_"):
+        if not tool_name or tool_name.startswith("murder_") or tool_name in ("pivot_propose", "pivot_stop"):
             return False
         if not self.tools:
             return True

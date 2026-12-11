@@ -282,6 +282,18 @@ RUN printf '8846f7eaee8fb117ad06bdd830b7586c\n' > /tmp/th-hash \
          test -f "/usr/share/hashcat/rules/$rule.rule" || { echo "hashcat rules missing: $rule" >&2; exit 1; }; \
        done
 
+# ligolo-ng proxy (nicocha30/ligolo-ng v0.9.3): kernel TUN pivot server run inside `gate` with
+# zero capabilities (capset=0, PR_SET_NO_NEW_PRIVS=1) on a gate-created TUN (`pivot0`), with
+# web.enabled=false and `-laddr` bound strictly to the carrier IP. Pinned by SHA-256 digest;
+# build-time check prints its version only.
+ADD --checksum=sha256:751ba2694dc001ad4c3ea5fba8445cb5c5cc54638f592cf7d073d6aefa8a2a9a \
+    https://github.com/nicocha30/ligolo-ng/releases/download/v0.9.3/ligolo-ng_proxy_0.9.3_linux_amd64.tar.gz /tmp/ligolo-proxy.tar.gz
+RUN mkdir -p /tmp/ligolo-extract \
+    && tar xzf /tmp/ligolo-proxy.tar.gz -C /tmp/ligolo-extract \
+    && install -m 0755 /tmp/ligolo-extract/proxy /usr/local/bin/ligolo-proxy \
+    && rm -rf /tmp/ligolo-extract /tmp/ligolo-proxy.tar.gz \
+    && /usr/local/bin/ligolo-proxy -version
+
 # Runner: the only image that carries tools and sits on a target network. The egress gate is built
 # from this same target (compose.yaml).
 FROM tools AS runner

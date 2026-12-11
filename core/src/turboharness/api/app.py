@@ -10,7 +10,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import __version__
@@ -56,7 +56,7 @@ from ..playbooks.acting_secretsdump import create_secretsdump
 from ..playbooks.acting_crack import create_crack
 from ..playbooks.acting_fileread import create_read_files
 from ..playbooks.acting_resolve import create_resolve
-from ..playbooks import relay_session
+from ..playbooks import pivot_session, relay_session
 from ..playbooks.engine import PlaybookError
 from ..runner_client import Runner
 from ..service import Harness
@@ -70,6 +70,29 @@ class OutputBody(BaseModel):
 
 class KillBody(BaseModel):
     engaged: bool
+
+
+class PivotProposeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_addr: str
+    cidrs: list[str] = Field(min_length=1, max_length=64)
+    listen_port: int = Field(default=11601, ge=1024, le=65535)
+    reconnect: bool = False
+    route_context: str = Field(default="", max_length=4000)
+    agent_path: str = Field(default="", max_length=300)
+
+
+class PivotApproveBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent_path: str | None = Field(default=None, max_length=300)
+
+
+class PivotRejectBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=400)
 
 
 class SetupBody(BaseModel):
@@ -179,6 +202,22 @@ class MurderStopBody(BaseModel):
 class CrowLocalRejectBody(BaseModel):
     tool: str
     reason: str
+
+
+class LocalLLMPullBody(BaseModel):
+    model: str
+    endpoint: str | None = None
+
+
+class LocalLLMDeleteBody(BaseModel):
+    model: str
+    endpoint: str | None = None
+
+
+class LocalLLMUseBody(BaseModel):
+    model: str
+    role: str
+    endpoint: str | None = None
 
 
 class EngagementSaveBody(BaseModel):
@@ -665,9 +704,9 @@ class CoerceBody(BaseModel):
     credential_id: str         # the depot item used to reach the victim's RPC (revealed at fire time)
 
 
-def create_app(settings: Settings | None = None, runner: Runner | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, runner: Runner | None = None, gate=None) -> FastAPI:
     settings = settings or Settings.from_env()
-    harness = Harness(settings, runner=runner)
+    harness = Harness(settings, runner=runner, gate=gate)
 
     async def assistant_call(method: str, path: str, *, timeout: float = 20.0, **kwargs) -> dict:
         if not settings.assistant_url:
@@ -698,9 +737,18 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         )
         async with mcp.session_manager.run():
             driver = asyncio.get_running_loop().create_task(proposer.run()) if proposer else None
+
+            async def _pivot_lease_loop() -> None:
+                while True:
+                    await asyncio.sleep(20.0)
+                    with contextlib.suppress(Exception):
+                        await pivot_session.sync_and_renew(harness, renew=True)
+
+            pivot_task = asyncio.get_running_loop().create_task(_pivot_lease_loop())
             try:
                 yield
             finally:
+                pivot_task.cancel()
                 if driver:
                     driver.cancel()
 
@@ -1670,6 +1718,73 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     async def relays_list() -> dict:
         return {"sessions": [s.model_dump(mode="json") for s in harness.relays.list()]}
 
+    @app.get("/api/pivots")
+    async def pivots_list() -> dict:
+        await pivot_session.sync_and_renew(harness, renew=False)
+        return {"pivots": [pivot_session.session_view(s) for s in harness.pivots.list()]}
+
+    @app.post("/api/pivots")
+    async def pivot_propose_route(body: PivotProposeBody, who: str = Depends(operator)) -> dict:
+        try:
+            session = await pivot_session.propose_pivot(
+                harness,
+                agent_addr=body.agent_addr,
+                cidrs=body.cidrs,
+                listen_port=body.listen_port,
+                reconnect=body.reconnect,
+                route_context=body.route_context,
+                agent_path=body.agent_path,
+                requested_by=who,
+            )
+        except PlaybookError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return pivot_session.session_view(session)
+
+    @app.post("/api/pivots/{pivot_id}/approve")
+    async def pivot_approve_route(
+        pivot_id: str,
+        body: PivotApproveBody | None = None,
+        who: str = Depends(operator),
+    ) -> dict:
+        try:
+            session = await pivot_session.approve_pivot(
+                harness,
+                pivot_id,
+                who,
+                agent_path=body.agent_path if body else None,
+            )
+        except PlaybookError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return pivot_session.session_view(session)
+
+    @app.post("/api/pivots/{pivot_id}/reject")
+    async def pivot_reject_route(
+        pivot_id: str,
+        body: PivotRejectBody | None = None,
+        who: str = Depends(operator),
+    ) -> dict:
+        try:
+            session = pivot_session.reject_pivot(harness, pivot_id, who, reason=body.reason if body else "")
+        except PlaybookError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return pivot_session.session_view(session)
+
+    @app.post("/api/pivots/{pivot_id}/stop")
+    async def pivot_stop_route(pivot_id: str, who: str = Depends(operator)) -> dict:
+        try:
+            session = await pivot_session.stop_pivot(harness, pivot_id, who)
+        except PlaybookError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return pivot_session.session_view(session)
+
+    @app.post("/api/pivots/{pivot_id}/agent-removed")
+    async def pivot_agent_removed_route(pivot_id: str, who: str = Depends(operator)) -> dict:
+        try:
+            session = pivot_session.mark_agent_removed(harness, pivot_id, who)
+        except PlaybookError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return pivot_session.session_view(session)
+
     @app.get("/api/relay/{session_id}")
     async def relay_get(session_id: str) -> dict:
         """One relay session as the runner reports it now (the listener asked each time: whether it
@@ -2209,6 +2324,65 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             operator=f"crow:{lease.name}",
         )
         return {"ok": True}
+
+    # -- Local Models (one-click Ollama management & activation) --
+
+    @app.get("/api/local-llm/status")
+    async def local_llm_status(endpoint: str = "") -> dict:
+        if not settings.assistant_url:
+            return {"configured": False, "reachable": False, "endpoints": [], "catalog": [], "custom_installed": []}
+        params = {"endpoint": endpoint} if endpoint else None
+        return await assistant_call("GET", "/local-llm/status", params=params, timeout=10.0)
+
+    @app.post("/api/local-llm/pull")
+    async def local_llm_pull(body: LocalLLMPullBody, who: str = Depends(operator)) -> dict:
+        payload: dict = {"model": body.model}
+        if body.endpoint:
+            payload["endpoint"] = body.endpoint
+        res = await assistant_call("POST", "/local-llm/pull", json=payload, timeout=15.0)
+        harness.evidence.append(
+            "local_llm_pull_started",
+            {"model": res.get("model"), "endpoint": res.get("endpoint"), "status": res.get("status")},
+            operator=who,
+        )
+        return res
+
+    @app.post("/api/local-llm/pull/cancel")
+    async def local_llm_pull_cancel(who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/local-llm/pull/cancel", timeout=15.0)
+        harness.evidence.append("local_llm_pull_cancelled", {"cancelled": bool(res.get("cancelled"))}, operator=who)
+        return res
+
+    @app.post("/api/local-llm/delete")
+    async def local_llm_delete(body: LocalLLMDeleteBody, who: str = Depends(operator)) -> dict:
+        payload: dict = {"model": body.model}
+        if body.endpoint:
+            payload["endpoint"] = body.endpoint
+        res = await assistant_call("POST", "/local-llm/delete", json=payload, timeout=35.0)
+        harness.evidence.append(
+            "local_llm_deleted",
+            {"model": res.get("model"), "endpoint": res.get("endpoint")},
+            operator=who,
+        )
+        return res
+
+    @app.post("/api/local-llm/use")
+    async def local_llm_use(body: LocalLLMUseBody, who: str = Depends(operator)) -> dict:
+        payload: dict = {"model": body.model, "role": body.role}
+        if body.endpoint:
+            payload["endpoint"] = body.endpoint
+        res = await assistant_call("POST", "/local-llm/use", json=payload, timeout=15.0)
+        harness.evidence.append(
+            "local_llm_activated",
+            {
+                "role": res.get("role"),
+                "provider": res.get("provider"),
+                "model": res.get("model"),
+                "endpoint": res.get("endpoint"),
+            },
+            operator=who,
+        )
+        return res
 
     @app.get("/api/intel/status")
     def intel_status() -> dict:

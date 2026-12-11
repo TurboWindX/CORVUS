@@ -137,16 +137,17 @@ class NmapRequest(BaseModel):
         return f"top-{PROFILES[self.profile].top_ports}"
 
 
-def build_argv(req: NmapRequest, output: str = "-") -> list[str]:
+def build_argv(req: NmapRequest, output: str = "-", *, unprivileged: bool = False) -> list[str]:
     spec = PROFILES[req.profile]
-    argv = ["nmap", "-n", "-oX", output, f"-T{spec.timing}"]
+    argv = ["nmap", *(["--unprivileged"] if unprivileged else []), "-n", "-oX", output, f"-T{spec.timing}"]
     if ipaddress.ip_network(req.targets[0], strict=False).version == 6:
         argv.append("-6")
     ports = ",".join(str(p) for p in req.ports)
+    scan_flag = "-sT" if unprivileged else "-sS"
     if req.mode is NmapMode.host_discovery:
         argv += ["-sn"]
     elif req.mode is NmapMode.port_scan:
-        argv += ["-Pn", "-sS", "--open"]
+        argv += ["-Pn", scan_flag, "--open"]
         if ports:
             argv += ["-p", ports]
         elif req.port_range is PortRange.all:
@@ -156,7 +157,7 @@ def build_argv(req: NmapRequest, output: str = "-") -> list[str]:
         else:
             argv += ["--top-ports", str(spec.top_ports)]
     else:
-        argv += ["-Pn", "-sS", "-sV", "--version-intensity", str(spec.version_intensity)]
+        argv += ["-Pn", scan_flag, "-sV", "--version-intensity", str(spec.version_intensity)]
         argv += ["--open", "-p", ports]
     argv += req.targets
     for arg in argv:

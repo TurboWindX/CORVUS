@@ -1,0 +1,16 @@
+# Optional NVIDIA GPU passthrough for the bundled `local-llm` (Ollama) service:
+#
+#   docker compose -f compose.yaml -f compose.local-llm.gpu.yaml up --build
+#
+# Requires the NVIDIA Container Toolkit on Linux or Docker Desktop WSL2 GPU support on Windows.
+# Without this override, `local-llm` runs on CPU automatically (best paired with 3B-4B models).
+
+services:
+  local-llm:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

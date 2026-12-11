@@ -52,6 +52,16 @@ class GatedAction(Protocol):
     decided_by: str | None
 
 
+# Playbooks (or family prefixes before ":") that ALWAYS require direct operator approval —
+# never auto-approved by any autonomy level or signed mandate, and never listed in a mandate.
+OPERATOR_ONLY_PLAYBOOKS = frozenset({"pivot"})
+
+
+def _is_operator_only(playbook: str) -> bool:
+    family = playbook.split(":", 1)[0]
+    return playbook in OPERATOR_ONLY_PLAYBOOKS or family in OPERATOR_ONLY_PLAYBOOKS
+
+
 def _playbook_covered(playbook: str, listed) -> bool:
     """Is this playbook id covered by a mandate's listed playbooks? An exact match, OR a family
     umbrella: a bare family name (e.g. "relay") covers every namespaced "relay:<scenario>". A
@@ -189,6 +199,8 @@ class AutonomyService:
             )
 
         for playbook in request.playbooks:
+            if _is_operator_only(playbook):
+                raise AutonomyError(f"playbook {playbook} always requires direct operator approval and cannot be in a mandate")
             definition = self.playbooks.get(playbook)
             if definition is not None:
                 action_class = definition.action_class
@@ -272,7 +284,10 @@ class AutonomyService:
         targets = list(engine.config.in_scope.cidrs)
         if not targets:
             raise AutonomyError("no in-scope targets to authorize")
-        playbooks = sorted(pid for pid, d in self.playbooks.items() if RANK[d.action_class] <= RANK[ceiling])
+        playbooks = sorted(
+            pid for pid, d in self.playbooks.items()
+            if RANK[d.action_class] <= RANK[ceiling] and not _is_operator_only(pid)
+        )
         if not playbooks:
             raise AutonomyError("no playbooks run at or below this level's ceiling")
         auth = engine.config.authorization
@@ -386,6 +401,8 @@ class AutonomyService:
             return None, waiting + f"a crow's proposal ({lease.name}) never runs on its own."
         if self.store.kill_switch:
             return None, waiting + "kill switch is engaged."
+        if _is_operator_only(playbook):
+            return None, waiting + f"{playbook} always requires direct operator approval (never covered by a mandate)."
         name, ceiling, _ = LEVELS[self.level]
         if ceiling is None or RANK[action_class] > RANK[ceiling]:
             return None, (

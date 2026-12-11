@@ -106,6 +106,9 @@ function label(node: GraphNode, hostOpts?: HostRenderOpts) {
         )}
       </div>
       {node.kind === "vantage" && <div className="sub">{node.activity ? "sending…" : "vantage point"}</div>}
+      {node.kind === "pivot" && (
+        <div className="sub">pivot · {(node.cidrs ?? []).join(", ") || node.interface || "tun"}</div>
+      )}
       {node.hostnames && node.hostnames.length > 0 && <div className="sub">{node.hostnames.join(", ")}</div>}
       {node.directory && (
         <div className="sub">
@@ -216,6 +219,16 @@ function layout(
   for (const vantage of graph.nodes.filter((node) => node.kind === "vantage")) {
     position.set(vantage.id, { x: 0, y: Math.max(0, y / 2 - ROW / 2) });
   }
+  const pivotNodes = graph.nodes.filter((node) => node.kind === "pivot");
+  pivotNodes.forEach((pnode, index) => {
+    const childYs = (children.get(pnode.id) ?? [])
+      .map((cid) => position.get(cid)?.y)
+      .filter((py): py is number => typeof py === "number");
+    const py = childYs.length
+      ? (Math.min(...childYs) + Math.max(...childYs)) / 2
+      : Math.max(0, y / 2 - ROW / 2) + (index + 1) * (ROW + 24);
+    position.set(pnode.id, { x: 150, y: py });
+  });
   // directory accounts in their own column, left of everything, lines to the hosts they touch
   graph.nodes
     .filter((node) => node.kind === "principal")

@@ -16,12 +16,15 @@ from .engagements import EngagementError, EngagementManager, seed_engagements_di
 from .evidence.log import EvidenceLog
 from .exploration import build_exploration_graph, exploration_digest
 from .findings import FindingService
+from .gate_client import GateClient, UnixGateClient
 from .intel import IntelCache, IntelService
 from .knowledge import default_pack
 from .models import FindingStatus, StepStatus
 from .murder import CrowTokenRegistry
+from .pivot_models import PivotStatus
+from .pivot_store import PivotStore
 from .playbooks.engine import PlaybookEngine
-from .playbooks import relay_session
+from .playbooks import pivot_session, relay_session
 from .policy.scope import ActionClass, ScopeConfig, ScopeEngine, Tier, Verdict, load_scope
 from .relay_store import RelayStore
 from .runner_client import HttpRunner, Runner
@@ -69,11 +72,12 @@ def computers_vs_scope(directory, store, scope, where) -> dict:
 
 
 class Harness:
-    def __init__(self, settings: Settings, runner: Runner | None = None) -> None:
+    def __init__(self, settings: Settings, runner: Runner | None = None, gate: GateClient | None = None) -> None:
         self.settings = settings
         self.manager = EngagementManager(settings)
         self.auth = OperatorAuth(settings.data_dir / "operator.auth")
         self.runner: Runner = runner or HttpRunner(settings.runner_url)
+        self.gate: GateClient = gate or UnixGateClient(settings.gate_ctl_sock)
         self.knowledge = default_pack()
         self.intel_cache = IntelCache(settings.data_dir / "intel")
         active_dir = seed_engagements_dir(settings)
@@ -107,6 +111,8 @@ class Harness:
         self.playbooks.directory = self.directory
         # Relay sessions (persistent listeners) live in their own store, injected like the depot.
         self.relays = RelayStore(self.dir / "relays.json")
+        # Governed pivot sessions live in their own store, reconciled with gate on start/sync.
+        self.pivots = PivotStore(self.dir / "pivots.json")
         self.intel = IntelService(self.intel_cache, self.dir)
         # Per-engagement crow token registry (switching engagements revokes any stale leases).
         if hasattr(self, "crows"):
@@ -147,6 +153,8 @@ class Harness:
         Tear down live relay listeners FIRST: an idle listener left up is the active threat on the
         wire (it catches and relays auth with no further coercion from us), and it must die before
         the mandate bookkeeping, so that even if revoke_all raises, the listeners are already down."""
+        with contextlib.suppress(Exception):
+            await pivot_session.stop_all(self, operator, reason="kill switch")
         with contextlib.suppress(Exception):
             await relay_session.stop_all(self.playbooks, self.relays, self.runner)
         self.crows.revoke_all()
@@ -388,6 +396,23 @@ class Harness:
         loot = self.loot.host_counts()
         ad = self.directory
         computers: dict[str, str] = {}  # computer object -> the host node it is
+        active_pivots = [p for p in self.pivots.list() if p.status is PivotStatus.active and p.targets]
+        pivot_nets: list[tuple[str, list]] = []
+        for p in active_pivots:
+            pnode_id = f"pivot:{p.id}"
+            nodes.append({
+                "id": pnode_id,
+                "kind": "pivot",
+                "label": f"{p.interface} ({p.agent_addr})",
+                "interface": p.interface,
+                "agent_addr": p.agent_addr,
+                "cidrs": list(p.targets),
+            })
+            nets = []
+            for cidr in p.targets:
+                with contextlib.suppress(ValueError):
+                    nets.append(ipaddress.ip_network(cidr, strict=False))
+            pivot_nets.append((pnode_id, nets))
         for address in sorted(self.store.hosts, key=lambda a: ipaddress.ip_address(a)):
             host = self.store.hosts[address]
             if host.get("state") != "up":
@@ -411,7 +436,13 @@ class Harness:
                     **({"directory": self._computer_brief(computer)} if computer else {}),
                 }
             )
-            edges.append({"source": "vantage:runner", "target": host_id})
+            addr_obj = ipaddress.ip_address(address)
+            vantage_parent = "vantage:runner"
+            for pnode_id, nets in pivot_nets:
+                if any(addr_obj.version == n.version and addr_obj in n for n in nets):
+                    vantage_parent = pnode_id
+                    break
+            edges.append({"source": vantage_parent, "target": host_id})
             for key, port in sorted(host.get("ports", {}).items(), key=lambda kv: kv[1]["port"]):
                 if port.get("state") != "open":
                     continue
@@ -429,6 +460,10 @@ class Harness:
                 )
                 edges.append({"source": host_id, "target": service_id})
         known = {node["id"] for node in nodes}
+        for p in active_pivots:
+            pnode_id = f"pivot:{p.id}"
+            hop_src = f"host:{p.agent_addr}" if f"host:{p.agent_addr}" in known else "vantage:runner"
+            edges.append({"source": hop_src, "target": pnode_id})
         for finding in self.store.findings.values():
             if finding.status is FindingStatus.dismissed:
                 continue

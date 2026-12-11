@@ -4698,3 +4698,170 @@ table.scope td {
   white-space: pre-wrap;
   overflow-x: auto;
 }
+
+/* -- Local Models (one-click Ollama deploy & activation) -- */
+.local-llm-card {
+  display: grid;
+  gap: 12px;
+  border-color: rgba(63, 185, 80, 0.28);
+}
+
+.local-llm-note {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--line);
+}
+
+.local-tier-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.local-tier-tabs .chip-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  background: var(--panel-soft);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+
+.local-tier-tabs .chip-btn.active {
+  border-color: var(--accent);
+  background: rgba(229, 57, 69, 0.16);
+  color: #fff;
+}
+
+.local-pull-box {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(63, 185, 80, 0.08);
+  border: 1px solid rgba(63, 185, 80, 0.35);
+  font-size: 12.5px;
+}
+
+.local-pull-box.is-error {
+  background: rgba(248, 81, 73, 0.08);
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+.local-pull-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.local-pull-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.local-pull-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.local-pull-fill {
+  height: 100%;
+  background: var(--allow);
+  transition: width 0.25s ease;
+}
+
+.local-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 10px;
+}
+
+.local-model-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.local-model-item.is-installed {
+  border-color: rgba(63, 185, 80, 0.35);
+}
+
+.local-model-item.is-used {
+  box-shadow: 0 0 0 1px rgba(63, 185, 80, 0.22);
+}
+
+.local-model-name {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13.5px;
+}
+
+.local-model-tag {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.local-model-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+  font-size: 11.5px;
+}
+
+.local-model-hw {
+  font-size: 11.5px;
+}
+
+.local-model-summary {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text);
+  flex: 1;
+}
+
+.local-model-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.local-model-actions button {
+  font-size: 12px;
+  padding: 5px 10px;
+}
+
+.local-remove-btn {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+.local-custom-pull {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.local-custom-pull input {
+  flex: 1;
+  min-width: 220px;
+  background: var(--bg);
+}

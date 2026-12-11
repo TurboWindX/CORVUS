@@ -91,8 +91,11 @@ export type Step = StepState;
 
 export interface GraphNode {
   id: string;
-  kind: "vantage" | "host" | "service" | "finding" | "principal";
+  kind: "vantage" | "pivot" | "host" | "service" | "finding" | "principal";
   label: string;
+  interface?: string;
+  agent_addr?: string;
+  cidrs?: string[];
   directory?: {
     name: string;
     os: string;
@@ -324,6 +327,46 @@ export interface RelaySession extends Omit<CoreRelaySession, "live" | "start_spe
   resolver?: Record<string, unknown>;
 }
 
+export type PivotStatus =
+  | "pending_approval"
+  | "waiting_agent"
+  | "active"
+  | "stopped"
+  | "lost"
+  | "blocked"
+  | "failed";
+
+export interface PivotSession {
+  id: string;
+  kind: "ligolo";
+  playbook: string;
+  action_class: string;
+  status: PivotStatus;
+  interface: string;
+  carrier: string;
+  agent_addr: string;
+  listen_addr: string;
+  listen_port: number;
+  fingerprint: string;
+  reconnect: boolean;
+  requested_cidrs: string[];
+  targets: string[];
+  excluded_cidrs: string[];
+  decided_by: string | null;
+  approved_by: string | null;
+  requested_by: string;
+  created: string;
+  started_at: string | null;
+  stopped_at: string | null;
+  agent_info: Record<string, unknown>;
+  route_context: string;
+  agent_path: string;
+  agent_removed: boolean;
+  note: string;
+  agent_commands?: { linux?: string; windows?: string };
+  cleanup_hint?: string;
+}
+
 export interface Mandate extends CoreMandate {
   plans_left: number | null;
   state: "active" | "revoked" | "expired" | "used_up";
@@ -532,8 +575,88 @@ export interface CrowRole {
   why?: string;
   runtime?: "claude_cli" | "augur_openai";
   cost_known?: boolean;
+  local?: boolean;
+  local_verified?: boolean;
   active: number;
   queued: number;
+}
+
+export interface LocalInstalledModel {
+  name: string;
+  size_bytes: number;
+  modified_at: string;
+  parameter_size: string;
+  quantization: string;
+  family: string;
+}
+
+export interface LocalEndpointInfo {
+  id: "bundled" | "host";
+  label: string;
+  base_url: string;
+  openai_url: string;
+  reachable: boolean;
+  version: string;
+  installed: LocalInstalledModel[];
+  running: { name: string; size_vram: number; size: number }[];
+  error: string;
+}
+
+export interface LocalCatalogModel {
+  id: string;
+  label: string;
+  tier: "cpu" | "gpu_mid" | "gpu_high";
+  hardware: string;
+  size_gb: number;
+  params: string;
+  recommended_role: "crow" | "both";
+  summary: string;
+  brain_note: string;
+  recommended: boolean;
+  installed: boolean;
+  installed_name: string;
+  installed_size_bytes: number | null;
+  running: boolean;
+  active_brain: boolean;
+  active_crow: boolean;
+}
+
+export interface LocalCustomInstalledModel {
+  id: string;
+  label: string;
+  size_bytes: number;
+  parameter_size: string;
+  quantization: string;
+  running: boolean;
+  active_brain: boolean;
+  active_crow: boolean;
+}
+
+export interface LocalPullState {
+  model: string;
+  endpoint: string;
+  status: "pulling" | "done" | "error" | "cancelled";
+  phase: string;
+  percent: number;
+  completed_bytes: number;
+  total_bytes: number;
+  error: string;
+  started: string;
+  finished: string | null;
+}
+
+export interface LocalLLMStatus {
+  configured: boolean;
+  selected_endpoint: string;
+  reachable: boolean;
+  endpoints: LocalEndpointInfo[];
+  catalog: LocalCatalogModel[];
+  custom_installed: LocalCustomInstalledModel[];
+  pull: LocalPullState | null;
+  brain_local_advisory?: string;
+  brain_is_local?: boolean;
+  crow_is_local?: boolean;
+  crow_local_verified?: boolean;
 }
 
 export interface CrowView {

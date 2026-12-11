@@ -1884,11 +1884,11 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
 
     oauth = ClaudeOAuthFlow(brain)
 
-    # The murder (the crows): the engine is workers.py, which imports this module's names, so it
-    # is brought in here rather than at the top of the file.
-    from . import workers
+    # The murder (the crows) and local model manager: imported here to avoid circular top-level imports.
+    from . import local_llm, workers
 
     murder = workers.Murder(brain)
+    local_manager = local_llm.LocalModelManager(brain, murder)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -1901,6 +1901,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             yield
         finally:
             await oauth.cancel()
+            await local_manager.stop()
             await brain.stop()
             await murder.stop()      # no crow outlives the service
             if server:
@@ -2048,7 +2049,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             raise HTTPException(409, "Assistant provider is not signed in or configured yet.")
         return await brain.side_question(body.text.strip())
 
-    # The murder (the crows): its engine is workers.py, which imports this module's names, so it
-    # is mounted here rather than imported at the top of the file.
+    # The murder (the crows) and local model manager: mounted here alongside the brain endpoints.
     workers.mount(app, murder)
+    local_llm.mount(app, local_manager)
     return app

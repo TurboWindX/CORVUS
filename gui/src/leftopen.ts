@@ -1,8 +1,8 @@
-import type { Plan, RelaySession, Step } from "./api";
+import type { PivotSession, Plan, RelaySession, Step } from "./api";
 
 export interface LeftOpenItem {
   id: string;
-  source: "plan" | "relay";
+  source: "plan" | "relay" | "pivot";
   refId: string;
   kind: string;
   title: string;
@@ -173,6 +173,7 @@ function closingMatchScore(plan: Plan, step: Step, key: MatchKey): number {
 export function collectLeftOpen(
   plans: Plan[],
   relays: RelaySession[],
+  pivots: PivotSession[] = [],
 ): { open: LeftOpenItem[]; closed: LeftOpenItem[] } {
   const ordered = [...plans].sort((a, b) => timestamp(planWhen(a)) - timestamp(planWhen(b)));
   const entries: { item: LeftOpenItem; key: MatchKey; at: number }[] = [];
@@ -253,6 +254,25 @@ export function collectLeftOpen(
         when: ch.when || session.created,
         urgent: false,
       });
+    });
+  }
+
+  for (const pivot of pivots) {
+    if (!pivot.started_at || pivot.agent_removed) continue;
+    const where = pivot.agent_path ? ` at ${pivot.agent_path}` : "";
+    open.push({
+      id: `${pivot.id}:agent`,
+      source: "pivot",
+      refId: pivot.id,
+      kind: `pivot:${pivot.kind}`,
+      title: `Pivot agent on ${pivot.agent_addr} (${pivot.interface || "ligolo"})`,
+      what: `ligolo-ng agent binary placed on ${pivot.agent_addr}${where} (${pivot.status})`,
+      howToClose:
+        pivot.cleanup_hint ||
+        `Stop the ligolo-ng agent process and remove the binary${where} on ${pivot.agent_addr}.`,
+      manualRevert: "",
+      when: pivot.started_at || pivot.created,
+      urgent: pivot.status === "active" || pivot.status === "waiting_agent",
     });
   }
 

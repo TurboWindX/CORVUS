@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Plan, RelaySession } from "./api";
+import type { PivotSession, Plan, RelaySession } from "./api";
 import { collectLeftOpen } from "./leftopen";
 
 function makePlan(overrides: Partial<Plan> & { id: string; kind: string; result: Record<string, unknown>; acting?: Record<string, unknown> }): Plan {
@@ -245,5 +245,42 @@ describe("collectLeftOpen", () => {
     expect(open).toHaveLength(1);
     expect(open[0].source).toBe("relay");
     expect(open[0].howToClose).toBe("rbcd.py -action remove");
+  });
+
+  it("tracks started pivot agent binaries in Left open until marked removed", () => {
+    const base: PivotSession = {
+      id: "pivot-1",
+      kind: "ligolo",
+      playbook: "pivot:ligolo",
+      action_class: "intrusive",
+      status: "stopped",
+      interface: "pivot0",
+      carrier: "eth1",
+      agent_addr: "10.213.77.20",
+      listen_addr: "10.213.77.2",
+      listen_port: 11601,
+      fingerprint: "a".repeat(64),
+      reconnect: false,
+      requested_cidrs: ["10.220.2.0/24"],
+      targets: ["10.220.2.0/24"],
+      excluded_cidrs: [],
+      decided_by: "operator",
+      approved_by: "operator",
+      requested_by: "brain",
+      created: "2026-12-11T10:00:00Z",
+      started_at: "2026-12-11T10:01:00Z",
+      stopped_at: "2026-12-11T10:10:00Z",
+      agent_info: {},
+      route_context: "",
+      agent_path: "/tmp/agent",
+      agent_removed: false,
+      note: "",
+    };
+    const removed: PivotSession = { ...base, id: "pivot-2", agent_removed: true };
+    const { open } = collectLeftOpen([], [], [base, removed]);
+    expect(open).toHaveLength(1);
+    expect(open[0].source).toBe("pivot");
+    expect(open[0].refId).toBe("pivot-1");
+    expect(open[0].what).toContain("/tmp/agent");
   });
 });

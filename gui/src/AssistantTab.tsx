@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, CrowRole, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { api, CrowRole, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
@@ -15,6 +15,23 @@ function boundaryBadge(p: ProviderInfo): { label: string; cls: string } {
   return { label: "Third-party", cls: "ask" };
 }
 
+type LocalTierFilter = "all" | "cpu" | "gpu_mid" | "gpu_high" | "installed";
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${mb.toFixed(0)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+function tierBadgeLabel(tier: "cpu" | "gpu_mid" | "gpu_high"): string {
+  if (tier === "cpu") return "CPU friendly";
+  if (tier === "gpu_mid") return "8–12 GB GPU";
+  return "16–24+ GB GPU";
+}
+
 interface OAuthStatus {
   state: "idle" | "starting" | "awaiting_code" | "completing" | "done" | "error";
   url: string | null;
@@ -23,10 +40,19 @@ interface OAuthStatus {
 }
 
 export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
+  const [localEndpoint, setLocalEndpoint] = useState<string>("");
+  const [localTier, setLocalTier] = useState<LocalTierFilter>("all");
+  const [customPullTag, setCustomPullTag] = useState("");
+  const [localBusy, setLocalBusy] = useState<string | null>(null);
+  const [brainAdvisory, setBrainAdvisory] = useState<string | null>(null);
+
   const modelPoll = usePoll<ModelChoice>("/assistant/model", 5000);
   const crowRolePoll = usePoll<CrowRole>("/murder/role", 5000);
+  const localPath = localEndpoint ? `/local-llm/status?endpoint=${encodeURIComponent(localEndpoint)}` : "/local-llm/status";
+  const localPoll = usePoll<LocalLLMStatus>(localPath, 4000);
   const info = modelPoll.data;
   const crowRole = crowRolePoll.data;
+  const localInfo = localPoll.data;
   const catalog: ProviderInfo[] = info?.catalog ?? info?.providers ?? [];
 
   const [selectedName, setSelectedName] = useState<string>("");
@@ -97,6 +123,15 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
     }, 1000);
     return () => clearInterval(timer);
   }, [signedIn, oauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Fast-poll local model status while a model pull is in progress.
+  useEffect(() => {
+    if (localInfo?.pull?.status !== "pulling") return;
+    const timer = setInterval(() => {
+      void localPoll.refresh();
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [localInfo?.pull?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const startClaudeSignIn = () =>
     act(async () => {
@@ -269,6 +304,97 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       setSavedNotice("Stopped all active and queued crows.");
     });
 
+  const activeLocalEndpoint = localEndpoint || localInfo?.selected_endpoint || "";
+  const isPulling = localInfo?.pull?.status === "pulling";
+
+  const pullLocalModel = (modelTag: string) =>
+    act(async () => {
+      const clean = modelTag.trim();
+      if (!clean) return;
+      setLocalBusy(`pull:${clean}`);
+      setSavedNotice(null);
+      try {
+        await api("/local-llm/pull", {
+          model: clean,
+          ...(activeLocalEndpoint ? { endpoint: activeLocalEndpoint } : {}),
+        });
+        setCustomPullTag("");
+        await localPoll.refresh();
+        setSavedNotice(`Started downloading ${clean}.`);
+      } finally {
+        setLocalBusy(null);
+      }
+    });
+
+  const cancelLocalPull = () =>
+    act(async () => {
+      setLocalBusy("cancel");
+      try {
+        await api("/local-llm/pull/cancel", {});
+        await localPoll.refresh();
+        setSavedNotice("Cancelled local model download.");
+      } finally {
+        setLocalBusy(null);
+      }
+    });
+
+  const deleteLocalModel = (modelTag: string) =>
+    act(async () => {
+      setLocalBusy(`del:${modelTag}`);
+      setSavedNotice(null);
+      try {
+        await api("/local-llm/delete", {
+          model: modelTag,
+          ...(activeLocalEndpoint ? { endpoint: activeLocalEndpoint } : {}),
+        });
+        await localPoll.refresh();
+        setSavedNotice(`Removed local model ${modelTag}.`);
+      } finally {
+        setLocalBusy(null);
+      }
+    });
+
+  const useLocalModel = (modelTag: string, role: "crow" | "brain") =>
+    act(async () => {
+      setLocalBusy(`use:${role}:${modelTag}`);
+      setSavedNotice(null);
+      try {
+        const res = await api<{
+          ok: boolean;
+          role: "crow" | "brain";
+          provider: string;
+          model: string;
+          advisory?: string;
+        }>("/local-llm/use", {
+          model: modelTag,
+          role,
+          ...(activeLocalEndpoint ? { endpoint: activeLocalEndpoint } : {}),
+        });
+        if (role === "crow") {
+          setCrowProvider(res.provider);
+          setCrowModel(res.model);
+          setSavedNotice(`Activated ${res.model} for Murder of Crows (local AUGUR).`);
+        } else {
+          setBrainAdvisory(res.advisory || localInfo?.brain_local_advisory || null);
+          setSavedNotice(`Activated ${res.model} as the main Brain (local AUGUR).`);
+        }
+        await Promise.all([modelPoll.refresh(), crowRolePoll.refresh(), localPoll.refresh()]);
+      } finally {
+        setLocalBusy(null);
+      }
+    });
+
+  const localCatalog = localInfo?.catalog ?? [];
+  const localCustom = localInfo?.custom_installed ?? [];
+  const installedCount = localCatalog.filter((m) => m.installed).length + localCustom.length;
+  const filteredLocalCatalog = localCatalog.filter((m) => {
+    if (localTier === "all") return true;
+    if (localTier === "installed") return m.installed;
+    return m.tier === localTier;
+  });
+  const reachableEndpoints = (localInfo?.endpoints ?? []).filter((e) => e.reachable);
+  const currentEndpointObj = (localInfo?.endpoints ?? []).find((e) => e.id === activeLocalEndpoint);
+
   return (
     <div className="assistant-page">
       {/* Active provider summary */}
@@ -299,6 +425,14 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             </button>
           </div>
         </div>
+        {activeEntry?.local && (
+          <div className="banner warn static" style={{ marginTop: 10, marginBottom: 0 }}>
+            <strong>Local model active as Brain:</strong>{" "}
+            {brainAdvisory ||
+              localInfo?.brain_local_advisory ||
+              "Local models are best suited for simple, bounded Crow worker tasks (log/config triage, summarization) rather than serving as the main Brain orchestrator."}
+          </div>
+        )}
         {!signedIn && (
           <p className="muted" style={{ marginTop: 8, marginBottom: 0 }}>
             Log in with the operator passphrase (top right) to change providers or save API keys.
@@ -468,6 +602,300 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         </section>
       )}
 
+      {/* Local Models: one-click deploy & use directly from CORVUS */}
+      {localInfo && localInfo.configured !== false && (
+        <section className="card local-llm-card">
+          <div className="assistant-summary-main">
+            <div>
+              <div className="assistant-summary-eyebrow">Local Models (One-Click Deploy · Zero External Data)</div>
+              <div className="assistant-summary-title">
+                <strong>{currentEndpointObj?.label ?? "CORVUS Local Engine (Ollama)"}</strong>
+                <span className={`badge ${localInfo.reachable ? "allow" : "ask"}`}>
+                  {localInfo.reachable
+                    ? `ready${currentEndpointObj?.version ? ` · v${currentEndpointObj.version}` : ""}`
+                    : "engine offline"}
+                </span>
+                {installedCount > 0 && (
+                  <span className="badge done">{installedCount} installed</span>
+                )}
+              </div>
+              <div className="muted" style={{ marginTop: 4, fontSize: 12.5 }}>
+                {localInfo.reachable
+                  ? "Install a local model in one click and assign it to Crows (recommended for Snaffler/log triage) or Brain. Engagement data never leaves your machine."
+                  : "Bundled Ollama sidecar (local-llm) is not reachable yet. Start CORVUS with Docker Compose or run Ollama on your host machine."}
+              </div>
+            </div>
+            <div className="assistant-summary-actions">
+              {reachableEndpoints.length > 1 && (
+                <select
+                  aria-label="Local Ollama engine"
+                  value={activeLocalEndpoint}
+                  disabled={isPulling}
+                  onChange={(e) => setLocalEndpoint(e.target.value)}
+                >
+                  {reachableEndpoints.map((ep) => (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => void localPoll.refresh()}
+              >
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          <div className="local-llm-note muted">
+            Tip: Local models shine as <strong>Crows</strong> (fast, private, bounded analysis). Using a small local model as the main <strong>Brain</strong> is supported, but cloud/frontier models are much stronger for complex multi-step orchestration.
+            {" "}For NVIDIA GPU acceleration in Docker, start with <code>docker compose -f compose.yaml -f compose.local-llm.gpu.yaml up</code>.
+          </div>
+
+          {/* Active / recent download progress */}
+          {localInfo.pull && (localInfo.pull.status === "pulling" || localInfo.pull.status === "error") && (
+            <div className={`local-pull-box${localInfo.pull.status === "error" ? " is-error" : ""}`}>
+              <div className="local-pull-head">
+                <div>
+                  <strong>
+                    {localInfo.pull.status === "pulling" ? "Downloading " : "Download failed: "}
+                    <code>{localInfo.pull.model}</code>
+                  </strong>{" "}
+                  <span className="muted">
+                    — {localInfo.pull.status === "error" ? localInfo.pull.error : localInfo.pull.phase}
+                  </span>
+                </div>
+                {localInfo.pull.status === "pulling" && (
+                  <div className="local-pull-right">
+                    <span className="muted">
+                      {localInfo.pull.total_bytes > 0
+                        ? `${formatBytes(localInfo.pull.completed_bytes)} / ${formatBytes(localInfo.pull.total_bytes)} (${localInfo.pull.percent}%)`
+                        : `${localInfo.pull.percent}%`}
+                    </span>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={!signedIn || localBusy === "cancel"}
+                      onClick={() => void cancelLocalPull()}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+              {localInfo.pull.status === "pulling" && (
+                <div className="local-pull-bar">
+                  <div
+                    className="local-pull-fill"
+                    style={{ width: `${Math.max(3, Math.min(100, localInfo.pull.percent))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Tier filter pills */}
+          <div className="local-tier-tabs">
+            {(
+              [
+                ["all", `All (${localCatalog.length})`],
+                ["cpu", "CPU / No GPU"],
+                ["gpu_mid", "GPU 8–12 GB"],
+                ["gpu_high", "GPU 16–24+ GB"],
+                ["installed", `Installed (${installedCount})`],
+              ] as [LocalTierFilter, string][]
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`chip-btn${localTier === id ? " active" : ""}`}
+                onClick={() => setLocalTier(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* Curated model grid */}
+          <div className="local-model-grid">
+            {filteredLocalCatalog.map((m) => {
+              const pullingThis = isPulling && localInfo.pull?.model === m.id;
+              const targetTag = m.installed_name || m.id;
+              return (
+                <div
+                  key={m.id}
+                  className={`local-model-item${m.installed ? " is-installed" : ""}${m.active_crow || m.active_brain ? " is-used" : ""}`}
+                >
+                  <div className="local-model-top">
+                    <div>
+                      <div className="local-model-name">
+                        <strong>{m.label}</strong>
+                        <code className="local-model-tag">{m.id}</code>
+                      </div>
+                      <div className="local-model-badges">
+                        <span className="badge kind">{tierBadgeLabel(m.tier)}</span>
+                        <span className="badge">{m.params}</span>
+                        <span className="muted">
+                          {m.installed_size_bytes ? formatBytes(m.installed_size_bytes) : `~${m.size_gb} GB`}
+                        </span>
+                        {m.recommended && <span className="badge done">Recommended</span>}
+                        {m.installed && <span className="badge allow">Installed</span>}
+                        {m.running && <span className="badge allow">Loaded</span>}
+                        {m.active_crow && <span className="badge crow-live-badge">Active Crows</span>}
+                        {m.active_brain && <span className="badge ask">Active Brain</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="local-model-hw muted">{m.hardware}</div>
+                  <div className="local-model-summary">{m.summary}</div>
+                  <div className="local-model-actions">
+                    {!m.installed ? (
+                      <button
+                        type="button"
+                        className="send-btn"
+                        disabled={!signedIn || !localInfo.reachable || isPulling || localBusy !== null}
+                        title={
+                          !signedIn
+                            ? "Log in first (top right)"
+                            : !localInfo.reachable
+                              ? "Local Ollama engine is offline"
+                              : isPulling
+                                ? "Wait for the current download to finish"
+                                : `Download ${m.id} (~${m.size_gb} GB)`
+                        }
+                        onClick={() => void pullLocalModel(m.id)}
+                      >
+                        {pullingThis ? `Downloading ${localInfo.pull?.percent ?? 0}%…` : `Install (~${m.size_gb} GB)`}
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="approve"
+                          disabled={!signedIn || crowActiveCount > 0 || localBusy !== null}
+                          title={
+                            crowActiveCount > 0
+                              ? "Stop running crows first"
+                              : `Use ${targetTag} as your Murder of Crows local worker model`
+                          }
+                          onClick={() => void useLocalModel(targetTag, "crow")}
+                        >
+                          {m.active_crow ? "Crows active ✓" : "Use for Crows"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          disabled={!signedIn || localBusy !== null}
+                          title={m.brain_note}
+                          onClick={() => void useLocalModel(targetTag, "brain")}
+                        >
+                          {m.active_brain ? "Brain active ✓" : "Use for Brain"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn local-remove-btn"
+                          disabled={!signedIn || isPulling || localBusy !== null}
+                          title={`Delete ${targetTag} weights from Ollama storage`}
+                          onClick={() => void deleteLocalModel(targetTag)}
+                        >
+                          Remove
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Custom installed models not in the curated catalog */}
+            {(localTier === "all" || localTier === "installed") &&
+              localCustom.map((m) => (
+                <div
+                  key={m.id}
+                  className={`local-model-item is-installed${m.active_crow || m.active_brain ? " is-used" : ""}`}
+                >
+                  <div className="local-model-top">
+                    <div>
+                      <div className="local-model-name">
+                        <strong>{m.label}</strong>
+                      </div>
+                      <div className="local-model-badges">
+                        <span className="badge kind">Custom Ollama</span>
+                        {m.parameter_size && <span className="badge">{m.parameter_size}</span>}
+                        {m.size_bytes > 0 && <span className="muted">{formatBytes(m.size_bytes)}</span>}
+                        <span className="badge allow">Installed</span>
+                        {m.active_crow && <span className="badge crow-live-badge">Active Crows</span>}
+                        {m.active_brain && <span className="badge ask">Active Brain</span>}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="local-model-summary">Custom model installed in your local Ollama engine.</div>
+                  <div className="local-model-actions">
+                    <button
+                      type="button"
+                      className="approve"
+                      disabled={!signedIn || crowActiveCount > 0 || localBusy !== null}
+                      onClick={() => void useLocalModel(m.id, "crow")}
+                    >
+                      {m.active_crow ? "Crows active ✓" : "Use for Crows"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={!signedIn || localBusy !== null}
+                      title={localInfo.brain_local_advisory}
+                      onClick={() => void useLocalModel(m.id, "brain")}
+                    >
+                      {m.active_brain ? "Brain active ✓" : "Use for Brain"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ghost-btn local-remove-btn"
+                      disabled={!signedIn || isPulling || localBusy !== null}
+                      onClick={() => void deleteLocalModel(m.id)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+
+          {localTier === "installed" && installedCount === 0 && (
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              No local models installed yet. Pick a hardware tier above and click <strong>Install</strong> on any model.
+            </div>
+          )}
+
+          {/* Custom Ollama tag pull bar */}
+          <form
+            className="local-custom-pull"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void pullLocalModel(customPullTag);
+            }}
+          >
+            <input
+              type="text"
+              value={customPullTag}
+              disabled={!signedIn || !localInfo.reachable || isPulling}
+              placeholder="Or pull any Ollama tag (e.g. mistral:7b, deepseek-r1:8b, gemma3:4b)…"
+              onChange={(e) => setCustomPullTag(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="ghost-btn"
+              disabled={!signedIn || !localInfo.reachable || isPulling || !customPullTag.trim() || localBusy !== null}
+            >
+              Pull custom tag
+            </button>
+          </form>
+        </section>
+      )}
+
       {/* Third-party data boundary opt-in */}
       <section className="card assistant-policy">
         <label className="policy-toggle">
@@ -562,6 +990,12 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           {thirdPartyBlocked && (
             <div className="banner warn static" style={{ marginBottom: 12 }}>
               Enable <strong>Allow third-party LLM providers</strong> above before activating {selected.label}. You can still pre-fill settings below.
+            </div>
+          )}
+
+          {selected.local && (
+            <div className="banner warn static" style={{ marginBottom: 12 }}>
+              <strong>Tip:</strong> Local models work best as <strong>Crows</strong> for simple, bounded tasks (log triage, config analysis). For the main <strong>Brain</strong>, larger cloud/frontier models generally handle complex multi-step orchestration better.
             </div>
           )}
 

@@ -42,6 +42,7 @@ import asyncio
 import contextlib
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -52,10 +53,18 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 
 from .engagements import resolve_engagement_dir
-from .policy.scope import EgressConfig, Hop, load_scope
+from .pivot_gate import (
+    DEFAULT_LEASE_TTL_S,
+    PivotGateError,
+    PivotManager,
+    PivotRuleSpec,
+    carrier_ip_for,
+)
+from .policy.scope import EgressConfig, Hop, ScopeEngine, load_scope
 from .settings import Settings
 
 TABLE = "th_egress"
@@ -118,6 +127,7 @@ def ruleset(
     source_net: str | None = None,
     carriers: list[tuple[str | None, str, int, str]] | tuple = (),
     tunnels: list[str] | tuple = (),
+    pivots: list[PivotRuleSpec] | tuple[PivotRuleSpec, ...] = (),
 ) -> str:
     """The whole table, replaced in one transaction.
 
@@ -126,6 +136,8 @@ def ruleset(
     same interface name gets nothing through.
     carriers: (adapter or None, address, port, proto) for each VPN server a hop dials.
     None means the plain network: any adapter that is not one of the tunnels.
+    pivots: governed pivot TUN rules (output locked to approved destination CIDRs, input
+    locked to carrier + agent_addr -> listen_port, dropping all other peers on that port).
     """
     lines = [
         f"table inet {TABLE}",
@@ -150,6 +162,16 @@ def ruleset(
             net = ipaddress.ip_network(source_net, strict=False)
             source = f" {'ip' if net.version == 4 else 'ip6'} saddr {net}"
         lines.append(f'    oifname "{interface}"{source} accept')
+    for pivot in pivots:
+        piface = _ifname(pivot.interface)
+        v4 = [str(ipaddress.ip_network(c, strict=False)) for c in pivot.cidrs if ipaddress.ip_network(c, strict=False).version == 4]
+        v6 = [str(ipaddress.ip_network(c, strict=False)) for c in pivot.cidrs if ipaddress.ip_network(c, strict=False).version == 6]
+        if v4:
+            dst = f"{{ {', '.join(v4)} }}" if len(v4) > 1 else v4[0]
+            lines.append(f'    oifname "{piface}" ip daddr {dst} accept')
+        if v6:
+            dst = f"{{ {', '.join(v6)} }}" if len(v6) > 1 else v6[0]
+            lines.append(f'    oifname "{piface}" ip6 daddr {dst} accept')
     if control_net:
         net = ipaddress.ip_network(control_net, strict=False)
         family = "ip" if net.version == 4 else "ip6"
@@ -161,17 +183,42 @@ def ruleset(
         "  chain forward {",
         "    type filter hook forward priority filter; policy drop;",
         "  }",
-        "}",
     ]
+    if pivots:
+        lines += [
+            "  chain input {",
+            "    type filter hook input priority filter; policy accept;",
+        ]
+        ports_seen: list[int] = []
+        for pivot in pivots:
+            carrier = _ifname(pivot.carrier)
+            addr = ipaddress.ip_address(pivot.agent_addr)
+            port = int(pivot.listen_port)
+            if not 1 <= port <= 65535:
+                raise ValueError(f"bad pivot port: {port}")
+            family = "ip" if addr.version == 4 else "ip6"
+            lines.append(f'    iifname "{carrier}" {family} saddr {addr} tcp dport {port} accept')
+            if port not in ports_seen:
+                ports_seen.append(port)
+        for port in ports_seen:
+            lines.append(f"    tcp dport {port} drop")
+        lines.append("  }")
+    lines.append("}")
     return "\n".join(lines) + "\n"
 
 
-def route_problems(targets: list[str], routes: list[dict], interface: str) -> list[str]:
-    """Targets the routing table would send through some other adapter.
+def classify_target_routes(
+    targets: list[str],
+    routes: list[dict],
+    interface: str,
+    pivot_adapters: dict[str, list[str]] | None = None,
+) -> tuple[list[str], set[str]]:
+    """Verify every target routes through `interface` OR an approved pivot adapter+CIDR.
 
-    routes: `ip -j route show` output.  Two CIDR blocks either nest or are
-    disjoint, so a target is safe when its covering route uses the interface and
-    no more specific route inside it uses another one.
+    Returns `(problems, matched_interfaces)`.
+    Two CIDR blocks either nest or are disjoint, so a target is safe when its covering
+    route uses an approved interface (primary egress, or a pivot adapter whose approved
+    CIDR list covers the target) and no more-specific sub-route escapes to an unapproved dev.
     """
     table = []
     for route in routes:
@@ -181,7 +228,27 @@ def route_problems(targets: list[str], routes: list[dict], interface: str) -> li
         except ValueError:
             continue
         table.append((net, route.get("dev"), route.get("type", "unicast")))
-    problems = []
+
+    pivots_parsed: dict[str, list] = {}
+    for dev, cidrs in (pivot_adapters or {}).items():
+        parsed = []
+        for raw in cidrs:
+            with contextlib.suppress(ValueError):
+                parsed.append(ipaddress.ip_network(raw, strict=False))
+        if parsed:
+            pivots_parsed[dev] = parsed
+
+    def _allowed_for(dev: str | None, kind: str, wanted) -> bool:
+        if kind != "unicast" or not dev:
+            return False
+        if dev == interface:
+            return True
+        if dev in pivots_parsed:
+            return any(wanted.version == pnet.version and wanted.subnet_of(pnet) for pnet in pivots_parsed[dev])
+        return False
+
+    problems: list[str] = []
+    matched: set[str] = set()
     for target in targets:
         try:
             wanted = ipaddress.ip_network(target, strict=False)
@@ -194,13 +261,28 @@ def route_problems(targets: list[str], routes: list[dict], interface: str) -> li
             problems.append(f"{target}: no route")
             continue
         net, dev, kind = max(covering, key=lambda r: r[0].prefixlen)
-        if dev != interface or kind != "unicast":
+        if not _allowed_for(dev, kind, wanted):
             problems.append(f"{target}: routed through {dev or kind} ({net}), not {interface}")
             continue
-        for net, dev, kind in same:
-            if net != wanted and net.subnet_of(wanted) and (dev != interface or kind != "unicast"):
-                problems.append(f"{target}: part of it ({net}) is routed through {dev or kind}, not {interface}")
+        escaped = False
+        for snet, sdev, skind in same:
+            if snet != wanted and snet.subnet_of(wanted) and not _allowed_for(sdev, skind, snet):
+                problems.append(f"{target}: part of it ({snet}) is routed through {sdev or skind}, not {interface}")
+                escaped = True
                 break
+        if not escaped and dev:
+            matched.add(dev)
+    return problems, matched
+
+
+def route_problems(
+    targets: list[str],
+    routes: list[dict],
+    interface: str,
+    pivot_adapters: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Targets the routing table would send through some unapproved adapter."""
+    problems, _ = classify_target_routes(targets, routes, interface, pivot_adapters=pivot_adapters)
     return problems
 
 
@@ -737,6 +819,7 @@ class Gate:
         self._lock = threading.Lock()
         self._generation = 0  # goes up whenever the rules or a VPN connection changed
         self._blocked_before = 0  # packets stopped by rulesets that have since been replaced
+        self.pivots = PivotManager(run_dir=run_dir, proxy_bin=settings.ligolo_proxy_bin)
 
     def refresh(self) -> dict:
         """Read the selection, (re)install the rules if needed, look after the VPNs, report. Never raises."""
@@ -773,8 +856,11 @@ class Gate:
     def _refresh(self) -> dict:
         self.engagement_dir = resolve_engagement_dir(self.settings)
         self.scope_path = self.engagement_dir / "scope.yaml"
+        scope_engine: ScopeEngine | None = None
         try:
-            egress = load_scope(self.scope_path).egress
+            scope_cfg = load_scope(self.scope_path)
+            egress = scope_cfg.egress
+            scope_engine = ScopeEngine(scope_cfg)
             scope_problem = ""
         except Exception as exc:  # unreadable engagement file: block everything
             egress, scope_problem = EgressConfig(), f"scope file unreadable: {exc}"
@@ -842,7 +928,13 @@ class Gate:
             with contextlib.suppress(ValueError):
                 by_network = str(ipaddress.ip_network(selected, strict=False))
 
-        wanted = ruleset(allowed, self.control_net, by_network, carriers, [t.hop.adapter for t in order])
+        # Reconcile active pivots against lease TTL, proxy health, carrier state, and scope.yaml.
+        # Pivot state is kept strictly out of primary `problem` so a dropped second hop never
+        # freezes scans on the primary egress adapter.
+        self.pivots.reconcile(scope_engine, interfaces, self.control_net)
+        pivot_specs = self.pivots.rule_specs()
+
+        wanted = ruleset(allowed, self.control_net, by_network, carriers, [t.hop.adapter for t in order], pivot_specs)
         code, listing, _ = _run("nft", "list", "table", "inet", TABLE)
         signature = (wanted, tuple(t.connected for t in order))
         if signature != self._signature:
@@ -855,6 +947,7 @@ class Gate:
                 self._applied = None
                 for tunnel in order:  # no rules, no VPNs
                     tunnel.stop()
+                self.pivots.stop_all()
                 self.state = {
                     "locked": False, "selected": selected, "interface": interface, "generation": self._generation,
                     "problem": f"could not install the firewall rules: {error.strip()[:300]}",
@@ -880,20 +973,151 @@ class Gate:
             "addresses": describe(interface)["addresses"],
             "problem": problem,
             "chain": chain,
+            "pivots": self.pivots.views(interfaces),
+            "pivot_fingerprint": self.pivots.cert.fingerprint,
             "blocked_packets": self._blocked_before + _blocked_now(),
             "generation": self._generation,
             "checked": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         return self.state
 
+    def pivot_info(self) -> dict:
+        with self._lock:
+            state = self._refresh()
+            interfaces = _json(_run("ip", "-s", "-j", "addr")[1])
+            carrier = state.get("interface") or ""
+            listen_addr = carrier_ip_for(carrier, interfaces, family=4) if carrier else None
+            return {
+                "carrier": carrier,
+                "listen_addr": listen_addr or "",
+                "fingerprint": self.pivots.cert.fingerprint,
+                "pivots": self.pivots.views(interfaces),
+            }
+
+    def start_pivot(
+        self,
+        *,
+        pivot_id: str,
+        agent_addr: str,
+        cidrs: list[str],
+        listen_port: int = 11601,
+        lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+        carrier: str | None = None,
+    ) -> dict:
+        with self._lock:
+            state = self._refresh()
+            if not state.get("locked") or state.get("problem") or not state.get("interface"):
+                raise PivotGateError(f"primary egress lock is not ready: {state.get('problem') or 'not locked'}")
+            scope_engine = ScopeEngine(load_scope(self.scope_path))
+            interfaces = _json(_run("ip", "-s", "-j", "addr")[1])
+            chosen_carrier = carrier or str(state["interface"])
+            view = self.pivots.start_pivot(
+                pivot_id=pivot_id,
+                agent_addr=agent_addr,
+                cidrs=cidrs,
+                carrier=chosen_carrier,
+                listen_port=listen_port,
+                scope=scope_engine,
+                interfaces=interfaces,
+                control_net=self.control_net,
+                lease_ttl_s=lease_ttl_s,
+                on_before_start=self._refresh,
+            )
+            self._refresh()
+            return view
+
+    def renew_pivot(self, pivot_id: str, lease_ttl_s: float = DEFAULT_LEASE_TTL_S) -> dict:
+        with self._lock:
+            return self.pivots.renew_lease(pivot_id, lease_ttl_s=lease_ttl_s)
+
+    def stop_pivot(self, pivot_id: str) -> dict:
+        with self._lock:
+            out = self.pivots.stop_pivot(pivot_id)
+            self._refresh()
+            return out
+
+    def stop_all_pivots(self) -> dict:
+        with self._lock:
+            out = self.pivots.stop_all()
+            self._refresh()
+            return out
+
     def close(self) -> None:
+        self.pivots.close()
         for tunnel in self.tunnels.values():
             tunnel.stop()
 
 
-def create_gate_app(settings: Settings | None = None, interval: float = 3.0) -> FastAPI:
+class _PivotStartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pivot_id: str = Field(min_length=3, max_length=64)
+    agent_addr: str
+    cidrs: list[str] = Field(min_length=1, max_length=64)
+    listen_port: int = Field(default=11601, ge=1024, le=65535)
+    lease_ttl_s: float = Field(default=DEFAULT_LEASE_TTL_S, ge=15.0, le=300.0)
+    carrier: str | None = None
+
+
+class _PivotRenewBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lease_ttl_s: float = Field(default=DEFAULT_LEASE_TTL_S, ge=15.0, le=300.0)
+
+
+def create_gate_ctl_app(gate: Gate) -> FastAPI:
+    """Mutating pivot API bound strictly to the private core <-> gate Unix domain socket.
+
+    NEVER exposed on loopback or on the control network interface (where runner's NET_RAW
+    could sniff or reach it).
+    """
+    ctl = FastAPI(title="TurboHarness gate control", docs_url=None, redoc_url=None)
+
+    @ctl.get("/info")
+    async def info() -> dict:
+        return await asyncio.to_thread(gate.pivot_info)
+
+    @ctl.get("/pivots")
+    async def list_pivots() -> dict:
+        return {"pivots": (await asyncio.to_thread(gate.pivot_info))["pivots"]}
+
+    @ctl.post("/pivots")
+    async def start_pivot(body: _PivotStartBody) -> dict:
+        try:
+            return await asyncio.to_thread(
+                gate.start_pivot,
+                pivot_id=body.pivot_id,
+                agent_addr=body.agent_addr,
+                cidrs=body.cidrs,
+                listen_port=body.listen_port,
+                lease_ttl_s=body.lease_ttl_s,
+                carrier=body.carrier,
+            )
+        except PivotGateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @ctl.post("/pivots/{pivot_id}/renew")
+    async def renew_pivot(pivot_id: str, body: _PivotRenewBody | None = None) -> dict:
+        ttl = body.lease_ttl_s if body else DEFAULT_LEASE_TTL_S
+        try:
+            return await asyncio.to_thread(gate.renew_pivot, pivot_id, ttl)
+        except PivotGateError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @ctl.delete("/pivots/{pivot_id}")
+    async def stop_pivot(pivot_id: str) -> dict:
+        return await asyncio.to_thread(gate.stop_pivot, pivot_id)
+
+    @ctl.post("/pivots/stop-all")
+    async def stop_all() -> dict:
+        return await asyncio.to_thread(gate.stop_all_pivots)
+
+    return ctl
+
+
+def create_gate_app(settings: Settings | None = None, interval: float = 3.0, gate: Gate | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
-    gate = Gate(settings)
+    gate = gate or Gate(settings)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -912,6 +1136,7 @@ def create_gate_app(settings: Settings | None = None, interval: float = 3.0) -> 
             gate.close()
 
     app = FastAPI(title="TurboHarness egress gate", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app.state.gate = gate
 
     @app.get("/status")
     async def status() -> dict:

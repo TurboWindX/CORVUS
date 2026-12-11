@@ -27,7 +27,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from .egress import route_problems
+from .egress import classify_target_routes, route_problems
 from .engagements import resolve_engagement_dir
 from .policy.scope import ActionClass, ScopeEngine, Verdict, load_scope
 from .settings import Settings
@@ -353,6 +353,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 "egress lock: the selected adapter changed or went away during the run "
                 f"({after.get('problem') or 'rules were reinstalled'}). "
             )
+        primary = lock.get("interface")
+        used_pivots = [i for i in (lock.get("_matched_interfaces") or ()) if i and i != primary]
+        if used_pivots:
+            live_pivots = {
+                p.get("interface") for p in (after.get("pivots") or ()) if p.get("state") == "active"
+            }
+            missing = [i for i in used_pivots if i not in live_pivots]
+            if missing:
+                return f"egress lock: pivot {', '.join(missing)} went away during the run. "
         return None
 
     async def _exec(job: dict, argv: list[str], *, workdir: Path, stdin_text: str | None = None,
@@ -2351,11 +2360,16 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         interface = egress.get("interface")
         if not egress.get("locked") or egress.get("problem") or not interface:
             raise HTTPException(409, f"egress lock: {egress.get('problem') or 'not active'}. Nothing was sent.")
-        wrong = route_problems(targets, await routes(), interface)
+        pivot_adapters = {
+            p["interface"]: list(p.get("cidrs") or [])
+            for p in (egress.get("pivots") or [])
+            if p.get("state") == "active" and p.get("interface")
+        }
+        wrong, matched = classify_target_routes(targets, await routes(), interface, pivot_adapters=pivot_adapters)
         if wrong:
             more = f" (and {len(wrong) - 5} more)" if len(wrong) > 5 else ""
             raise HTTPException(409, f"egress lock: {'; '.join(wrong[:5])}{more}. Nothing was sent.")
-        return egress
+        return {**egress, "_matched_interfaces": sorted(matched)}
 
     def _write_ccache(workdir: Path, ccache_b64: str) -> None:
         """The job's ticket, as the file tool_env names in KRB5CCNAME: inside the workspace, so that
@@ -2866,8 +2880,13 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         job_id = uuid.uuid4().hex[:12]
         # XML goes to a file so that nmap's standard output is free for its running commentary
         output = (Path(tempfile.gettempdir()) / f"th-{job_id}.xml").as_posix()
-        argv = nmap.build_argv(request, output=output)
-        argv[1:1] = ["-e", interface, *nmap.live_flags(request)]  # raw packets too leave by the selected adapter only
+        matched = set(egress.get("_matched_interfaces") or (interface,))
+        on_pivot = any(dev != interface for dev in matched)
+        argv = nmap.build_argv(request, output=output, unprivileged=on_pivot)
+        if on_pivot:
+            argv[1:1] = [*nmap.live_flags(request)]
+        else:
+            argv[1:1] = ["-e", interface, *nmap.live_flags(request)]  # raw packets too leave by the selected adapter only
         job = {
             "id": job_id,
             "status": "running",

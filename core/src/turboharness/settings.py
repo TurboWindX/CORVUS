@@ -28,6 +28,10 @@ class Settings(BaseModel):
     # Where the runner asks for the egress lock state (the gate shares its network namespace).
     egress_gate: str | None = None
     gate_port: int = 8791
+    # Private Unix domain socket shared ONLY between core and gate (never runner) for mutating pivot ops.
+    gate_ctl_sock: str | None = None
+    # Pinned ligolo-ng proxy binary path inside the gate container.
+    ligolo_proxy_bin: str = "/usr/local/bin/ligolo-proxy"
     # The assistant service (Claude Code in its own container). Unset: no chat panel.
     assistant_url: str | None = None
     assistant_bind: str = "127.0.0.1"
@@ -59,6 +63,8 @@ class Settings(BaseModel):
             "TH_CONTROL_NET": "control_net",
             "TH_EGRESS_GATE": "egress_gate",
             "TH_GATE_PORT": "gate_port",
+            "TH_GATE_CTL_SOCK": "gate_ctl_sock",
+            "TH_LIGOLO_PROXY": "ligolo_proxy_bin",
             "TH_ASSISTANT_URL": "assistant_url",
             "TH_ASSISTANT_BIND": "assistant_bind",
             "TH_ASSISTANT_PORT": "assistant_port",

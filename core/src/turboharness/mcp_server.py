@@ -49,7 +49,7 @@ from .playbooks.acting_secretsdump import create_secretsdump
 from .playbooks.acting_crack import create_crack
 from .playbooks.acting_fileread import create_read_files
 from .playbooks.acting_resolve import create_resolve
-from .playbooks import relay_session
+from .playbooks import pivot_session, relay_session
 from .playbooks.engine import PlaybookError
 from .policy.scope import ActionClass
 from .procedures import PROCEDURES, get_procedure, list_procedures
@@ -1400,6 +1400,57 @@ def build_mcp(
              "relay_target": s.requested_target, "coercions": len(s.coercions), "loot": len(s.loot)}
             for s in harness.relays.list()
         ]}
+
+    @tool
+    async def pivot_propose(
+        agent_addr: str,
+        cidrs: list[str],
+        listen_port: int = 11601,
+        reconnect: bool = False,
+        route_context: str = "",
+        agent_path: str = "",
+    ) -> dict:
+        """Propose a governed ligolo-ng TUN pivot through a compromised jump host.
+
+        Always waits for direct operator approval (never auto-runs under a mandate). Trims
+        excluded CIDRs against scope.yaml and returns the approval card with rendered Linux and
+        Windows agent commands plus the gate TLS fingerprint."""
+        try:
+            session = await pivot_session.propose_pivot(
+                harness,
+                agent_addr=agent_addr,
+                cidrs=cidrs,
+                listen_port=listen_port,
+                reconnect=reconnect,
+                route_context=route_context,
+                agent_path=agent_path,
+                requested_by="brain",
+            )
+        except PlaybookError as exc:
+            return {"error": str(exc)}
+        return {"pivot": pivot_session.session_view(session), "review_url": gui_url}
+
+    @tool
+    async def pivot_status(pivot_id: str | None = None) -> dict:
+        """Inspect governed pivot sessions: status, connected agent, allowed CIDRs, and rendered
+        agent commands. Omit pivot_id to list all pivots in this engagement."""
+        await pivot_session.sync_and_renew(harness, renew=False)
+        if pivot_id:
+            session = harness.pivots.get(pivot_id)
+            if session is None:
+                return {"error": f"unknown pivot: {pivot_id}"}
+            return {"pivot": pivot_session.session_view(session)}
+        return {"pivots": [pivot_session.session_view(s) for s in harness.pivots.list()]}
+
+    @tool
+    async def pivot_stop(pivot_id: str) -> dict:
+        """Tear down a live pivot: stops the ligolo-ng proxy, removes pivot TUN, routes, and
+        firewall rules on the gate immediately."""
+        try:
+            session = await pivot_session.stop_pivot(harness, pivot_id, operator="brain")
+        except PlaybookError as exc:
+            return {"error": str(exc)}
+        return {"pivot": pivot_session.session_view(session)}
 
     @tool
     async def plan_status(plan_id: str) -> dict:

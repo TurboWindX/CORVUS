@@ -28,10 +28,41 @@ def main() -> None:
             print(f"[turboharness] first run, one-time setup token: {auth.setup_token}", flush=True)
         uvicorn.run(app, host=settings.bind, port=settings.port, log_level="info")
     elif role == "gate":
-        from .egress import create_gate_app
+        import asyncio
+        import os
+        from pathlib import Path
+        from .egress import Gate, create_gate_app, create_gate_ctl_app
 
-        # loopback only: the runner shares this network namespace, nobody else does
-        uvicorn.run(create_gate_app(settings), host="127.0.0.1", port=settings.gate_port, log_level="warning")
+        gate = Gate(settings)
+        read_app = create_gate_app(settings, gate=gate)
+        if not settings.gate_ctl_sock:
+            # loopback only: the runner shares this network namespace, nobody else does
+            uvicorn.run(read_app, host="127.0.0.1", port=settings.gate_port, log_level="warning")
+        else:
+            ctl_app = create_gate_ctl_app(gate)
+            sock_path = Path(settings.gate_ctl_sock)
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+            if sock_path.exists():
+                sock_path.unlink()
+
+            async def _serve_both() -> None:
+                read_srv = uvicorn.Server(
+                    uvicorn.Config(read_app, host="127.0.0.1", port=settings.gate_port, log_level="warning")
+                )
+                ctl_srv = uvicorn.Server(
+                    uvicorn.Config(ctl_app, uds=str(sock_path), log_level="warning")
+                )
+
+                async def _chmod_sock() -> None:
+                    for _ in range(50):
+                        if sock_path.exists():
+                            os.chmod(sock_path, 0o666)  # private core <-> gate volume (never mounted on runner)
+                            return
+                        await asyncio.sleep(0.1)
+
+                await asyncio.gather(read_srv.serve(), ctl_srv.serve(), _chmod_sock())
+
+            asyncio.run(_serve_both())
     elif role == "assistant":
         from .assistant import create_assistant_app
 
