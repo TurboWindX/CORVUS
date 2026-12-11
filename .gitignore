@@ -37,6 +37,7 @@ gui/dist/
 /lab/*/vpn/
 
 # Local internal working notes / agent discussions
+ARCHITECTURE_COMPARISON.md
 COVERAGE_GAPS.md
 DISCUSSION_*.md
 NEON_NOTES/

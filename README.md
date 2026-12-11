@@ -2,29 +2,111 @@
   <img src="assets/corvus.png" alt="CORVUS" width="520" />
 </p>
 
-# CORVUS
+<h1 align="center">CORVUS</h1>
 
-**Autonomous internal pentesting — built to break networks, engineered never to break scope.**
+<p align="center">
+  <strong>Governed autonomous offensive security for internal networks.</strong><br/>
+  Built to break networks, engineered never to break scope.
+</p>
 
-> **Authorized Use Only.** CORVUS is built strictly for authorized internal security assessments, red-team operations, and private lab ranges. You are solely responsible for obtaining written authorization before targeting any system.
+<p align="center">
+  <a href="https://github.com/TurboWindX/CORVUS/actions/workflows/ci.yml"><img src="https://github.com/TurboWindX/CORVUS/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-8b0000" alt="License: AGPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/python-3.12%2B-1a1a1a" alt="Python 3.12+" />
+  <img src="https://img.shields.io/badge/stack-Docker%20Compose-1a1a1a" alt="Docker Compose" />
+</p>
 
-CORVUS pairs a governed `core` API/MCP server, an egress-locked `gate` + `runner` pair, an isolated `assistant` container (supporting Claude subscriptions via browser OAuth, API providers, and local LLMs), and a React web GUI with live topology graphing, in-GUI scope & VPN chain management, coverage tracking, CISA KEV / FIRST EPSS advisory triage, evidence-bound findings, an encrypted loot depot, and a hash-chained audit log.
+<p align="center">
+  <a href="#why-corvus">Why</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#where-corvus-is-not-the-right-tool">Trade-offs</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#enforced-controls">Controls</a> ·
+  <a href="#known-gaps">Known gaps</a> ·
+  <a href="#development">Development</a>
+</p>
+
+> **Authorized use only.** CORVUS is built strictly for authorized internal security assessments, red-team operations, and private lab ranges. You are solely responsible for obtaining written authorization before targeting any system.
+
+CORVUS is an operator console and control plane for running an AI assistant on authorized internal network and Active Directory assessments. The assistant plans; it does not execute. Everything it proposes is a typed request that CORVUS checks against the engagement's scope, the operator's approval (or a signed, bounded mandate), and a fail-closed network lock. Those checks live in code, outside the model.
+
+The design premise is simple: **the language model is an untrusted component.** It has no shell, cannot approve its own plans, cannot widen its own scope, and cannot record a finding that the raw tool output does not support.
 
 ## Why CORVUS
 
-Most agentic pentest frameworks give an LLM a shell and rely on prompt instructions to stay safe. That works on a throwaway CTF box, but breaks down on real engagements with Rules of Engagement, VPN tunnels, and clients who expect verifiable proof. CORVUS enforces the boundaries in code:
+Most agentic pentest frameworks give a model a shell and rely on prompt instructions to keep it safe. That works on a throwaway CTF box. It breaks down on a real engagement with Rules of Engagement, VPN tunnels, and a client who expects proof. The question CORVUS is built around is not *what can an autonomous agent do*, but *what can an organization safely authorize one to do*.
 
-- **Fail-closed egress & VPN lock (`gate` + `runner`):** `gate` owns `nftables` (default-drop) and WireGuard/OpenVPN chains; `runner` executes tools with zero `NET_ADMIN` and verifies routing before and after every job. If a tunnel drops, traffic dies instead of leaking onto your LAN or out-of-scope subnets.
-- **No shell, no invented flags:** The assistant runs with `--tools ""` (no bash, file-write, or web tools) and can only propose typed MCP plans validated against strict allowlists. Untrusted target banners arrive inside per-response `<<data:ID>>` nonce markers to defend against prompt injection.
-- **Human-in-the-loop by default, bounded autonomy when opted in (L0–L3):** Every plan requires operator-passphrase approval unless covered by a signed mandate (bounded by targets, playbooks, pace, budget, and expiry), backed by an instant kill switch.
-- **Zero hallucinated findings & honest coverage:** Findings are refused unless every evidence quote matches verbatim in a completed step's raw output on a discovered asset. Coverage gaps, left-open changes, and CISA KEV / FIRST EPSS advisory matches (`Exact version` vs. `Product only · verify patch`) are computed deterministically and logged in a hash-chained `evidence.jsonl`.
-- **Engagement-grade secret hygiene & LLM freedom:** Credentials in the Depot are AES-256-GCM encrypted at rest and never logged; provider keys are write-only; and CORVUS supports 9 LLM routes (Claude OAuth, Claude API, AWS Bedrock, GLM, Gemini, OpenRouter, Ollama, LM Studio) plus offline KEV bundle import for air-gapped networks.
+### 1. Governance by design
+
+Authorization is enforced independently of the model.
+
+- **No shell, no invented flags.** The assistant runs with `--tools ""` (no bash, file-write, or web tools) and can only propose typed MCP plans validated against strict allowlists.
+- **Typed playbooks with action classes.** Each playbook declares an action class (`active_safe`, `auth_traverse`, `intrusive`) that scope policy and the autonomy ceiling are evaluated against, so "read-only" and "state-changing" are properties of the request, not of the model's intentions.
+- **Target text is data.** Untrusted hostnames and banners arrive inside per-response `<<data:ID>>` nonce markers to defend against prompt injection.
+
+### 2. Fail-closed engagement networking
+
+Network boundaries are enforceable infrastructure, not a deployment detail.
+
+- **`gate` + `runner` split.** `gate` owns `nftables` (default-drop) and the WireGuard/OpenVPN chain. `runner` executes tools with zero `NET_ADMIN` and verifies routing before and after every job.
+- **Tunnel drops kill traffic.** If the locked adapter or tunnel goes down, traffic dies instead of leaking onto your LAN or an out-of-scope subnet.
+- **VPN lifecycle in the GUI.** Upload or paste a WireGuard or OpenVPN profile per engagement and `gate` reloads the tunnel and firewall live.
+
+### 3. Accountable autonomy
+
+Human-in-the-loop by default, bounded autonomy when you opt in.
+
+- **Levels L0–L3.** Every plan requires operator-passphrase approval unless it is covered by a signed mandate.
+- **Mandates are bounded.** Targets, playbooks, pace, budget, and expiry are all part of what the operator signs. Token, turn, and USD caps pause unattended work once reached.
+- **Instant kill switch.** Denies every policy evaluation, tears down live NTLM relay listeners, revokes mandates and active worker leases, cancels plans, and stops running tools, murders, and assistant turns.
+
+### 4. Verifiable evidence
+
+Findings have to be supported by recorded observations.
+
+- **No hallucinated findings.** A finding is refused unless every evidence quote matches verbatim in a completed step's raw output, on an asset that was actually discovered.
+- **Honest coverage.** Coverage gaps and left-open changes are computed deterministically, not summarized by the model.
+- **Confirmed versus possible.** CISA KEV / FIRST EPSS matches are labeled `Exact version` or `Product only · verify patch`, so an advisory match is never presented as a confirmed vulnerability.
+- **Tamper-evident log.** Everything lands in a hash-chained `evidence.jsonl` you can verify in the GUI.
+
+### 5. Built for internal engagements
+
+Designed around enterprise networks rather than web applications.
+
+- **Live topology, directory, and exploration memory.** A live host/service graph (`Compact | Key | All`), SharpHound ingestion with read-only escalation paths, and an **Exploration & Dead-End ledger** (`corvus.db`) so fresh sessions never repeat closed paths.
+- **Full internal & AD playbook surface (zero shell).** Typed, schema-validated playbooks cover host/service discovery, SharpHound collection, Kerberoasting, spraying, SMB spidering and file reads, ADCS (ESC1–ESC16 read and AD-write with revert tracking), NTLM relay + coercion, DCSync, DPAPI, LSASS, Kerberos ticket forging, child-to-forest trust abuse, noPac/Zerologon checks, and integrated Hashcat cracking.
+- **Engagement-grade secret hygiene.** Credentials in the Depot are AES-256-GCM encrypted at rest and never logged; provider keys are write-only.
+- **Cleanup tracking.** Changes that need reverting stay on the **Left open** page until their inverse has run.
+- **Works where the client is.** Offline KEV bundle import for air-gapped networks, and nine LLM routes: Claude subscription (browser OAuth), Claude API, AWS Bedrock, GLM, Gemini, OpenRouter, Ollama, LM Studio, or any custom Anthropic-compatible endpoint.
+
+## Screenshots
+
+### Workspace — Live Topology, Mission & Inline Approvals
+![CORVUS Workspace](assets/screenshot-workspace.png)
+
+### Multi-Thread Chat & Murder of Crows
+![CORVUS Multi-Thread Chat and Murder of Crows](assets/screenshot-chat.png)
+
+### Dual-Role LLM Configuration (Brain + Parallel Workers)
+![CORVUS Assistant and Murder of Crows Worker Role](assets/screenshot-assistant.png)
+
+## Where CORVUS is not the right tool
+
+CORVUS trades flexibility for predictable behavior. That is the wrong trade for some work:
+
+- **Web application testing.** There is no browser automation and no intercepting HTTP proxy. Internal web apps are currently seen only through service banners.
+- **Open-ended exploration.** With no shell, the assistant can only do what a typed playbook covers. Anything else has to go through a playbook's `render` mode, where the operator runs the step externally and uploads the output.
+- **Maturity.** This is a young project. The controls described below are implemented and covered by the test suite, but they have not been independently audited. Read [Known gaps](#known-gaps) before relying on it.
 
 ## Quick start
 
 Requires Docker (Docker Desktop on Windows, or Docker Engine on Linux).
 
 ```sh
+git clone https://github.com/TurboWindX/CORVUS.git
+cd CORVUS
+
 # Standard stack (configure your lab/engagement in the Scope & VPN tab):
 docker compose up --build -d
 
@@ -32,7 +114,7 @@ docker compose up --build -d
 docker compose --profile lab up --build -d
 ```
 
-Grab the one-time setup token printed on first boot:
+Grab the one-time setup token printed on first boot (this prevents another local process on the host from claiming the console before you set your passphrase):
 
 ```powershell
 # PowerShell
@@ -44,11 +126,12 @@ docker compose logs core | Select-String "setup token"
 docker compose logs core | grep "setup token"
 ```
 
-Open **http://127.0.0.1:8787**. First run asks for the setup token and an operator passphrase of your choice (12+ characters). That passphrase unlocks the depot and approves plans; it is stored as a scrypt hash, sessions live in memory, and nothing that grants approval is written to disk or logs.
+Open **http://127.0.0.1:8787** (published on loopback only). First run asks for the setup token and an operator passphrase of your choice (12+ characters). That passphrase unlocks the depot and approves plans; it is stored as a scrypt hash, sessions live in memory, and nothing that grants approval is written to disk or logs.
 
 ### First-run flow in the GUI
 
 1. **Workspace** — the live host/service graph in the middle, the assistant console underneath, the **Mission** panel (or clicked node details) on the right, and grouped reference pages behind the collapsible left rail (`Ctrl+B`):
+   - **Chat:** full-page assistant view with saved threads, `@` mentions of hosts, plans, advisories and findings, and stateless side questions
    - **Operate:** Plans · Relay · Left open
    - **Intel & Loot:** Paths · Depot · Cracking
    - **Audit:** Coverage · Advisories · Findings · Evidence
@@ -57,6 +140,7 @@ Open **http://127.0.0.1:8787**. First run asks for the setup token and an operat
 3. **Assistant (`Assistant` tab)** — configure your LLM provider with zero terminal commands:
    - Click **Sign in with Claude** to complete Claude subscription OAuth in the browser and paste the authorization code (credentials persist in the `th-assistant` volume).
    - Or configure **Claude API**, **AWS Bedrock**, **GLM (z.ai)**, **Gemini**, **OpenRouter**, **Ollama**, **LM Studio**, or any custom Anthropic-compatible endpoint, test connectivity, and switch active provider/model from the header chip in the console.
+   - Optionally pick a second, cheaper provider and model for the parallel workers, with their own limits (see [Brain and crows](#brain-and-crows)).
 4. **Graph & Mission** — start a scan from the Mission panel or ask the assistant in the console, then click **Approve**. While a scan runs, hosts appear part by part and open ports stream in live. Use the top-right **`Compact | Key | All`** toolbar toggle to keep large Windows ranges readable:
    - **Compact (default):** shows high-signal service pills inside each host card with per-host expand/collapse (`N ports ▸`). Services with attached findings always remain visible.
    - **Key:** shows notable service nodes and folds dynamic/ephemeral RPC ports (`49152+`) into one clickable summary node per host.
@@ -65,15 +149,25 @@ Open **http://127.0.0.1:8787**. First run asks for the setup token and an operat
 
 With **"proposes on its own"** ticked (the default), the harness asks the assistant to brief you when an engagement opens and after each finished plan. Those nudges use fixed program wording, appear labeled in the console, are logged as `assistant_nudge`, run only after operator login, stop immediately under the kill switch, and are rate-limited. Plans still wait for operator approval unless covered by a signed mandate (see **Autonomy**).
 
-A local Claude Code terminal also works from the `operator/` workspace (`cd operator && claude`), using `operator/.mcp.json` and the guard hook in `operator/.claude/hooks/guard.py`. Develop CORVUS itself from the repository root.
+### Day-to-day operations
 
-Forgot the passphrase: `docker compose exec core rm /data/operator.auth`, restart `core`, and a new setup token is printed. Because the loot depot key is wrapped by the old passphrase, old depot values cannot be recovered and the **Depot** tab offers a clean wipe.
-
-Stop the stack: `docker compose --profile lab down` (add `-v` to wipe volumes).
+| Task | How |
+|---|---|
+| Stop the stack | `docker compose down` (or `docker compose --profile lab down`; add `-v` to wipe volumes) |
+| Use a local Claude Code terminal instead of the console | `cd operator && claude` — uses `operator/.mcp.json` and the guard hook in `operator/.claude/hooks/guard.py`. Develop CORVUS itself from the repository root. |
+| Reset a forgotten passphrase | `docker compose exec core rm /data/operator.auth`, restart `core`, and a new setup token is printed. The loot depot key is wrapped by the old passphrase, so old depot values cannot be recovered and the **Depot** tab offers a clean wipe. |
 
 ## Architecture
 
-### Governed Execution Loop
+| Component | Role |
+|---|---|
+| `core` | API and MCP server, scope policy, plan state machine, engagement state, evidence log. Serves the GUI. |
+| `assistant` | Isolated container that runs the model. MCP tools only: no shell, no file or web tools. |
+| `gate` | Owns the network namespace, the `nftables` default-drop ruleset, and the WireGuard/OpenVPN chain. |
+| `runner` | Executes typed tool jobs inside `gate`'s namespace. No `NET_ADMIN`; verifies the route around every job. |
+| `gui` | React + TypeScript console: graph, plans, approvals, scope, advisories, findings, evidence. |
+
+### Governed execution loop
 
 ```mermaid
 sequenceDiagram
@@ -97,7 +191,7 @@ sequenceDiagram
     OP-->>AI: Closed-loop nudge with nonce-framed summaries (stops on objective or budget cap)
 ```
 
-### Dual-Graph & Verifiable Evidence Model
+### Dual-graph and verifiable evidence model
 
 ```mermaid
 flowchart LR
@@ -131,6 +225,16 @@ flowchart LR
     FACT -.->|"hashed entry"| EVID
 ```
 
+### Brain and crows
+
+The assistant can run as two roles, each on any provider and model: a **brain** that plans, and a **murder of crows** — short-lived parallel workers on a cheaper model, each handed one narrow task. The roles are separate processes, so a brain on one provider can direct workers on another.
+
+Workers do not get a looser set of rules. Each one runs under the brain's own restrictions (MCP tools only, no shell, no approval rights) plus a per-worker bearer lease that `core` binds to its slice of addresses and its subset of tools. Hard caps on tool calls, tokens, and wall-clock seconds are counted by the harness, which ends the process when one is reached. Every plan a worker proposes lands in the same approval queue, or under the same signed mandate, as the brain's. A worker's report is model text: it is bounded, shown, and never taken as evidence.
+
+This is the newest part of CORVUS; treat it as experimental.
+
+### Components in detail
+
 - **Egress lock & VPN chain** (`core/src/turboharness/egress.py`): `egress.adapter` or `egress.chain` in `scope.yaml` defines the sole exit path for tool traffic. `gate` installs an `nftables` default-drop ruleset in the runner's namespace so only that adapter (or the configured OpenVPN / WireGuard hop chain) and replies to `core` can pass. Missing/down adapter fails closed. Before every job, `runner` verifies routing through the locked adapter and drops results if the adapter changes mid-run.
 - **Multi-engagement & live VPN reload** (`core/src/turboharness/engagements.py`): engagements live under the `th-engagements` volume (seeded from `./engagements/` on first run), editable from the **Scope** tab. Uploading or pasting a WireGuard/OpenVPN profile saves it with gate-readable permissions and triggers `gate` to reload the tunnel and firewall rules without restarting containers.
 - **Scope policy** (`core/src/turboharness/policy/scope.py`): `target tier × action class → allow / ask / deny` with the rule that fired. Exclusions, engagement time windows, and the kill switch override everything. Requested ranges are split so only allowed targets enter a plan.
@@ -139,13 +243,14 @@ flowchart LR
 - **Vulnerability intelligence (`Advisories`)** (`core/src/turboharness/intel.py`): local cache under `/data/intel/catalog.json` syncing **CISA KEV** and **FIRST EPSS** (plus offline JSON bundle import). Matches discovered banners/CPEs against advisories with `exact_version` vs. `product_only` confidence and stores per-engagement triage (`unreviewed`, `needs_verification`, `verified`, `patched`, `not_applicable`) in `intel_triage.json`. Never ingests or executes third-party PoC code.
 - **Dual-graph state & SQLite WAL** (`core/src/turboharness/store.py`, `exploration.py`): engagement state persists in SQLite WAL mode (`/data/<engagement>/corvus.db`) across indexed tables alongside the append-only `evidence.jsonl` hash chain. Every finished plan feeds the **Exploration & Dead-End ledger** (surfaced in the GUI's **Assets | Exploration** toggle, `resume_brief`, and `exploration_summary`) so fresh sessions never retry patched checks or repeated failures.
 - **MCP procedures & spend governors** (`core/src/turboharness/procedures.py`, `autonomy.py`, `assistant.py`): cross-tool workflows (`coverage-review`, `advisory-triage`, `finding-reporting`) are served via `procedure(id)` and logged in `evidence.jsonl` (`assistant_tool` trace). Token, turn, and USD spend caps pause unattended nudges automatically once reached.
+- **Parallel workers** (`core/src/turboharness/workers.py`, `murder.py`): the worker runner and its caps live in the assistant service; `core` mints and revokes per-worker bearer leases, filters each worker's tool list, refuses out-of-slice targets, and rolls finished worker spend into the engagement budget.
 - **Autonomy levels & mandates** (`core/src/turboharness/autonomy.py`): L0–L3 ceilings. At L2/L3 an operator can sign time-, target-, playbook-, and budget-bounded mandates. The kill switch revokes all mandates immediately.
 - **Evidence-bound findings** (`core/src/turboharness/findings.py`): findings can only target discovered assets and must quote verbatim text verified against a completed step's raw output, validated against the embedded ATT&CK / OWASP WSTG / CWE taxonomy pack (`knowledge/`).
 - **Directory data & escalation paths** (`core/src/turboharness/directory.py`): ingests SharpHound zips (uploaded via the graph or collected via a governed collection plan), matches computer objects to scanned hosts, and computes read-only shortest paths on the **Paths** tab.
 - **Encrypted loot depot** (`core/src/turboharness/depot.py`): AES-256-GCM encrypted at rest with a key wrapped by the operator passphrase; unlocks on operator sign-in and locks on restart. Secret values never appear in logs.
 - **Tamper-evident audit log** (`core/src/turboharness/evidence/log.py`): append-only, hash-chained JSONL verified on the **Evidence** tab, with raw tool artifacts stored beside it.
 
-## Enforced Controls
+## Enforced controls
 
 | Control | Where |
 |---|---|
@@ -153,23 +258,27 @@ flowchart LR
 | Out-of-scope and excluded targets never run | `core` trims at plan creation, re-checks per step, `runner` checks independently |
 | No shell, no free-form flags | typed Pydantic request models on both `core` and `runner` |
 | Assistant isolated to MCP tools only | `assistant.py` launches Claude Code with `--tools ""`, `--allowedTools mcp__turboharness`, `--permission-mode dontAsk` |
+| Parallel workers stay inside their slice | per-worker bearer lease bound to addresses and a tool subset; tool-call, token, and time caps counted by the harness |
 | Tool traffic leaves via the locked adapter / VPN chain only | `nftables` default-drop installed by `gate`; `runner` lacks `NET_ADMIN` and verifies route before/after every job; fails closed |
 | Targets cannot reach `runner` or `core` | `runner` listens on the internal control network only |
-| Kill switch | denies all policy evaluations, revokes mandates, cancels plans, stops running tools and assistant turns |
+| Least-privilege containers | `assistant`, `gate`, and `runner` drop all capabilities; `gate` adds back only `NET_ADMIN`, `runner` only `NET_RAW` |
+| GUI and API are not exposed to the network | `compose.yaml` publishes `core` on `127.0.0.1:8787` only |
+| Kill switch | denies all policy evaluations, tears down live relay listeners, revokes mandates & worker leases, cancels plans, and stops running tools, murders, and assistant turns |
 | No invented findings | asset must be discovered; evidence quotes verified verbatim against raw tool output; operator confirms |
 | Secrets & API keys never logged or echoed | depot values encrypted with AES-256-GCM; provider API keys/tokens stored write-only in `th-assistant`; `evidence.jsonl` logs metadata only |
 | Target text cannot pose as instructions | untrusted hostnames/banners arrive inside per-response `<<data:ID>>` nonce markers |
 | Tamper-evident audit trail | hash-chained `evidence.jsonl`, verified in the **Evidence** tab |
 
-## Known Gaps
+## Known gaps
 
 - **Hostname targets for scans:** scans currently accept IPs and CIDRs (resolve-at-request-time hostname scans are planned).
-- **VPN edge cases:** OpenVPN is proven against lab servers (`lab/vpn/selftest.sh`) and WireGuard against Ludus (`lab/goad/`), while multi-hop WireGuard chains, SAML/browser VPNs, vendor clients (AnyConnect / GlobalProtect / Check Point), and in-tunnel DNS resolution are not built yet.
+- **VPN edge cases:** OpenVPN is proven against lab servers (`lab/vpn/selftest.sh`) and WireGuard against Ludus (`lab/goad/`), while multi-hop WireGuard chains, SAML/browser VPNs, vendor clients (AnyConnect / GlobalProtect / Check Point), and in-tunnel DNS resolution are not built yet. `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM; its egress fence is not finished, so it is lab-only (see its README).
 - **Pivoting:** reaching internal segments through a Windows jump host or vendor VPN VM is not built yet.
-- **Parallel scoped workers (`MURDER` mode):** running bounded parallel worker turns over `corvus.db` under shared mandate budgets is planned for Phase 3.
+- **Web application surface:** no recording HTTP proxy or browser automation; internal web apps are visible only as service banners.
 - **Assistant egress firewall:** the assistant container relies on `--tools ""` (no shell/web tools) rather than a dedicated container egress firewall.
-- **Image pinning:** base images are pinned by tag rather than digest.
+- **Image pinning:** most base images are pinned by tag rather than digest.
 - **Curated internal port list:** `top` uses nmap's default top 1000 ports (missing some internal ports like `6379`); `ports: all` covers them more slowly.
+- **No independent audit:** the enforcement described above is tested in this repository but has not been reviewed by a third party.
 
 ## Development
 
@@ -187,6 +296,8 @@ npm run dev                                             # GUI on :5173, proxies 
 npm run build                                           # tsc --noEmit && vite build
 ```
 
+CI (`.github/workflows/ci.yml`) runs the same backend tests, frontend tests, and frontend build on every push and pull request to `main`.
+
 ## Layout
 
 ```
@@ -195,10 +306,12 @@ gui/          React + TypeScript + React Flow web GUI (Vitest unit tests)
 engagements/  Seed engagement folders (demo/scope.yaml); runtime edits persist in th-engagements volume
 lab/          Optional lab configs (GOAD WireGuard example, two-hop OpenVPN self-test)
 operator/     Operator workspace copied into the assistant container (.mcp.json, CLAUDE.md, guard hook)
+vantage/      Experimental Hyper-V scripts for a VM that carries a vendor VPN client (lab-only)
+assets/       Logo and emblem
 compose.yaml  Docker Compose stack: core, gate, runner, assistant (+ optional --profile lab targets)
 ```
 
-## Creating a New Engagement
+## Creating a new engagement
 
 Create engagements directly in the GUI under the **Scope** tab (**+ New** → choose blank or a preset → set `kind: client` or `lab`, in-scope CIDRs/domains, exclusions, authorization metadata, and adapter or VPN profile → **Save & Activate**).
 

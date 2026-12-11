@@ -1,6 +1,7 @@
 """Capture smbclient.py's output for the commands tools/fileread.py builds, off impacket's SMB
 server, into tests/fixtures/smbclient_outputs.py. Run from the repository root once the throwaway
-server is up (th-smb-srv, 10.98.1.10: see GOAD_AUTONOMY.md, read_files)."""
+server is up: a throwaway impacket `smbserver.py` named th-smb-srv at 10.98.1.10, serving a
+share called `share` to the guest account. The command that starts it is not kept here."""
 import json
 import subprocess
 import sys

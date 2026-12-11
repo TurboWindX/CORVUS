@@ -180,26 +180,10 @@ def test_the_manifest_was_taken_from_the_versions_the_image_pins():
             f"{manifest['versions'].get(package)}: regenerate tests/tool_usage.json in the new image")
 
 
-# Tool modules that are written but not wired yet: a second agent builds them in new files and
-# hands the wiring over (who may edit which file is in TASKS_FOR_NEON.md). Each one is checked the
-# moment it lands in USES; until then this says it is known, and the handoff has to name it.
-PENDING_WIRING = {}   # nxc_reads is wired now: remove a module from here when you wire it
-HANDOFF = TOOLS.parent.parent.parent.parent / "NEON_NOTES" / "HANDOFF.md"
-
-
 def test_every_tool_module_is_accounted_for():
-    """A new tool module that nobody added to USES would not be checked at all."""
+    """A new tool module that nobody added to USES would not be checked at all. There is no
+    allowance for a module that is written but not wired: wire it and add it in the same change.
+    (There used to be one, pinned to a handoff note that lived outside the published tree.)"""
     unchecked = sorted(p.stem for p in TOOLS.glob("*.py")
                        if p.stem not in USES and p.stem not in ("__init__", "relay", "tickets", "ticketlogin"))  # tickets, ticketlogin: no command of their own
-    unchecked = [name for name in unchecked if name not in PENDING_WIRING]
     assert not unchecked, f"tool modules with no usage check: {unchecked}"
-    stale = [name for name in PENDING_WIRING if name in USES or not (TOOLS / f"{name}.py").is_file()]
-    assert not stale, f"entries to remove from PENDING_WIRING: {stale}"
-
-
-def test_a_pending_module_is_named_in_the_handoff_that_will_wire_it():
-    """The allowance is only honest while the handoff that says how to wire the module exists and
-    names it."""
-    for name, where in PENDING_WIRING.items():
-        note = HANDOFF.read_text(encoding="utf-8", errors="replace")
-        assert name in note, f"{name} is unwired and {where} does not mention it"

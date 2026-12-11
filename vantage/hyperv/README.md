@@ -3,7 +3,7 @@
 For client VPNs that exist only as a Windows program with a window (Check Point,
 GlobalProtect, AnyConnect...). The client lives in a Hyper-V VM, never on the
 host, and so does the whole harness: compose stack, browser, Burp, assistant
-(BRAINSTORM.md section 27). Tools leave through the VPN client's adapter.
+(decided 2026-12-04). Tools leave through the VPN client's adapter.
 
 ```
 host (hypervisor only) --(th-pivot 10.213.90.0/24, SSH, management only)--> VM
@@ -24,8 +24,8 @@ VM: harness in WSL 2 / Docker --> Windows --> VPN adapter --> client network
    `.\Send-GuestFiles.ps1` (copies the two guest scripts and the public half of the
    harness key into `C:\th`). Then in the VM, PowerShell as administrator, the
    command it prints.
-5. Shut down. To run the whole harness inside the VM (decided 2026-12-04, see
-   BRAINSTORM.md section 27): host, as administrator, `.\Set-VmForHarness.ps1`
+5. Shut down. To run the whole harness inside the VM (decided 2026-12-04):
+   host, as administrator, `.\Set-VmForHarness.ps1`
    (virtualization exposed, 10 GB fixed memory, a second disk for data).
    Then `Checkpoint-VM th-vpn-vm -SnapshotName clean`.
 6. Install the VPN client, connect once, note the gateway address and the name of
@@ -52,5 +52,6 @@ data should be stored in the VM.
   own firewall may switch it off; the script refuses in that case.
 - The harness runs in the VM (steps in `guest/`), but the fence for its traffic is not
   built: Windows Firewall can block container traffic, yet cannot tie it to one adapter
-  (measured; BRAINSTORM.md section 27). Until that is solved and tested with a VPN adapter
+  (measured 2026-12-04 with `Test-FirewallOnContainers.ps1`: an allow rule tied to an
+  adapter lets Windows' own traffic out, and not container traffic). Until that is solved and tested with a VPN adapter
   present: lab targets only from the VM.

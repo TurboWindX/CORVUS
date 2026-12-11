@@ -391,8 +391,8 @@ def main(work: Path) -> int:
     # job's workspace, and starts the real psexec.py with -k -no-pass and the KDC given by address.
     # No KDC is here to accept the ticket and the host's SMB is closed, so what this proves is the
     # chain (depot -> workspace -> KRB5CCNAME -> the tool's command line): by the tool failing on
-    # the connection, not on a cache it cannot find. Whether psexec authenticates with it is for
-    # the lab (GOAD_AUTONOMY.md, section 6).
+    # the connection, not on a cache it cannot find. Whether psexec authenticates with it can only
+    # be told on a real domain controller.
     forged_ticket = next(i for i in api("GET", "/api/loot?kind=ticket", token=token)[1]["items"]
                          if i["account"] == "administrator")
     code, ticket_plan = api("POST", "/api/remote_exec", {

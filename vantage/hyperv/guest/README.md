@@ -40,8 +40,9 @@ unprivileged account `thoperator`).
 In the VM the GUI is at http://127.0.0.1:8787. First run: the one-time setup token is in
 `wsl -d Ubuntu-24.04 -u root -- docker compose -f /opt/turboharness/compose.yaml logs core`.
 
-`Test-FirewallOnContainers.ps1` is the measurement behind the egress notes in
-BRAINSTORM.md section 27 (it arms a timed undo before it changes anything).
+`Test-FirewallOnContainers.ps1` is the measurement behind the egress lock's limit: Windows
+Firewall blocks container traffic, but an allow rule tied to an adapter does not let it out
+(it arms a timed undo before it changes anything).
 
 ## Check Point Mobile Access Portal Agent (2026-12-04)
 
