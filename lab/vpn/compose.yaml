@@ -1,0 +1,118 @@
+# VPN chain lab. Proves the egress lock with two VPNs in a row:
+#
+#   gate/runner --(uplink)--> "work" VPN --(transit)--> "client" VPN --> inside-web
+#
+# The gate may send to the work VPN server over the uplink and nothing else; through
+# the work tunnel only to the client VPN server; tools only through the client tunnel.
+#
+#   python lab/vpn/make.py
+#   docker compose -f lab/vpn/compose.yaml up --build -d
+#   sh lab/vpn/selftest.sh
+#
+# GUI of this lab: http://127.0.0.1:8789 (Network tab shows the chain).
+
+name: th-vpnlab
+
+x-tools: &tools
+  image: th-vpnlab-tools
+  build: { context: ../.., dockerfile: core/Dockerfile, target: runner }
+
+x-server: &server
+  <<: *tools
+  volumes: [".:/lab:ro"]
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun"]
+  sysctls: { net.ipv4.ip_forward: "1" }
+
+services:
+  core:
+    build: { context: ../.., dockerfile: core/Dockerfile, target: core }
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_RUNNER_URL: http://10.214.250.3:8790
+      TH_CONTROL_NET: 10.214.250.0/29
+    volumes: ["./generated/engagement:/engagement:ro", "data:/data"]
+    ports: ["127.0.0.1:8789:8787"]
+    networks:
+      edge: {}
+      control: { ipv4_address: 10.214.250.2 }
+    depends_on: [runner]
+
+  gate:
+    <<: *tools
+    command: ["python", "-m", "turboharness", "gate"]
+    environment: { TH_ENGAGEMENT_DIR: /engagement, TH_CONTROL_NET: 10.214.250.0/29 }
+    volumes: ["./generated/engagement:/engagement:ro"]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun"]
+    networks:
+      control: { ipv4_address: 10.214.250.3 }
+      uplink: { ipv4_address: 10.214.1.2 }
+    healthcheck:
+      test: ["CMD", "python", "-m", "turboharness", "gate-check"]
+      interval: 3s
+      timeout: 4s
+      retries: 5
+      start_period: 10s
+
+  runner:
+    <<: *tools
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_RUNNER_BIND: 10.214.250.3
+      TH_EGRESS_GATE: http://127.0.0.1:8791
+    volumes: ["./generated/engagement:/engagement:ro", ".:/lab:ro"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    network_mode: service:gate
+    depends_on:
+      gate: { condition: service_healthy, restart: true }
+
+  vpn-work:
+    <<: *server
+    command: ["sh", "/lab/server.sh", "work", "10.214.101.0/24"]
+    networks:
+      uplink: { ipv4_address: 10.214.1.10 }
+      transit: { ipv4_address: 10.214.2.10 }
+
+  vpn-client:
+    <<: *server
+    command: ["sh", "/lab/server.sh", "client", "10.214.102.0/24"]
+    networks:
+      transit: { ipv4_address: 10.214.2.20 }
+      inside: { ipv4_address: 10.214.3.20 }
+
+  # The target, reachable only through both VPNs.
+  inside-web:
+    image: nginx:1.27-alpine
+    networks: { inside: { ipv4_address: 10.214.3.10 } }
+
+  # Things the runner must never reach: a host next to it on the uplink, and a host
+  # one hop short (behind the work VPN, not the client's).
+  witness-uplink:
+    image: nginx:1.27-alpine
+    networks: { uplink: { ipv4_address: 10.214.1.50 } }
+
+  witness-transit:
+    image: nginx:1.27-alpine
+    networks: { transit: { ipv4_address: 10.214.2.50 } }
+
+volumes:
+  data: {}
+
+networks:
+  edge: {}
+  control:
+    internal: true
+    ipam: { config: [{ subnet: 10.214.250.0/29 }] }
+  # Stand-in for the internet side. A normal bridge on purpose: it gives the runner's
+  # namespace a default route, which is the leak the lock has to stop.
+  uplink:
+    ipam: { config: [{ subnet: 10.214.1.0/24 }] }
+  transit:
+    internal: true
+    ipam: { config: [{ subnet: 10.214.2.0/24 }] }
+  inside:
+    internal: true
+    ipam: { config: [{ subnet: 10.214.3.0/24 }] }

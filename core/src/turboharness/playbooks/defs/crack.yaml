@@ -1,0 +1,47 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# Password cracking (MITRE ATT&CK T1110.002): recover the passwords of hashes already in the depot,
+# with hashcat and a wordlist (rockyou). It sends nothing to any target, and it has no time limit:
+# the plan ends when every hash is cracked or the wordlist is exhausted, or when the operator stops
+# it. Each password is stored in the depot the moment it is found, so nothing is lost by stopping.
+# The plan still has a policy target -- where the hashes came from -- so scope and autonomy govern
+# it like every other acting plan. action_class is intrusive: a credential attack.
+id: crack
+title: Crack hashes
+description: >
+  Recover the passwords of hashes already in the depot with hashcat and rockyou, storing each
+  password as soon as it is found. Sends nothing to any target, and has no time limit: stop the
+  plan when you have what you need. Intrusive; operator-initiated or covered by a mandate.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool. The tool's own
+# description stays an interface contract (tests/test_mcp_contract.py).
+tradecraft:
+  when: >
+    The depot holds hashes nothing can log in with yet. After recon_asrep or kerberoast (roastable
+    tickets), after a dump (secretsdump, lsass, dcsync, a relay), or whenever an unattended run
+    has nothing else to do: a password that turns up here opens a route escalation_paths could
+    not take before. The plain wordlist cracks what most labs, and most engagements, start with;
+    the Kerberos hashes are the slow ones.
+  prerequisites:
+    - "An uncracked hash in the depot of a type hashcat has a mode for (loot_list, kind=hash)."
+    - "The hashes record where they were found (found_on), or target is passed: the address they came from. It is the plan's policy target."
+    - "No foothold, no credential and no egress lock are needed: nothing is sent anywhere."
+  selection:
+    - "Left alone, it takes every uncracked hash. kinds=['nt'] or explicit loot_ids narrow it."
+    - "No rule set first. One multiplies the candidates by its number of rules (best64: 64; dive: about 99,000), so the run takes that many times as long."
+    - "Machine-account hashes are left out (no wordlist holds them); the Cracking tab can ask for them."
+  chain:
+    - "Each password lands in the depot as it is found, linked to every account that had the hash (the hash's cracked_as, the password's cracked_from). Use it as credential_id while the run is still going."
+    - "plan_status says how many are recovered. The operator's view is the Cracking tab."
+    - "Ended with hashes left: the wordlist does not hold them. Try a rule set once, then take another path and say so."
+  cautions:
+    - "There is no time limit on purpose. Stop the plan when what it found is enough; nothing found is lost by stopping."
+    - "It uses the runner's whole processor while it runs, and one crack plan runs at a time."
+    - "A run that ends with the wordlist exhausted is a normal end, not a failure."
+    - "The hashes are revealed to the runner only when the plan runs, from files in the job's workspace; neither they nor the passwords are on any command line, plan or log."
+steps:
+  - id: crack
+    title: Crack hashes with hashcat
+    tool: crack
+    targets_from: plan.targets

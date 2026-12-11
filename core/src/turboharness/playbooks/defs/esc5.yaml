@@ -1,0 +1,49 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# ESC5, the golden certificate (MITRE ATT&CK T1649, in service of T1558 and T1134): with a login
+# that is administrator on the host a certificate authority runs on, `certipy ca -backup` takes the
+# CA's certificate and private key, `certipy req` takes a certificate of the login's own, and
+# `certipy forge` writes a certificate for any account of the domain with no request to the CA. All
+# of it is certipy 5.1.0, read off the installed commands (ca.py, forge.py).
+#
+# The backup is CODE EXECUTION on the CA host: certipy creates a service there, starts it to run
+# certutil, reads the file back over the administrative share, starts the service again to remove
+# what it wrote, and deletes the service. The host is the plan's policy target; the domain
+# controller is a second one. The login is a depot credential, revealed only at run time. The two
+# certificates reach the depot and nothing else. No target text reaches the evidence log.
+id: esc5
+title: ESC5, the golden certificate (certipy ca -backup, req, forge)
+description: >
+  Take a certificate authority's certificate and private key from its host, with a login that is
+  administrator there, and forge a certificate for one account. Both go to the depot. Intrusive:
+  a service is created and run on the CA host. Operator-initiated or covered by a mandate.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When the depot holds a login that is administrator on the host a certificate authority runs on
+    (adcs_find names the CA and its host; escalation_paths or a secretsdump says where the account
+    is administrator), and the domain is not taken yet. It works whatever the templates allow, and
+    it keeps working after the engagement: say so in the report.
+  prerequisites:
+    - "A held login (a depot loot id: password, NT hash, AES key or a ticket) that is LOCAL ADMINISTRATOR on the CA host: the backup needs the service control manager and an administrative share there."
+    - "ca: the authority's name, ca_host: its address (the policy target), dc_ip: the domain controller's address (in scope too)."
+    - "upn: the account the certificate is for, as user@domain of that domain."
+  selection:
+    - "template User (the default): the login takes a certificate of its own on that template first, and the forged certificate is made from it. A domain controller of the last years refuses a forged certificate over PKINIT without it (KDC_ERR_CLIENT_NOT_TRUSTED)."
+    - "template '' (an empty string): forge from the CA's certificate alone."
+  chain:
+    - "Done: two certificates are in the depot (loot_list, kind certificate). cert_auth on the one for upn gives that account's NT hash and a ticket-granting ticket: propose it, then dcsync, secretsdump or escalation_paths with what it gives, then objective_status."
+    - "The other item is the CA's key (its account reads '<CA> (CA key)'). It is not a login and cert_auth does not use it: propose it as a finding (finding_propose). Any account can be given a certificate while that key is valid."
+    - "The CA key lets more be forged without touching the host again: say so, and do not re-run this plan for another account unless the operator asks."
+  cautions:
+    - "The backup runs code on the CA host as a service named Certipy: it is created, started twice and deleted, and files are written and removed under C:\\Windows\\Tasks. One run, never a loop."
+    - "The plan says whether the tool's own clean-up was seen to finish. When it says it was not, its note says what to remove by hand on the host: tell the operator, and do not assume it is clean."
+    - "Taking a CA's key is the loudest thing ADCS allows: event logs on the CA host record the service and the backup. Name that in the finding."
+    - "None of this has been compared with a real certificate authority's output: a refusal is reported as it came, do not guess past it."
+steps:
+  - id: esc5
+    title: Golden certificate (certipy ca -backup | req | forge)
+    tool: certipy
+    targets_from: plan.targets

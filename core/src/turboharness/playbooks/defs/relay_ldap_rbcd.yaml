@@ -1,0 +1,40 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:ldap_rbcd" is a LOADABLE playbook that an
+# autonomy mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:ldap_rbcd"
+title: "Relay -> LDAP: RBCD (AD write)"
+description: >
+  Relay a coerced auth to LDAP and write resource-based constrained delegation. Modifies AD.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When a computer can be coerced and nothing is held on it yet. A computer may write its own
+    delegation attribute, so relaying its authentication to a domain controller writes on that
+    computer's account a resource-based delegation that lets an account of ours act on it as any
+    user. Afterwards delegation constrained gives a service ticket for the coerced host.
+  prerequisites:
+    - "The relay target is a domain controller's address (the write goes over LDAPS, port 636), in scope. It is the gated target of `relay_start`."
+    - "The victim is the computer to take over: its address, in scope, because its machine account is what gets relayed. And a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`."
+    - "One of two things. For `escalate_user`: an account of ours that Kerberos accepts as a service, in practice a computer account whose password is in the depot (addcomputer add makes one). For `add_computer`: a domain whose machine account quota lets the relayed computer create one (ldap_enum maq says)."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach."
+    - "Approvals: the listener, then each coercion, are separate intrusive acts. Each waits for the operator unless a mandate covers it (`autonomy_status`)."
+  selection:
+    - "`scenario` is `ldap_rbcd`. Exactly one of `escalate_user` and `add_computer` is given: both at once, or neither, is refused."
+    - "`escalate_user` names the account of ours that the coerced computer will trust: a computer account we hold. Nothing is created in the domain beyond the delegation itself."
+    - "`add_computer` names a computer account the relay creates first, when no machine account is held. Its generated password goes to the depot as that account's login, and the account stays in the domain."
+    - "The delegation is written on the victim's own computer object, because that is the account that was relayed. The host a ticket is for later is the coerced victim, not the relay target."
+    - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
+    - "template, shadow_target, command and query are refused here."
+  chain:
+    - "`relay_stop` collects: with `add_computer`, the new account's password lands in the depot as a password item (loot_list, search the name). The session's changes record the delegation, who may now act on which computer, with a revert hint."
+    - "Then `delegation` with operation constrained, logged in as the trusted account (the one named in `escalate_user`, or the one `add_computer` created): `impersonate` an account that is local administrator on the victim, `spn` cifs/ followed by the victim's name. The ticket lands in the depot, for `remote_exec` or `secretsdump` by ticket_id."
+    - "Close it with `delegation` operation rbcd_remove: `delegate_from` the trusted account, `delegate_to` the victim, logged in as an account with write rights on the victim's attribute. With `add_computer`, the created account comes out with `addcomputer` operation delete."
+  cautions:
+    - "The write is not reverted in the run. The delegation stays in the directory after `relay_stop`, and the session's change stays open (reverted false) until it is taken off. Tell the operator at once, quoting the revert hint."
+    - "`add_computer` leaves a computer account in the domain as well. It shows in a fresh collection; say so in the report."
+    - "With `add_computer` the account is created by the relayed machine account, so the delete needs a login allowed to delete it, not the one that created it."
+    - "The listener relays over LDAPS and strips nothing from the authentication. The reference notes that an authentication coerced over SMB usually needs its message integrity check removed before it will relay to LDAP(S); without that, expect a refusal where the reference says it is needed. Report it, do not retry."
+    - "LDAP signing or channel binding required on the domain controller also blocks it. The harness checks neither, and a relay that never lands is reported as no loot, without the reason."
+    - "A listener is a live foothold: call `relay_stop` when done, and `list_relays` when it is unclear whether one is up. Every `relay_coerce` logs in to the victim and makes it authenticate toward the listener. Drive the listener with `relay_coerce` only: `coerce` is a plan of its own, and what it fires is not recorded on the relay session. Nothing here has been run against a real domain controller."
+steps: []

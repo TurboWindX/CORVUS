@@ -1,0 +1,1274 @@
+"""The assistant: unmodified Claude Code, run headless in its own container, for the GUI's chat panel.
+
+Why its own container
+- The core holds the approval API in-process and the depot keys in memory.  The
+  assistant is another process on another filesystem, reached over HTTP only, so
+  what it can do to the harness is exactly what the MCP endpoint offers.
+- It needs a way out to Anthropic.  The runner must have none but the egress adapter.
+
+How
+- This service sits next to the `claude` binary.  The core hands it the operator's
+  message (POST /turn); it starts `claude -p` with stream-json output in the
+  operator workspace and keeps what comes back, reduced to what the GUI shows, as
+  a numbered list of events.  The GUI asks for "everything after number N".
+- Claude Code gets none of its built-in tools (`--tools ""`): no shell, no file
+  writes, no web fetch.  It has the harness MCP tools and nothing else, so the
+  only place engagement data can go from here is the model.
+- One conversation per engagement.  Its session id is kept on disk next to Claude
+  Code's own session files, so the conversation survives a restart.
+- The MCP endpoint answers to its loopback name only, so this service carries a
+  loopback port to the core (plain TCP relay) and the workspace's .mcp.json is
+  used unchanged.
+- Sign-in is the operator's: `claude` once, by hand, in this container.  No API
+  key: ANTHROPIC_API_KEY never reaches the child process.
+- Model choice is the operator's too (GET/POST /model).  The default provider,
+  `anthropic`, runs on that sign-in and sends engagement data only to Anthropic.
+  Other providers (Bedrock, GLM, OpenRouter, a custom Anthropic-compatible
+  endpoint) are THIRD PARTIES: the conversation leaves Anthropic, so they are
+  offered only when this container has TH_ASSISTANT_ALLOW_THIRD_PARTY=1 and the
+  provider's own endpoint/token env set.  See the Provider table below.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import dataclasses
+import json
+import os
+import re
+import shutil
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+import httpx
+from pydantic import BaseModel, Field
+
+MCP_SERVER = "turboharness"
+TOOL_PREFIX = f"mcp__{MCP_SERVER}__"
+KEEP_EVENTS = 4000  # in memory and offered to the GUI; the file on disk keeps everything
+MAX_TEXT = 20000  # characters of one text block or tool answer kept in an event
+LINE_LIMIT = 32 * 1024 * 1024  # one stream-json line can carry a whole tool answer
+PARTIAL_LIMIT = 200_000  # characters of an answer in progress kept for the console
+
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,200}$")  # alias, full id, or a Bedrock ARN
+_URL_RE = re.compile(r"^https?://[^\s\x00-\x1f]{1,480}$")
+_REGION_RE = re.compile(r"^[a-z0-9-]{2,40}$")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_OAUTH_URL_RE = re.compile(r"https://(?:claude\.ai|console\.anthropic\.com|platform\.claude\.com)/[^\s\"'<>]+")
+OAUTH_TTL_S = 600.0
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text).replace("\r", "")
+
+
+class ClaudeOAuthFlow:
+    """Drives `claude auth login --claudeai` in a headless PTY so the operator can sign in
+    from the browser without opening a terminal."""
+
+    def __init__(self, brain: Brain) -> None:
+        self.brain = brain
+        self.state: Literal["idle", "starting", "awaiting_code", "completing", "done", "error"] = "idle"
+        self.url: str | None = None
+        self.error: str = ""
+        self._proc: asyncio.subprocess.Process | None = None
+        self._master_fd: int | None = None
+        self._reader: asyncio.Task | None = None
+        self._started_at: float = 0.0
+        self._buf: str = ""
+
+    def status(self) -> dict:
+        if self._started_at and self.state in ("starting", "awaiting_code") and (time.monotonic() - self._started_at > OAUTH_TTL_S):
+            self._close_sync()
+            self.state = "error"
+            self.error = "Sign-in session timed out after 10 minutes. Click Sign in to start again."
+        signed_in = self.brain._claude_oauth_signed_in()
+        if signed_in and self.state in ("starting", "awaiting_code", "completing"):
+            self.state = "done"
+            self.url = None
+            self.error = ""
+        return {
+            "state": self.state,
+            "url": self.url,
+            "error": self.error,
+            "signed_in": signed_in,
+        }
+
+    def _close_sync(self) -> None:
+        proc, fd = self._proc, self._master_fd
+        self._proc, self._master_fd = None, None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.terminate()
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    async def cancel(self) -> dict:
+        task = self._reader
+        self._reader = None
+        self._close_sync()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self.state = "idle"
+        self.url = None
+        self.error = ""
+        self._buf = ""
+        self._started_at = 0.0
+        return self.status()
+
+    def _login_env(self) -> dict[str, str]:
+        drop = (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "AWS_BEARER_TOKEN_BEDROCK",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env["BROWSER"] = "false"
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        env.setdefault("DISABLE_AUTOUPDATER", "1")
+        return env
+
+    async def start(self) -> dict:
+        await self.cancel()
+        try:
+            import fcntl
+            import pty
+            import select
+            import struct
+            import termios
+        except ImportError:
+            self.state = "error"
+            self.error = "Browser-driven Claude sign-in requires the Linux assistant container (PTY unavailable on this OS)."
+            return self.status()
+
+        master_fd, slave_fd = pty.openpty()
+        with contextlib.suppress(OSError):
+            # Wide terminal (500 cols) so the OAuth URL is never wrapped across lines.
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 500, 0, 0))
+
+        self.state = "starting"
+        self.url = None
+        self.error = ""
+        self._buf = ""
+        self._started_at = time.monotonic()
+        self._master_fd = master_fd
+
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                self.brain.claude, "auth", "login", "--claudeai",
+                cwd=self.brain.workspace,
+                env=self._login_env(),
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            os.close(slave_fd)
+            self._close_sync()
+            self.state = "error"
+            self.error = f"Could not start Claude Code login: {exc}"
+            return self.status()
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(slave_fd)
+
+        def read_chunk(fd: int) -> bytes | None:
+            try:
+                r, _, _ = select.select([fd], [], [], 0.25)
+                if not r:
+                    return b""
+                return os.read(fd, 4096)
+            except OSError:
+                return None
+
+        async def pump() -> None:
+            try:
+                while self._master_fd is not None:
+                    fd = self._master_fd
+                    chunk = await asyncio.to_thread(read_chunk, fd)
+                    if chunk is None:
+                        break
+                    if chunk:
+                        self._buf = (self._buf + _strip_ansi(chunk.decode("utf-8", errors="replace")))[-12000:]
+                        if not self.url:
+                            m = _OAUTH_URL_RE.search(self._buf)
+                            if m:
+                                self.url = m.group(0).rstrip(".,);")
+                                if self.state == "starting":
+                                    self.state = "awaiting_code"
+                    if self._proc is not None and self._proc.returncode is not None:
+                        break
+                proc = self._proc
+                if proc is not None:
+                    code = await proc.wait()
+                    if code == 0 or self.brain._claude_oauth_signed_in():
+                        self.state = "done"
+                        self.url = None
+                        self.error = ""
+                    elif self.state not in ("idle", "done"):
+                        tail = [ln.strip() for ln in self._buf.splitlines() if ln.strip() and "https://" not in ln]
+                        self.state = "error"
+                        self.error = (tail[-1][:300] if tail else f"Claude Code login exited with code {code}")
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._close_sync()
+
+        self._reader = asyncio.get_running_loop().create_task(pump())
+        # Wait briefly so the initial response already carries the OAuth URL.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and self.state == "starting":
+            await asyncio.sleep(0.1)
+        if self.state == "starting":
+            self.error = "Still waiting for Claude Code to print the sign-in link…"
+        return self.status()
+
+    async def submit_code(self, code: str) -> dict:
+        cleaned = code.strip()
+        if not cleaned or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+            raise ModelError("authorization code must be non-empty plain text")
+        if self._master_fd is None or self._proc is None or self._proc.returncode is not None:
+            raise ModelError("no active sign-in session; click Sign in with Claude first")
+        self.state = "completing"
+        self.error = ""
+        try:
+            os.write(self._master_fd, (cleaned + "\r\n").encode("utf-8"))
+        except OSError as exc:
+            self.state = "error"
+            self.error = f"Could not send code to login session: {exc}"
+            return self.status()
+
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and self.state == "completing":
+            if self.brain._claude_oauth_signed_in():
+                self.state = "done"
+                self.url = None
+                break
+            await asyncio.sleep(0.15)
+        if self.state == "completing":
+            self.state = "awaiting_code"
+            self.error = "Still waiting for confirmation — check that you pasted the complete code, or retry."
+        return self.status()
+
+    async def logout(self) -> dict:
+        await self.cancel()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.brain.claude, "auth", "logout",
+                cwd=self.brain.workspace,
+                env=self._login_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), 15)
+        except (OSError, asyncio.TimeoutError):
+            pass
+        home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        with contextlib.suppress(OSError):
+            (home / ".credentials.json").unlink()
+        self.state = "idle"
+        self.url = None
+        self.error = ""
+        return self.status()
+
+
+@dataclasses.dataclass(frozen=True)
+class Provider:
+    """Where the Claude Code child sends the conversation.
+
+    The default, `anthropic`, is the operator's own sign-in: no API key reaches
+    the child and engagement data goes only to Anthropic. Local providers
+    (`ollama`, `lmstudio`) keep data on the operator's machine/LAN. External
+    third-party providers (`glm`, `gemini`, `bedrock`, `openrouter`, `custom`)
+    send engagement data outside Anthropic, so they are gated behind an explicit
+    operator opt-in (either `TH_ASSISTANT_ALLOW_THIRD_PARTY=1` or toggled in the
+    Assistant tab and recorded in the evidence log).
+    """
+
+    name: str
+    label: str
+    third_party: bool
+    category: Literal["subscription", "api", "local"] = "api"
+    local: bool = False
+    suggested: tuple[str, ...] = ()
+    base_url_env: str = ""  # operator env holding the API base URL
+    token_env: str = ""  # operator env whose value becomes ANTHROPIC_AUTH_TOKEN (or ANTHROPIC_API_KEY)
+    default_base_url: str = ""  # pre-filled suggestion in the GUI (never auto-used without opt-in/save)
+    default_token: str = ""  # placeholder auth token for local servers like Ollama/LM Studio
+    use_api_key: bool = False  # send token as ANTHROPIC_API_KEY (for direct Anthropic API mode)
+    use_bedrock: bool = False  # set CLAUDE_CODE_USE_BEDROCK=1; auth via AWS env or saved bearer/keys
+    needs_model: bool = True  # whether an explicit model id is required
+    note: str = ""  # short operator-facing guidance shown in the Assistant tab
+
+
+PROVIDERS: dict[str, Provider] = {
+    "anthropic": Provider(
+        "anthropic",
+        "Claude (Subscription)",
+        third_party=False,
+        category="subscription",
+        suggested=("opus", "sonnet", "haiku"),
+        needs_model=False,
+        note="Uses your Claude Code subscription OAuth login. Engagement data stays within Anthropic.",
+    ),
+    "glm": Provider(
+        "glm",
+        "Z.ai GLM (Coding Plan)",
+        third_party=True,
+        category="subscription",
+        suggested=("glm-4.7", "glm-4.6", "glm-4.5-air"),
+        base_url_env="TH_ASSISTANT_GLM_BASE_URL",
+        token_env="TH_ASSISTANT_GLM_TOKEN",
+        default_base_url="https://api.z.ai/api/anthropic",
+        note="Works with your Z.ai GLM subscription API key via Z.ai's Anthropic-compatible endpoint.",
+    ),
+    "gemini": Provider(
+        "gemini",
+        "Google Gemini (via Bridge / Proxy)",
+        third_party=True,
+        category="subscription",
+        suggested=("gemini-2.5-pro", "gemini-2.5-flash"),
+        base_url_env="TH_ASSISTANT_GEMINI_BASE_URL",
+        token_env="TH_ASSISTANT_GEMINI_TOKEN",
+        note="Claude Code speaks the Anthropic Messages API: point this at a local LiteLLM / Gemini-to-Anthropic bridge (or use OpenRouter below). Native direct Gemini login is planned for Phase 2.",
+    ),
+    "anthropic_api": Provider(
+        "anthropic_api",
+        "Claude (Anthropic API)",
+        third_party=False,
+        category="api",
+        suggested=("opus", "sonnet", "haiku"),
+        token_env="TH_ASSISTANT_ANTHROPIC_API_KEY",
+        default_base_url="https://api.anthropic.com",
+        use_api_key=True,
+        needs_model=False,
+        note="Direct Anthropic API billing via an sk-ant-... key instead of a subscription login.",
+    ),
+    "bedrock": Provider(
+        "bedrock",
+        "AWS Bedrock",
+        third_party=True,
+        category="api",
+        use_bedrock=True,
+        suggested=("us.anthropic.claude-sonnet-4-6-v1:0", "us.anthropic.claude-opus-4-6-v1:0"),
+        note="Routes Claude Code through AWS Bedrock using a Bedrock API bearer token or AWS credentials.",
+    ),
+    "openrouter": Provider(
+        "openrouter",
+        "OpenRouter",
+        third_party=True,
+        category="api",
+        suggested=("anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "z-ai/glm-4.7"),
+        base_url_env="TH_ASSISTANT_OPENROUTER_BASE_URL",
+        token_env="TH_ASSISTANT_OPENROUTER_TOKEN",
+        default_base_url="https://openrouter.ai/api",
+        note="Single API key for Claude, Gemini, GLM, and other models via OpenRouter's Anthropic-compatible endpoint.",
+    ),
+    "ollama": Provider(
+        "ollama",
+        "Ollama (Local)",
+        third_party=False,
+        category="local",
+        local=True,
+        suggested=("qwen3-coder", "qwen2.5-coder:32b", "llama3.3", "deepseek-r1:32b"),
+        base_url_env="TH_ASSISTANT_OLLAMA_BASE_URL",
+        token_env="TH_ASSISTANT_OLLAMA_TOKEN",
+        default_base_url="http://host.docker.internal:11434",
+        default_token="ollama",
+        note="Connects to Ollama (>= 0.14 Anthropic API support) on your host machine. Engagement data stays local.",
+    ),
+    "lmstudio": Provider(
+        "lmstudio",
+        "LM Studio (Local)",
+        third_party=False,
+        category="local",
+        local=True,
+        suggested=(),
+        base_url_env="TH_ASSISTANT_LMSTUDIO_BASE_URL",
+        token_env="TH_ASSISTANT_LMSTUDIO_TOKEN",
+        default_base_url="http://host.docker.internal:1234",
+        default_token="lmstudio",
+        note="Connects to LM Studio's local Anthropic-compatible server on your host machine. Engagement data stays local.",
+    ),
+    "custom": Provider(
+        "custom",
+        "Custom Anthropic-compatible",
+        third_party=True,
+        category="local",
+        suggested=(),
+        base_url_env="TH_ASSISTANT_CUSTOM_BASE_URL",
+        token_env="TH_ASSISTANT_CUSTOM_TOKEN",
+        note="Any self-hosted or gateway endpoint speaking the Anthropic Messages API (LiteLLM, vLLM, corporate proxy).",
+    ),
+}
+
+
+class ModelError(ValueError):
+    pass
+
+
+def _clip(text: str, limit: int = MAX_TEXT) -> str:
+    return text if len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more characters not shown)"
+
+
+def _plain(content) -> str:
+    """Text of a tool answer, whatever shape Claude Code reports it in."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+            elif isinstance(block, dict):
+                parts.append(f"[{block.get('type', 'data')}]")
+        return "\n".join(parts)
+    return "" if content is None else json.dumps(content, ensure_ascii=False)
+
+
+def reduce(line: dict) -> list[dict]:
+    """One stream-json line from `claude -p` -> the events the GUI shows (often none)."""
+    kind = line.get("type")
+    events: list[dict] = []
+    if kind == "assistant":
+        for block in (line.get("message") or {}).get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and str(block.get("text", "")).strip():
+                events.append({"kind": "text", "text": _clip(str(block["text"]))})
+            elif block.get("type") == "tool_use":
+                name = str(block.get("name", ""))
+                events.append({
+                    "kind": "tool",
+                    "id": str(block.get("id", "")),
+                    "name": name.removeprefix(TOOL_PREFIX),
+                    "harness": name.startswith(TOOL_PREFIX),
+                    "input": _clip(json.dumps(block.get("input") or {}, ensure_ascii=False), 4000),
+                })
+    elif kind == "user":
+        content = (line.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                events.append({
+                    "kind": "tool_result",
+                    "id": str(block.get("tool_use_id", "")),
+                    "ok": not block.get("is_error"),
+                    "text": _clip(_plain(block.get("content"))),
+                })
+    elif kind == "result":
+        failed = bool(line.get("is_error")) or str(line.get("subtype", "success")) != "success"
+        errors = line.get("errors")  # the error subtypes carry a list instead of a result text
+        why = line.get("result") or ("; ".join(map(str, errors)) if isinstance(errors, list) else "") or line.get("subtype")
+        denied = line.get("permission_denials")
+        if isinstance(denied, list) and denied:
+            names = sorted({str(d.get("tool_name", "?")) for d in denied if isinstance(d, dict)})
+            events.append({"kind": "notice", "text": f"Refused, not a harness tool: {', '.join(names)}."})
+        events.append({
+            "kind": "done",
+            "ok": not failed,
+            "error": _clip(str(why or "the turn failed"), 2000) if failed else "",
+            "turns": line.get("num_turns"),
+            "duration_ms": line.get("duration_ms"),
+            "cost_usd": line.get("total_cost_usd"),
+        })
+    elif kind == "system" and line.get("subtype") == "init":
+        servers = line.get("mcp_servers") or []
+        down = [str(s.get("name")) for s in servers if isinstance(s, dict) and s.get("status") not in ("connected", None)]
+        if down:
+            events.append({"kind": "notice", "text": f"MCP server not connected: {', '.join(down)}. The assistant has no harness tools this turn."})
+    return events
+
+
+class Brain:
+    """Runs one `claude -p` at a time and keeps the conversation's events."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        state_dir: Path,
+        claude: str = "claude",
+        extra_args: tuple[str, ...] = (),
+        allow_third_party: bool | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.state_dir = state_dir
+        self.claude = claude
+        self.extra_args = extra_args
+        state_dir.mkdir(parents=True, exist_ok=True)
+        self._session_file = state_dir / "session"
+        self._model_file = state_dir / "model.json"
+        self._config_file = state_dir / "config.json"
+        self._creds_file = state_dir / "providers.json"
+        self._log = state_dir / "transcript.jsonl"
+        self._creds: dict[str, dict[str, str]] = self._load_creds()
+        if allow_third_party is None:
+            env_opt = os.environ.get("TH_ASSISTANT_ALLOW_THIRD_PARTY", "") not in ("", "0", "false", "no")
+            allow_third_party = env_opt or self._load_third_party_opt_in()
+        self.allow_third_party = allow_third_party
+        self.events: list[dict] = []
+        self.seq = 0
+        self.busy = False
+        self.queued = ""  # an operator message typed while a turn runs; sent when this one ends
+        self.partial = ""  # the answer being written right now; never an event
+        self.proc: asyncio.subprocess.Process | None = None
+        self.task: asyncio.Task | None = None
+        self.version: str | None = None
+        self.problem = ""
+        self._stopped = False
+        self.provider, self.model = self._load_model()
+        self._load()
+
+    # -- what is kept ------------------------------------------------------
+
+    def _load(self) -> None:
+        with contextlib.suppress(OSError):
+            for raw in self._log.read_text(encoding="utf-8").splitlines()[-KEEP_EVENTS:]:
+                with contextlib.suppress(ValueError):
+                    event = json.loads(raw)
+                    self.events.append(event)
+                    self.seq = max(self.seq, int(event.get("seq", 0)))
+
+    @property
+    def session(self) -> str:
+        with contextlib.suppress(OSError):
+            return self._session_file.read_text(encoding="utf-8").strip()
+        return ""
+
+    def _remember(self, session: str) -> None:
+        if session and session != self.session:
+            self._session_file.write_text(session, encoding="utf-8")
+
+    # -- which model & provider credentials --------------------------------
+
+    def _load_third_party_opt_in(self) -> bool:
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(self._config_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return bool(data.get("allow_third_party", False))
+        return False
+
+    def _save_config(self) -> None:
+        with contextlib.suppress(OSError):
+            self._config_file.write_text(
+                json.dumps({"allow_third_party": self.allow_third_party}), encoding="utf-8"
+            )
+
+    def _load_creds(self) -> dict[str, dict[str, str]]:
+        with contextlib.suppress(OSError, ValueError):
+            data = json.loads(self._creds_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    str(k): {str(fk): str(fv) for fk, fv in v.items() if isinstance(fv, str)}
+                    for k, v in data.items()
+                    if isinstance(v, dict) and k in PROVIDERS
+                }
+        return {}
+
+    def _save_creds(self) -> None:
+        with contextlib.suppress(OSError):
+            self._creds_file.write_text(json.dumps(self._creds), encoding="utf-8")
+            with contextlib.suppress(OSError):
+                os.chmod(self._creds_file, 0o600)
+
+    def _resolved_base_url(self, provider: Provider) -> tuple[str, str]:
+        """Return (url, source) where source is 'saved' | 'env' | 'none'."""
+        saved = (self._creds.get(provider.name) or {}).get("base_url", "").strip()
+        if saved:
+            return saved, "saved"
+        if provider.base_url_env:
+            env_val = os.environ.get(provider.base_url_env, "").strip()
+            if env_val:
+                return env_val, "env"
+        return "", "none"
+
+    def _resolved_token(self, provider: Provider) -> tuple[str, str]:
+        """Return (token, source) where source is 'saved' | 'env' | 'default' | 'none'."""
+        saved = (self._creds.get(provider.name) or {}).get("token", "").strip()
+        if saved:
+            return saved, "saved"
+        if provider.token_env:
+            env_val = os.environ.get(provider.token_env, "").strip()
+            if env_val:
+                return env_val, "env"
+        if provider.use_bedrock:
+            env_bearer = os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip()
+            if env_bearer:
+                return env_bearer, "env"
+        if provider.default_token:
+            return provider.default_token, "default"
+        return "", "none"
+
+    def _resolved_bedrock_aws(self) -> tuple[bool, str, str]:
+        """Return (has_creds, region, source)."""
+        saved = self._creds.get("bedrock") or {}
+        region = saved.get("aws_region", "").strip() or os.environ.get("AWS_REGION", "").strip() or os.environ.get("AWS_DEFAULT_REGION", "").strip()
+        if saved.get("token", "").strip():
+            return True, region, "saved"
+        if saved.get("aws_access_key_id", "").strip() and saved.get("aws_secret_access_key", "").strip():
+            return True, region, "saved"
+        if os.environ.get("AWS_BEARER_TOKEN_BEDROCK") or os.environ.get("AWS_ACCESS_KEY_ID") or os.environ.get("AWS_PROFILE"):
+            return True, region, "env"
+        return False, region, "none"
+
+    def _load_model(self) -> tuple[str, str]:
+        with contextlib.suppress(OSError, ValueError):
+            saved = json.loads(self._model_file.read_text(encoding="utf-8"))
+            provider = str(saved.get("provider", "anthropic"))
+            model = str(saved.get("model", ""))
+            if provider in PROVIDERS and (not PROVIDERS[provider].third_party or self.allow_third_party):
+                return provider, model
+        return "anthropic", ""
+
+    def _ready(self, provider: Provider) -> tuple[bool, str]:
+        """Whether a provider can actually run, and why not."""
+        if provider.name == "anthropic":
+            return True, ""
+        if provider.third_party and not self.allow_third_party:
+            return False, "third-party providers are off (enable in Assistant settings or set TH_ASSISTANT_ALLOW_THIRD_PARTY=1)"
+        if provider.use_bedrock:
+            has_aws, _, _ = self._resolved_bedrock_aws()
+            if has_aws:
+                return True, ""
+            return False, "no AWS credentials configured (save a Bedrock bearer token / AWS keys or set AWS_ACCESS_KEY_ID / AWS_PROFILE)"
+        if provider.use_api_key:
+            tok, _ = self._resolved_token(provider)
+            if tok:
+                return True, ""
+            return False, f"save an Anthropic API key or set {provider.token_env} in the assistant container"
+        missing: list[str] = []
+        url, _ = self._resolved_base_url(provider)
+        if provider.base_url_env and not url:
+            missing.append(provider.base_url_env)
+        tok, _ = self._resolved_token(provider)
+        if provider.token_env and not tok:
+            missing.append(provider.token_env)
+        if missing:
+            return False, f"configure in Assistant settings or set {' and '.join(missing)} in the assistant container"
+        return True, ""
+
+    def _provider_entry(self, provider: Provider) -> dict:
+        ready, reason = self._ready(provider)
+        url, url_src = self._resolved_base_url(provider)
+        tok, tok_src = self._resolved_token(provider)
+        has_token = bool(tok) and tok_src != "default"
+        aws_region = ""
+        if provider.use_bedrock:
+            has_aws, aws_region, aws_src = self._resolved_bedrock_aws()
+            has_token = has_aws
+            tok_src = aws_src
+        return {
+            "name": provider.name,
+            "label": provider.label,
+            "category": provider.category,
+            "local": provider.local,
+            "third_party": provider.third_party,
+            "ready": ready,
+            "reason": reason,
+            "suggested": list(provider.suggested),
+            "base_url": url,
+            "base_url_source": url_src,
+            "default_base_url": provider.default_base_url,
+            "has_token": has_token,
+            "token_source": tok_src,
+            "aws_region": aws_region,
+            "needs_base_url": bool(provider.base_url_env),
+            "needs_token": bool(provider.token_env) and not provider.default_token,
+            "needs_model": provider.needs_model,
+            "use_bedrock": provider.use_bedrock,
+            "note": provider.note,
+        }
+
+    def available(self) -> dict:
+        """Providers the operator may pick and whether each is ready to run."""
+        catalog = [self._provider_entry(p) for p in PROVIDERS.values()]
+        # Legacy `providers` list stays strictly scoped to active/opted-in providers:
+        # when third-party opt-in is off and no local/api credentials are saved, only `anthropic` appears.
+        providers = []
+        for entry in catalog:
+            spec = PROVIDERS[entry["name"]]
+            if spec.name == "anthropic":
+                providers.append(entry)
+            elif spec.third_party:
+                if self.allow_third_party:
+                    providers.append(entry)
+            else:
+                if self.allow_third_party or entry["ready"] or spec.name == self.provider:
+                    providers.append(entry)
+        return {
+            "provider": self.provider,
+            "model": self.model,
+            "third_party_allowed": self.allow_third_party,
+            "oauth_signed_in": self._claude_oauth_signed_in(),
+            "signed_in": self.signed_in(),
+            "providers": providers,
+            "catalog": catalog,
+        }
+
+    def update_config(
+        self,
+        *,
+        allow_third_party: bool | None = None,
+        provider: str | None = None,
+        base_url: str | None = None,
+        token: str | None = None,
+        clear_token: bool = False,
+        aws_region: str | None = None,
+        aws_access_key_id: str | None = None,
+        aws_secret_access_key: str | None = None,
+        activate: bool = False,
+        model: str | None = None,
+    ) -> dict:
+        """Update third-party policy and/or save per-provider settings (never returns secrets)."""
+        if allow_third_party is not None:
+            self.allow_third_party = bool(allow_third_party)
+            self._save_config()
+            if not self.allow_third_party and PROVIDERS[self.provider].third_party:
+                self.provider, self.model = "anthropic", ""
+                with contextlib.suppress(OSError):
+                    self._model_file.write_text(
+                        json.dumps({"provider": self.provider, "model": self.model}), encoding="utf-8"
+                    )
+
+        if provider is not None:
+            name = provider.strip()
+            spec = PROVIDERS.get(name)
+            if spec is None:
+                raise ModelError(f"unknown provider: {name}")
+            rec = dict(self._creds.get(name) or {})
+            if base_url is not None:
+                cleaned = base_url.strip().rstrip("/")
+                if cleaned:
+                    if not _URL_RE.match(cleaned):
+                        raise ModelError("base_url must start with http:// or https:// and contain no whitespace")
+                    rec["base_url"] = cleaned
+                else:
+                    rec.pop("base_url", None)
+            if clear_token:
+                rec.pop("token", None)
+                rec.pop("aws_access_key_id", None)
+                rec.pop("aws_secret_access_key", None)
+            elif token is not None:
+                cleaned_tok = token.strip()
+                if any(ord(c) < 32 or ord(c) == 127 for c in cleaned_tok):
+                    raise ModelError("token contains control characters")
+                if cleaned_tok:
+                    rec["token"] = cleaned_tok
+            if aws_region is not None:
+                reg = aws_region.strip().lower()
+                if reg and not _REGION_RE.match(reg):
+                    raise ModelError("aws_region must look like us-east-1")
+                if reg:
+                    rec["aws_region"] = reg
+                else:
+                    rec.pop("aws_region", None)
+            if aws_access_key_id is not None:
+                ak = aws_access_key_id.strip()
+                if ak:
+                    rec["aws_access_key_id"] = ak
+            if aws_secret_access_key is not None:
+                sk = aws_secret_access_key.strip()
+                if sk:
+                    rec["aws_secret_access_key"] = sk
+            if rec:
+                self._creds[name] = rec
+            else:
+                self._creds.pop(name, None)
+            self._save_creds()
+            if activate:
+                self.set_model(name, model if model is not None else self.model)
+
+        return self.available()
+
+    def set_model(self, provider: str, model: str) -> dict:
+        provider = (provider or "anthropic").strip()
+        model = (model or "").strip()
+        spec = PROVIDERS.get(provider)
+        if spec is None:
+            raise ModelError(f"unknown provider: {provider}")
+        if spec.third_party and not self.allow_third_party:
+            raise ModelError(
+                f"{spec.label} would send engagement data outside Anthropic; "
+                "enable third-party providers in Assistant settings or set TH_ASSISTANT_ALLOW_THIRD_PARTY=1"
+            )
+        ready, reason = self._ready(spec)
+        if not ready:
+            raise ModelError(reason)
+        if model and not _MODEL_RE.match(model):
+            raise ModelError("model id has unexpected characters")
+        if spec.needs_model and not model:
+            raise ModelError(f"{spec.label} needs an explicit model id")
+        self.provider, self.model = provider, model
+        with contextlib.suppress(OSError):
+            self._model_file.write_text(
+                json.dumps({"provider": provider, "model": model}), encoding="utf-8"
+            )
+        return {"provider": self.provider, "model": self.model}
+
+    async def test_connection(self, provider_name: str | None = None) -> dict:
+        """Safe, lightweight readiness / reachability probe for a provider (never leaks secrets)."""
+        name = (provider_name or self.provider).strip()
+        spec = PROVIDERS.get(name)
+        if spec is None:
+            return {"ok": False, "provider": name, "detail": f"Unknown provider: {name}"}
+        if spec.name == "anthropic":
+            if self._claude_oauth_signed_in():
+                ver = f" ({self.version})" if self.version else ""
+                return {"ok": True, "provider": name, "detail": f"Claude Code OAuth credentials present{ver}."}
+            return {
+                "ok": False,
+                "provider": name,
+                "detail": "Claude Code is not signed in yet. Run `docker compose exec assistant claude` once to sign in.",
+            }
+        ready, reason = self._ready(spec)
+        if not ready:
+            return {"ok": False, "provider": name, "detail": reason}
+        if spec.use_bedrock:
+            _, region, src = self._resolved_bedrock_aws()
+            return {
+                "ok": True,
+                "provider": name,
+                "detail": f"AWS Bedrock credentials configured ({src}{f', region {region}' if region else ''}).",
+            }
+        base = self._resolved_base_url(spec)[0] or spec.default_base_url
+        token, _ = self._resolved_token(spec)
+        probe_url = f"{base.rstrip('/')}/api/tags" if spec.name == "ollama" else f"{base.rstrip('/')}/v1/models"
+        headers: dict[str, str] = {}
+        if token:
+            if spec.use_api_key:
+                headers["x-api-key"] = token
+                headers["anthropic-version"] = "2023-06-01"
+            else:
+                headers["Authorization"] = f"Bearer {token}"
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.get(probe_url, headers=headers)
+        except httpx.HTTPError as exc:
+            return {"ok": False, "provider": name, "detail": f"Could not reach {base}: {exc.__class__.__name__}"}
+        if resp.status_code in (401, 403):
+            return {
+                "ok": False,
+                "provider": name,
+                "detail": f"Endpoint {base} reachable, but credentials were rejected (HTTP {resp.status_code}).",
+            }
+        if resp.status_code < 500:
+            extra = ""
+            with contextlib.suppress(ValueError):
+                body = resp.json()
+                if isinstance(body, dict):
+                    items = body.get("models") or body.get("data")
+                    if isinstance(items, list):
+                        extra = f" ({len(items)} model{'s' if len(items) == 1 else ''} listed)"
+            if resp.status_code in (404, 405):
+                return {
+                    "ok": True,
+                    "provider": name,
+                    "detail": f"Endpoint {base} reachable (HTTP {resp.status_code} on model-list probe — normal for some gateways).",
+                }
+            return {"ok": True, "provider": name, "detail": f"Connected to {base}{extra}."}
+        return {"ok": False, "provider": name, "detail": f"Endpoint {base} returned HTTP {resp.status_code}."}
+
+    def emit(self, event: dict) -> None:
+        self.seq += 1
+        event = {"seq": self.seq, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **event}
+        self.events.append(event)
+        del self.events[:-KEEP_EVENTS]
+        with contextlib.suppress(OSError), self._log.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def _claude_oauth_signed_in(self) -> bool:
+        home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        return bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or (home / ".credentials.json").is_file()
+
+    def signed_in(self) -> bool:
+        spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        if spec.name == "anthropic":
+            return self._claude_oauth_signed_in()
+        return self._ready(spec)[0]
+
+    def state(self, after: int = 0) -> dict:
+        return {
+            "busy": self.busy,
+            "queued": bool(self.queued),
+            "signed_in": self.signed_in(),
+            "claude": self.version,
+            "problem": self.problem,
+            "conversation": bool(self.session),
+            "provider": self.provider,
+            "model": self.model,
+            "last_seq": self.seq,
+            "events": [event for event in self.events if event["seq"] > after],
+            # the finished message arrives as an event and replaces this
+            "partial": self.partial,
+        }
+
+    def _partial(self, line: dict) -> None:
+        """One partial-message line of Claude Code's stream: keep the text written so far."""
+        if line.get("parent_tool_use_id"):
+            return
+        event = line.get("event")
+        if not isinstance(event, dict):
+            return
+        if event.get("type") == "message_start":
+            self.partial = ""
+        elif event.get("type") == "content_block_delta":
+            delta = event.get("delta")
+            text = delta.get("text") if isinstance(delta, dict) and delta.get("type") == "text_delta" else None
+            if isinstance(text, str) and len(self.partial) < PARTIAL_LIMIT:
+                self.partial += text
+
+    # -- running a turn ----------------------------------------------------
+
+    async def probe(self) -> None:
+        """Is the binary there? Run once at start."""
+        if shutil.which(self.claude) is None and not Path(self.claude).is_file():
+            self.problem = "Claude Code is not installed in the assistant container"
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.claude, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=self._env()
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), 30)
+            self.version = out.decode("utf-8", "replace").strip().splitlines()[0] if out.strip() else None
+        except (OSError, asyncio.TimeoutError, IndexError) as exc:
+            self.problem = f"Claude Code does not start: {exc}"
+
+    def _env(self) -> dict[str, str]:
+        # Strip anything that would point the child at a backend, so each turn is
+        # shaped only by the chosen provider; a stray ambient key never leaks into it.
+        drop = (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "AWS_BEARER_TOKEN_BEDROCK",
+        )
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env.setdefault("DISABLE_AUTOUPDATER", "1")
+        provider = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        if provider.name == "anthropic":
+            return env
+        if provider.third_party and not self.allow_third_party:
+            return env
+        if provider.use_api_key:
+            token, _ = self._resolved_token(provider)
+            if token:
+                env["ANTHROPIC_API_KEY"] = token
+            return env
+        if provider.use_bedrock:
+            env["CLAUDE_CODE_USE_BEDROCK"] = "1"
+            saved = self._creds.get("bedrock") or {}
+            if saved.get("aws_region"):
+                env["AWS_REGION"] = saved["aws_region"]
+            if saved.get("token"):
+                env["AWS_BEARER_TOKEN_BEDROCK"] = saved["token"]
+            elif os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+                env["AWS_BEARER_TOKEN_BEDROCK"] = os.environ["AWS_BEARER_TOKEN_BEDROCK"]
+            if saved.get("aws_access_key_id") and saved.get("aws_secret_access_key"):
+                env["AWS_ACCESS_KEY_ID"] = saved["aws_access_key_id"]
+                env["AWS_SECRET_ACCESS_KEY"] = saved["aws_secret_access_key"]
+            return env
+        base, _ = self._resolved_base_url(provider)
+        if base:
+            env["ANTHROPIC_BASE_URL"] = base
+        token, _ = self._resolved_token(provider)
+        if token:
+            env["ANTHROPIC_AUTH_TOKEN"] = token
+        return env
+
+    def command(self) -> list[str]:
+        argv = [
+            self.claude, "-p", "--output-format", "stream-json", "--verbose",
+            "--include-partial-messages",  # the answer as it is written, for the console
+            "--tools", "",  # none of Claude Code's own tools
+            "--allowedTools", f"mcp__{MCP_SERVER}",  # every tool of the harness, and only those
+            "--permission-mode", "dontAsk",  # anything else that would ask is refused
+            "--mcp-config", str(self.workspace / ".mcp.json"), "--strict-mcp-config",
+            *self.extra_args,
+        ]
+        if self.model:
+            argv += ["--model", self.model]
+        if self.session:
+            argv += ["--resume", self.session]
+        return argv
+
+    def start(self, text: str, origin: str = "operator") -> str:
+        """Begin a turn, or — when one is already running and the message is the operator's —
+        queue it to be sent as the next turn the moment this one ends. Returns "started" or
+        "queued". A non-operator (harness auto) message is never queued: it still raises."""
+        if self.busy:
+            if origin != "operator":
+                raise RuntimeError("the assistant is still working on the previous message")
+            self.queued = (self.queued + "\n\n" + text) if self.queued else text
+            self.emit({"kind": "queued", "text": text})
+            return "queued"
+        self.busy, self._stopped = True, False
+        self.emit({"kind": "user", "text": text, "origin": origin})
+        self.task = asyncio.get_running_loop().create_task(self._turn(text))
+        return "started"
+
+    async def _turn(self, text: str) -> None:
+        finished, errors = False, []
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                *self.command(), cwd=self.workspace, env=self._env(), limit=LINE_LIMIT,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            assert self.proc.stdin and self.proc.stdout and self.proc.stderr
+            self.proc.stdin.write(text.encode("utf-8"))  # on stdin: a message may start with "-"
+            await self.proc.stdin.drain()
+            self.proc.stdin.close()
+
+            async def read_errors() -> None:
+                async for raw in self.proc.stderr:
+                    errors.append(raw.decode("utf-8", "replace").rstrip()[:500])
+                    del errors[:-20]
+
+            watcher = asyncio.get_running_loop().create_task(read_errors())
+            async for raw in self.proc.stdout:
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(line, dict):
+                    continue
+                if line.get("session_id") and line.get("type") in ("system", "result"):
+                    self._remember(str(line["session_id"]))
+                if line.get("type") == "stream_event":
+                    self._partial(line)
+                    continue
+                if line.get("type") == "assistant":
+                    self.partial = ""  # the whole message follows as events
+                for event in reduce(line):
+                    finished = finished or event["kind"] == "done"
+                    self.emit(event)
+            code = await self.proc.wait()
+            await watcher
+            if not finished:
+                if self._stopped:
+                    self.emit({"kind": "done", "ok": False, "error": "stopped by the operator"})
+                else:
+                    said = " ".join(line for line in errors if line)[-1500:]
+                    self.emit({"kind": "done", "ok": False, "error": f"Claude Code ended (exit {code}) without an answer. {said}".strip()})
+        except Exception as exc:  # whatever happened, the turn ends and says why
+            self.emit({"kind": "done", "ok": False, "error": f"could not run Claude Code: {exc}"})
+        finally:
+            self.proc, self.busy, self.partial = None, False, ""
+            if self.queued and not self._stopped:
+                nxt, self.queued = self.queued, ""
+                self.start(nxt, "operator")  # send what the operator queued while this turn ran
+
+    async def stop(self) -> bool:
+        self.queued = ""  # stopping cancels anything the operator had queued behind the turn
+        proc = self.proc
+        if proc is None or proc.returncode is not None:
+            return False
+        self._stopped = True
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 5)
+        except asyncio.TimeoutError:
+            proc.kill()
+        return True
+
+    async def reset(self) -> None:
+        """Start a new conversation. The old one stays on disk, set aside."""
+        await self.stop()
+        if self.task:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(self.task), 10)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        with contextlib.suppress(OSError):
+            self._log.rename(self.state_dir / f"transcript-{stamp}.jsonl")
+        with contextlib.suppress(OSError):
+            self._session_file.unlink()
+        self.events = []
+        self.emit({"kind": "notice", "text": "New conversation. The harness keeps its state; ask for a resume brief to pick the work up."})
+
+
+async def relay(listen_port: int, target_host: str, target_port: int) -> asyncio.base_events.Server:
+    """127.0.0.1:listen_port -> the core. The MCP endpoint only answers to its loopback name."""
+
+    async def pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except (OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                writer.close()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(target_host, target_port), 10)
+        except (OSError, asyncio.TimeoutError):
+            writer.close()
+            return
+        await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer))
+
+    return await asyncio.start_server(handle, "127.0.0.1", listen_port)
+
+
+class TurnBody(BaseModel):
+    text: str = Field(min_length=1, max_length=20000)
+    origin: Literal["operator", "harness"] = "operator"  # harness: the program spoke, not the operator
+
+
+class ModelBody(BaseModel):
+    provider: str = Field(default="anthropic", max_length=40)
+    model: str = Field(default="", max_length=200)
+
+
+class ConfigBody(BaseModel):
+    allow_third_party: bool | None = None
+    provider: str | None = Field(default=None, max_length=40)
+    base_url: str | None = Field(default=None, max_length=500)
+    token: str | None = Field(default=None, max_length=4000)
+    clear_token: bool = False
+    aws_region: str | None = Field(default=None, max_length=40)
+    aws_access_key_id: str | None = Field(default=None, max_length=200)
+    aws_secret_access_key: str | None = Field(default=None, max_length=400)
+    activate: bool = False
+    model: str | None = Field(default=None, max_length=200)
+
+
+class TestBody(BaseModel):
+    provider: str | None = Field(default=None, max_length=40)
+
+
+class OAuthCodeBody(BaseModel):
+    code: str = Field(min_length=1, max_length=500)
+
+
+def create_assistant_app(brain: Brain | None = None, core: str | None = None) -> FastAPI:
+    env = os.environ
+    brain = brain or Brain(
+        workspace=Path(env.get("TH_ASSISTANT_WORKSPACE", "/workspace")),
+        state_dir=Path(env.get("TH_ASSISTANT_STATE") or Path.home() / ".th-assistant"),
+        claude=env.get("TH_CLAUDE_BIN", "claude"),
+        extra_args=tuple(env.get("TH_CLAUDE_ARGS", "").split()),
+    )
+    core = core if core is not None else env.get("TH_CORE_ADDR", "")
+
+    oauth = ClaudeOAuthFlow(brain)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        server = None
+        if core:
+            host, _, port = core.rpartition(":")
+            server = await relay(8787, host, int(port))
+        await brain.probe()
+        try:
+            yield
+        finally:
+            await oauth.cancel()
+            await brain.stop()
+            if server:
+                server.close()
+
+    app = FastAPI(title="TurboHarness assistant", lifespan=lifespan, docs_url=None, redoc_url=None)
+    app.state.brain = brain
+    app.state.oauth = oauth
+
+    @app.get("/state")
+    async def state(after: int = 0) -> dict:
+        return brain.state(after)
+
+    @app.post("/turn")
+    async def turn(body: TurnBody) -> dict:
+        if brain.problem:
+            raise HTTPException(503, brain.problem)
+        if not brain.signed_in():
+            raise HTTPException(
+                409,
+                "Assistant provider is not signed in or configured yet. Open the Assistant tab to sign in or configure a provider.",
+            )
+        try:
+            status = brain.start(body.text.strip(), body.origin)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"started": status == "started", "queued": status == "queued", "last_seq": brain.seq}
+
+    @app.get("/model")
+    async def model() -> dict:
+        return brain.available()
+
+    @app.post("/model")
+    async def set_model(body: ModelBody) -> dict:
+        try:
+            brain.set_model(body.provider, body.model)
+        except ModelError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return brain.available()
+
+    @app.post("/config")
+    async def update_config(body: ConfigBody) -> dict:
+        try:
+            return brain.update_config(
+                allow_third_party=body.allow_third_party,
+                provider=body.provider,
+                base_url=body.base_url,
+                token=body.token,
+                clear_token=body.clear_token,
+                aws_region=body.aws_region,
+                aws_access_key_id=body.aws_access_key_id,
+                aws_secret_access_key=body.aws_secret_access_key,
+                activate=body.activate,
+                model=body.model,
+            )
+        except ModelError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/test")
+    async def test_connection(body: TestBody) -> dict:
+        return await brain.test_connection(body.provider)
+
+    @app.get("/oauth/status")
+    async def oauth_status() -> dict:
+        return oauth.status()
+
+    @app.post("/oauth/start")
+    async def oauth_start() -> dict:
+        return await oauth.start()
+
+    @app.post("/oauth/code")
+    async def oauth_code(body: OAuthCodeBody) -> dict:
+        try:
+            return await oauth.submit_code(body.code)
+        except ModelError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/oauth/cancel")
+    async def oauth_cancel() -> dict:
+        return await oauth.cancel()
+
+    @app.post("/oauth/logout")
+    async def oauth_logout() -> dict:
+        return await oauth.logout()
+
+    @app.post("/stop")
+    async def stop() -> dict:
+        return {"stopped": await brain.stop()}
+
+    @app.post("/reset")
+    async def reset() -> dict:
+        await brain.reset()
+        return {"reset": True}
+
+    return app

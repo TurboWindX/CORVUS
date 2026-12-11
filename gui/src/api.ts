@@ -1,0 +1,767 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  ActionClass,
+  ChangeRecord,
+  CoerceRecord,
+  CoerceStatus,
+  CoercionMethod,
+  CollectionMethod,
+  CollectionSpec,
+  CoverageEntry,
+  EvidenceRef,
+  Finding,
+  FindingStatus,
+  Handling,
+  LootImport,
+  LootItem as CoreLootItem,
+  LootKind,
+  LootRef,
+  LootSource,
+  LootStatus,
+  Mandate as CoreMandate,
+  NmapMode,
+  NmapRequest,
+  Partition,
+  Piece,
+  Plan,
+  PlanStatus,
+  PortRange,
+  Profile,
+  ReconSpec,
+  RelaySession as CoreRelaySession,
+  RelayStartSpec,
+  RelayStatus,
+  Retest,
+  RetestAxes,
+  RetestVerdict,
+  Scenario,
+  Severity,
+  StepState,
+  StepStatus,
+  Tier,
+  Transport,
+  Verdict,
+  WorksOn,
+} from "./api.generated";
+
+export type {
+  ActionClass,
+  ChangeRecord,
+  CoerceRecord,
+  CoerceStatus,
+  CoercionMethod,
+  CollectionMethod,
+  CollectionSpec,
+  CoverageEntry,
+  EvidenceRef,
+  Finding,
+  FindingStatus,
+  Handling,
+  LootImport,
+  LootKind,
+  LootRef,
+  LootSource,
+  LootStatus,
+  NmapMode,
+  NmapRequest,
+  Partition,
+  Piece,
+  Plan,
+  PlanStatus,
+  PortRange,
+  Profile,
+  ReconSpec,
+  RelayStartSpec,
+  RelayStatus,
+  Retest,
+  RetestAxes,
+  RetestVerdict,
+  Scenario,
+  Severity,
+  StepState,
+  StepStatus,
+  Tier,
+  Transport,
+  Verdict,
+  WorksOn,
+};
+
+export type Step = StepState;
+
+export interface GraphNode {
+  id: string;
+  kind: "vantage" | "host" | "service" | "finding" | "principal";
+  label: string;
+  directory?: {
+    name: string;
+    os: string;
+    domain_controller: boolean;
+    unconstrained_delegation: boolean;
+    laps: boolean | null;
+    sessions: number;
+    local_admins: number;
+  };
+  principal_type?: string;
+  tier_zero?: boolean;
+  held?: number;
+  admin_on_total?: number;
+  severity?: string;
+  status?: string;
+  hostnames?: string[];
+  service?: string;
+  product?: string;
+  open_ports?: number;
+  port_scans?: string[];
+  loot?: number;
+  /** Being scanned right now. Provisional: shown, not stored. */
+  activity?: { mode: string; plan: string; done?: boolean };
+  live_ports?: number;
+}
+
+/** One step that is sending packets at this moment. */
+export interface Activity {
+  plan: string;
+  title: string;
+  step: string;
+  step_title: string;
+  mode: string;
+  /** a sweep runs in parts: which one is going */
+  part?: { n: number; of: number; targets: string[] } | null;
+  started: string;
+  percent: number | null;
+  task: string;
+  targets: string[];
+  target_count: number;
+  addresses: number;
+  hosts_finished: number;
+  open_ports_seen: number;
+}
+
+export interface NextStep {
+  kind: "plan" | "ask" | "view";
+  label: string;
+  hint?: string;
+  targets?: string[];
+  ports?: "top" | "all";
+  text?: string;
+  view?: string;
+  disabled?: string;
+}
+
+export type Outcome = "ok" | "failed" | "blocked" | "cancelled" | "running";
+
+export interface Attempt {
+  plan: string;
+  technique: string;
+  kind: string;
+  outcome: Outcome;
+  at: string;
+  detail: string;
+}
+
+export interface LedgerHost {
+  address: string;
+  state: "new" | "scanned" | "enumerated";
+  open_ports: number;
+  services_unknown: number;
+  attempts: Attempt[];
+  attempt_count: number;
+}
+
+export interface SetupState {
+  ok: boolean;
+  ready: boolean;
+  checks: { label: string; ok: boolean }[];
+  summary: string;
+  fix: NextStep | null;
+}
+
+export interface Mission {
+  ready: boolean;
+  verdict: string;
+  setup: SetupState;
+  discovery: { swept: number; total: number; live: number; line: string };
+  hosts: LedgerHost[];
+  suggestions: NextStep[];
+  directory: { loaded: boolean; matched: number };
+  objective: {
+    goal: string;
+    reached: boolean;
+    line: string;
+    domains: {
+      domain: string;
+      domain_admin: boolean;
+      how: (
+        { by: "dcsync"; plan: string; when: string }
+        | { by: "local administrator on a domain controller"; account: string; computers: string[] }
+      )[];
+    }[];
+  } | null;
+  findings: { proposed: number; confirmed: number };
+  unidentified_services: number;
+  waiting: string[];
+  running: string[];
+  chips: { label: string; text: string }[];
+}
+
+export interface PortRecord {
+  port: number;
+  protocol: string;
+  state: string;
+  reason?: string;
+  service?: string;
+  product?: string;
+  version?: string;
+  extrainfo?: string;
+  ostype?: string;
+  devicetype?: string;
+  tunnel?: string;
+  method?: string;
+  confidence?: number;
+  cpe?: string[];
+  scripts?: Record<string, string>;
+  first_seen?: string;
+  last_seen?: string;
+  sources?: string[];
+}
+
+export interface HostDetail {
+  host: {
+    address: string;
+    state: string;
+    reason?: string;
+    mac?: string;
+    mac_vendor?: string;
+    hostnames?: string[];
+    os_guesses?: string[];
+    rtt_ms?: number;
+    distance?: number;
+    uptime_seconds?: number;
+    first_seen?: string;
+    last_seen?: string;
+    sources?: string[];
+    ports: Record<string, PortRecord>;
+    observations?: { at: string; plan: string; step: string; check: string; state: string; open: string[] }[];
+  };
+  plans: { id: string; title: string; status: string; created: string }[];
+  checks: CoverageEntry[];
+  gaps: { kind: string; target: string; detail: string }[];
+  findings: Finding[];
+  loot: { found_here: LootItem[]; found_here_total: number; works_here: LootItem[]; works_here_total: number };
+  directory?: DirectoryComputer | null;
+  raw: { plan: string; step: string; file: string; excerpt: string }[];
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+  edges: { source: string; target: string; kind?: "admin" | "session" }[];
+  directory?: { computers: number; matched_hosts: number; held_accounts: number; principals_not_shown: number };
+  activity?: Activity[];
+}
+
+export interface DirectoryBrief {
+  sid: string;
+  name: string;
+  type: string;
+  tier_zero: boolean;
+  enabled: boolean;
+}
+
+type LocalRole = "admin" | "rdp" | "dcom" | "psremote";
+
+export interface DirectoryComputer extends DirectoryBrief {
+  os: string;
+  dn: string;
+  description: string;
+  domain_controller: boolean;
+  laps: boolean | null;
+  unconstrained_delegation: boolean;
+  delegates_to: string[];
+  local_groups: Record<LocalRole, DirectoryBrief[]>;
+  local_groups_collected: Record<LocalRole, boolean>;
+  sessions: DirectoryBrief[];
+  sessions_collected: boolean;
+  groups: string[];
+  held_admins?: { sid: string; name: string; loot: string[] }[];
+}
+
+export interface DirectorySummary {
+  loaded?: boolean;
+  certificates?: {
+    total: number;
+    accounts: { name: string; loot: string[] }[];
+  };
+}
+
+export interface DirectoryObject extends DirectoryBrief {
+  description?: string;
+  groups: string[];
+  admin_on?: { total: number; computers: string[] };
+  sessions_on?: { total: number; computers: string[] };
+  kerberoastable?: boolean;
+  asrep_roastable?: boolean;
+  password_never_expires?: boolean;
+}
+
+export interface RelayLive {
+  status?: string;
+  note?: string;
+  sam_done?: boolean;
+  lsa_done?: boolean;
+  exec_done?: boolean;
+  cert_minted?: boolean;
+  computer_added?: boolean;
+  landed?: boolean;
+  adcs_services?: string[];
+  started?: string;
+}
+
+export interface RelaySession extends Omit<CoreRelaySession, "live" | "start_spec"> {
+  start_spec: Partial<RelayStartSpec> & Record<string, unknown>;
+  live?: RelayLive;
+}
+
+export interface Mandate extends CoreMandate {
+  plans_left: number | null;
+  state: "active" | "revoked" | "expired" | "used_up";
+}
+
+export interface AutonomyStatus {
+  level: number;
+  name: string;
+  runs_without_operator_up_to: string | null;
+  description: string;
+  engagement_kind: "client" | "lab" | "ctf";
+  max_mandate_hours: number;
+  levels: { level: number; name: string; ceiling: string | null; description: string; locked: string | null }[];
+  mandates: Mandate[];
+}
+
+export interface Engagement {
+  name: string;
+  kind: string;
+  autonomy_level: number;
+  playbooks: { id: string; title: string; description: string; action_class: string }[];
+  window: { not_before: string | null; not_after: string | null };
+  kill_switch: boolean;
+  scope: Record<string, { cidrs: string[]; domains: string[] }>;
+}
+
+export interface NetworkInfo {
+  vantage: {
+    id: string;
+    kind: string;
+    reachable: boolean;
+    error?: string;
+    tools?: Record<string, string>;
+    interfaces?: { name: string; state: string; addresses: string[] }[];
+    routes?: { dst: string; dev: string; gateway: string | null }[];
+    running_jobs?: number;
+    egress?: {
+      locked: boolean;
+      selected: string | null;
+      interface: string | null;
+      addresses?: string[];
+      problem?: string;
+      blocked_packets?: number;
+      checked?: string;
+      chain?: {
+        name: string;
+        type: string;
+        adapter: string;
+        state: string;
+        problem: string;
+        remotes: string[];
+        addresses: string[];
+        removed_from_profile: string[];
+        restarts: number;
+        rx_bytes: number | null;
+        tx_bytes: number | null;
+        log: string[];
+      }[];
+    };
+  };
+  egress: { adapter: string | null; problem: string | null };
+  default_route: boolean;
+  overlay: {
+    in_scope_reachable: string[];
+    in_scope_no_route: string[];
+    reachable_not_in_scope: string[];
+  };
+  kill_switch: boolean;
+}
+
+export interface Coverage {
+  ranges: { range: string; testable_addresses: number; swept_addresses: number; percent: number }[];
+  hosts: {
+    address: string;
+    port_scans: string[];
+    all_ports_scanned: boolean;
+    open_ports: number;
+    services_identified: string[];
+    services_not_identified: string[];
+  }[];
+  verdict: "nothing checked yet" | "not covered" | "covered";
+  statement: string;
+  gap_counts: Record<string, number>;
+  gaps: { kind: string; target: string; detail: string }[];
+  checks_completed: number;
+}
+
+/** API view of LootItem: omits sealed/fingerprint and adds display/cracking counters. */
+export interface LootItem extends Omit<CoreLootItem, "sealed" | "fingerprint"> {
+  hash_name: string;
+  cracked: boolean;
+  shared_by: number;
+}
+
+export interface LootListing {
+  summary: {
+    locked: boolean;
+    lock_reason: string;
+    total: number;
+    kinds: Record<string, number>;
+    valid: number;
+    hashes: {
+      type: string;
+      name: string;
+      hashcat_mode: number | null;
+      total: number;
+      cracked: number;
+      blank: number;
+      machine: number;
+      to_crack: number;
+    }[];
+    imports: number;
+  };
+  matching: number;
+  items: LootItem[];
+  imports: Pick<LootImport, "id" | "parser" | "file" | "sha256" | "records" | "added" | "at">[];
+}
+
+export interface EvidenceRecord {
+  seq: number;
+  ts: string;
+  operator: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  hash: string;
+}
+
+export interface Evidence {
+  intact: boolean;
+  first_bad_seq: number | null;
+  records: EvidenceRecord[];
+}
+
+// The operator session lives in this tab only and ends when the tab closes.
+const TOKEN_KEY = "turboharness.session";
+export const getToken = () => sessionStorage.getItem(TOKEN_KEY) ?? "";
+export const setToken = (value: string) =>
+  value ? sessionStorage.setItem(TOKEN_KEY, value) : sessionStorage.removeItem(TOKEN_KEY);
+
+export interface AssistantEvent {
+  seq: number;
+  at: string;
+  kind: "user" | "text" | "tool" | "tool_result" | "notice" | "done" | "queued";
+  /** who started the turn: the operator, or the harness speaking on its own */
+  origin?: "operator" | "harness";
+  text?: string;
+  id?: string;
+  name?: string;
+  harness?: boolean;
+  input?: string;
+  ok?: boolean;
+  error?: string;
+}
+
+export interface AssistantState {
+  configured: boolean;
+  reachable?: boolean;
+  busy: boolean;
+  queued?: boolean;
+  signed_in?: boolean;
+  claude?: string | null;
+  problem?: string;
+  conversation?: boolean;
+  provider?: string;
+  model?: string;
+  last_seq?: number;
+  auto_propose?: boolean;
+  auto_note?: string;
+  /** the answer being written right now; replaced by an event when the message is whole */
+  partial?: string;
+  events: AssistantEvent[];
+}
+
+export interface ProviderInfo {
+  name: string;
+  label: string;
+  category?: "subscription" | "api" | "local";
+  local?: boolean;
+  third_party: boolean;
+  ready: boolean;
+  reason: string;
+  suggested: string[];
+  base_url?: string;
+  base_url_source?: "saved" | "env" | "none";
+  default_base_url?: string;
+  has_token?: boolean;
+  token_source?: "saved" | "env" | "default" | "none";
+  aws_region?: string;
+  needs_base_url?: boolean;
+  needs_token?: boolean;
+  needs_model?: boolean;
+  use_bedrock?: boolean;
+  note?: string;
+}
+
+export interface ModelChoice {
+  provider: string;
+  model: string;
+  third_party_allowed: boolean;
+  oauth_signed_in?: boolean;
+  signed_in?: boolean;
+  providers: ProviderInfo[];
+  catalog?: ProviderInfo[];
+}
+
+export interface AuthState {
+  setup_required: boolean;
+  authenticated: boolean;
+}
+
+export interface VpnFileInfo {
+  name: string;
+  path: string;
+  size: number;
+  modified: string;
+}
+
+export interface EngagementSummary {
+  name: string;
+  kind: "client" | "lab" | "ctf";
+  active: boolean;
+  in_scope_cidrs: string[];
+  in_scope_domains: string[];
+  excluded_cidrs: string[];
+  egress_mode: "adapter" | "chain" | "none";
+  egress_summary: string;
+  vpn_files: VpnFileInfo[];
+  has_data: boolean;
+}
+
+export interface ScopeHop {
+  name: string;
+  type: "wireguard" | "openvpn";
+  config: string;
+  adapter: string;
+  auth?: string | null;
+}
+
+export interface ScopeConfigData {
+  engagement: string;
+  kind: "client" | "lab" | "ctf";
+  authorization: {
+    purpose: string;
+    authorized_by: string;
+    reference: string;
+    contact: string;
+  };
+  window: {
+    not_before: string | null;
+    not_after: string | null;
+  };
+  egress: {
+    adapter: string | null;
+    chain: ScopeHop[];
+  };
+  in_scope: { cidrs: string[]; domains: string[] };
+  excluded: { cidrs: string[]; domains: string[] };
+  auth_dependency: { cidrs: string[]; domains: string[] };
+  third_party_infra: { cidrs: string[]; domains: string[] };
+}
+
+export interface EngagementsPayload {
+  active: string;
+  multi: boolean;
+  writable: boolean;
+  locked_reason: string;
+  engagements: EngagementSummary[];
+  detail: {
+    config: ScopeConfigData;
+    yaml: string;
+    vpn_files: VpnFileInfo[];
+    active: boolean;
+  };
+}
+
+export interface IntelFeedStatus {
+  name: string;
+  status: "never_synced" | "idle" | "ok" | "error";
+  count: number;
+  last_synced: string | null;
+  error: string | null;
+}
+
+export interface IntelMatchesSummary {
+  total: number;
+  visible: number;
+  kev: number;
+  exact_version: number;
+  unreviewed_high_signal: number;
+  dismissed: number;
+}
+
+export interface IntelStatus {
+  total_advisories: number;
+  kev_count: number;
+  epss_enriched: number;
+  feeds: Record<string, IntelFeedStatus>;
+  matches_summary?: IntelMatchesSummary;
+  imported?: number;
+}
+
+export type IntelTriageStatus = "unreviewed" | "needs_verification" | "patched" | "not_applicable" | "verified";
+
+export interface IntelMatch {
+  id: string;
+  cve_id: string;
+  host: string;
+  asset: string;
+  port: string;
+  service: string;
+  detected: string;
+  confidence: "exact_version" | "product_only";
+  reason: string;
+  vendor: string;
+  product: string;
+  title: string;
+  description: string;
+  required_action: string;
+  date_added: string;
+  due_date: string;
+  known_ransomware: string;
+  kev: boolean;
+  epss: number | null;
+  epss_percentile: number | null;
+  cvss: number | null;
+  fixed_version: string;
+  references: string[];
+  triage: IntelTriageStatus;
+  triage_note: string;
+  triage_updated_at: string | null;
+}
+
+export interface IntelMatchesPayload {
+  summary: IntelMatchesSummary;
+  matches: IntelMatch[];
+}
+
+export interface IntelCatalogItem {
+  cve_id: string;
+  vendor: string;
+  product: string;
+  title: string;
+  description: string;
+  required_action: string;
+  date_added: string;
+  due_date: string;
+  known_ransomware: string;
+  cwes: string[];
+  kev: boolean;
+  epss: number | null;
+  epss_percentile: number | null;
+  cvss: number | null;
+  fixed_version: string;
+  source: string;
+  references: string[];
+}
+
+export async function api<T>(path: string, body?: unknown): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json", "X-Operator-Token": getToken() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let detail = response.statusText;
+    try {
+      const data = await response.json();
+      detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    } catch {
+      /* keep status text */
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as T;
+}
+
+/** POST a file as it is (binary), as the operator. */
+export async function upload<T>(path: string, file: File): Promise<T> {
+  const response = await fetch(`/api${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-Operator-Token": getToken(),
+      "X-Filename": file.name.replace(/[^\x20-\x7e]/g, "_"),
+    },
+    body: file,
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({ detail: response.statusText }));
+    throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+  }
+  return (await response.json()) as T;
+}
+
+/** POST, then save the binary answer as a file (the operator token cannot ride on a plain link). */
+export async function download(path: string, body: unknown, fallbackName: string): Promise<void> {
+  const response = await fetch(`/api${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Operator-Token": getToken() },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({ detail: response.statusText }));
+    throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+  }
+  const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? fallbackName;
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Poll an endpoint. Returns the latest data, the last error and a manual refresh. */
+export function usePoll<T>(path: string, everyMs = 2000) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const next = await api<T>(path);
+      if (alive.current) {
+        setData(next);
+        setError(null);
+      }
+    } catch (err) {
+      if (alive.current) setError((err as Error).message);
+    }
+  }, [path]);
+
+  useEffect(() => {
+    alive.current = true;
+    void refresh();
+    const timer = setInterval(() => void refresh(), everyMs);
+    return () => {
+      alive.current = false;
+      clearInterval(timer);
+    };
+  }, [refresh, everyMs]);
+
+  return { data, error, refresh };
+}

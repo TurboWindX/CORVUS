@@ -1,0 +1,47 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# Over-pass-the-hash and pass-the-key (MITRE ATT&CK T1558.001, in service of T1550.002): with an
+# account's NT hash or AES key, ask the domain controller for a ticket-granting ticket with
+# impacket's getTGT.py. From then on the account logs in over Kerberos with a ticket in the depot
+# (remote_exec, secretsdump, read_files by ticket_id), and no NTLM logon is made at all.
+#
+# The DC's address is the plan's policy target. The account's secret is a depot credential, revealed
+# only at run time and never written to the plan or the evidence log. The ticket is written by the
+# tool into the job's workspace, which is shredded when the job ends; it goes from the job to the
+# depot (encrypted) and nowhere else on disk. action_class is auth_traverse: an authentication with
+# something already held, a read.
+id: gettgt
+title: Ticket-granting ticket (getTGT)
+description: >
+  With an account's NT hash or AES key held in the depot, ask the domain controller for a
+  ticket-granting ticket and store it in the depot. Changes nothing anywhere. Operator-initiated or
+  covered by a mandate.
+action_class: auth_traverse
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When the depot holds an account's NT hash or AES key and the next step would log in with it over
+    NTLM somewhere NTLM is refused, or the step needs Kerberos: the first move of a pass-the-key,
+    and the start of a noPac chain. shadowcred, cert_auth and the ADCS exploits already leave a
+    ticket or a hash of their own: nothing to do here for those.
+  prerequisites:
+    - "The account's secret as a depot item (loot_list): a password, an NT hash or an AES key. Its id goes in credential_id."
+    - "The DC's address, in scope: it is the plan's policy target."
+    - "The account has to be allowed to ask for a ticket: locked out, disabled or expired accounts are refused by the KDC, and the run says so."
+  selection:
+    - "One operation, no options. username is the sAMAccountName (a computer's with its $); domain the fully qualified domain."
+    - "An AES key is the quietest: an RC4 ticket asked for with an NT hash is the one the sensors that watch for downgrades look for."
+  chain:
+    - "The ticket lands in the depot as a ticket item for that account (loot_list): use it with remote_exec, secretsdump or read_files by ticket_id, giving the DC's address and the target host's name."
+    - "It is a ticket-granting ticket, not a ticket for one service: the tools ask for the service tickets they need from it."
+    - "Then escalation_paths for what the account opens, and objective_status when a route ends."
+  cautions:
+    - "A ticket lives until it expires (ten hours by default, renewed on use): say in the report that a ticket-granting ticket for the account is in the depot, and remove it at the end of the engagement."
+    - "Using the ticket is still a login as that account, logged on the DC as a Kerberos request."
+    - "Nothing here has been compared with a real domain controller's answers: a KDC error is reported as it came, do not guess past it."
+steps:
+  - id: gettgt
+    title: Ticket-granting ticket (getTGT.py)
+    tool: impacket
+    targets_from: plan.targets

@@ -1,0 +1,16 @@
+# Add-on for engagements reached through a VPN (egress.chain in scope.yaml):
+#
+#   docker compose -f compose.yaml -f compose.vpn.yaml up --build
+#
+# Gives the gate a tunnel device and a network with a way out. The gate's firewall
+# lets only the first VPN server be reached through it; everything else, tool
+# traffic included, goes through the last tunnel of the chain or is dropped.
+
+services:
+  gate:
+    devices: ["/dev/net/tun"]
+    networks:
+      uplink: {}
+
+networks:
+  uplink: {}

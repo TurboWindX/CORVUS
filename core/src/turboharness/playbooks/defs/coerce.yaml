@@ -1,0 +1,49 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# An authentication coercion (MITRE ATT&CK T1187): make a host authenticate toward an address of
+# ours, with NetExec's coerce_plus module (Petitpotam, Printerbug, DFSCoerce, ShadowCoerce, MSEven,
+# or all of them). The harness already does this to drive a victim into a relay listener; this plan
+# does it toward any address in scope. It is what the unconstrained-delegation route needs: a
+# domain controller is made to authenticate to the computer that delegates without constraint, and
+# that computer keeps the controller's ticket in memory, where lsass finds it.
+#
+# The victim is the host that is contacted (the policy target). The listener is where it is made to
+# talk, so it has to be in scope too. The login that triggers it is a depot credential, revealed only
+# at run time and never written to the plan or the evidence log. A coercion produces no secret: the
+# result is metadata. action_class is intrusive: it is a loud, abnormal request on the victim.
+id: coerce
+title: Authentication coercion (NetExec coerce_plus)
+description: >
+  Make a host authenticate toward an address of ours (Petitpotam, Printerbug, DFSCoerce,
+  ShadowCoerce, MSEven). The step before a relay, or before dumping the tickets a computer cached
+  when something authenticated to it. Intrusive; operator-initiated or covered by a mandate.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When escalation_paths shows an unconstrained-delegation step: code can run on a computer that
+    delegates without constraint, and the account to take has a session on a host that can be made
+    to authenticate. For a relay, relay_coerce does the same thing toward the relay's own listener:
+    use that there, not this.
+  prerequisites:
+    - "A held login (a depot loot id: password, NT hash or AES key) that can reach the victim's RPC endpoints: any domain account for most methods."
+    - "The victim's address (in scope): it is the one contacted."
+    - "The listener's address (in scope): the computer the victim is made to authenticate to. For unconstrained delegation it is the computer that delegates."
+  selection:
+    - "method All (the default) tries every method the module has and reports which ones the victim was open to. Name one (Petitpotam, Printerbug, DFSCoerce, ShadowCoerce, MSEven) to be quieter, once All has said which work."
+    - "Printerbug needs the Print Spooler running on the victim; Petitpotam needs the EFS RPC interfaces. A domain controller usually has both until they are hardened."
+  chain:
+    - "exploited above zero means the victim sent an authentication toward the listener."
+    - "Unconstrained delegation: after the coercion, propose lsass on the listener computer (the one that delegates), logged in as an account that is local administrator there. The tickets it caches now include what the victim sent: a domain controller's ticket is the domain."
+    - "A ticket in the depot is used with remote_exec or secretsdump by ticket_id, with the DC's address and the target host's name. Then objective_status."
+  cautions:
+    - "A coercion is an abnormal request on the victim and is logged there (and by the sensors that watch for it): one run, the method that is known to work, never a loop."
+    - "Nothing is captured here. The authentication goes to the listener; whatever it carries is kept by whatever is listening there."
+    - "vulnerable with exploited at zero means the victim is open to the method but nothing was sent this time: read the plan's note, do not simply retry."
+    - "Nothing in this harness has run against a real domain controller yet."
+steps:
+  - id: coerce
+    title: Authentication coercion (nxc smb -M coerce_plus)
+    tool: netexec
+    targets_from: plan.targets

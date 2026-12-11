@@ -1,0 +1,52 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# Kerberos delegation abuse (MITRE ATT&CK T1558, T1134): enumerate the delegation relationships of the
+# domain (findDelegation.py, a read), write and take back a resource-based constrained delegation
+# (rbcd.py, an AD write), and request a service ticket through a delegation (getST.py, S4U2self
+# and S4U2proxy). The DC's address is the plan's policy target. The login is a depot credential,
+# revealed only at run time and never written to the plan or the evidence log. A minted ticket
+# goes to the depot (encrypted), never to the artifact. The rbcd write is reverted in the same run
+# unless keep is asked for; a failed revert is surfaced loudly.
+id: delegation
+title: Kerberos delegation abuse (findDelegation / rbcd / getST)
+description: >
+  Enumerate the delegations of the domain (read), write and revert a resource-based constrained
+  delegation, or request a service ticket through one (S4U). The tickets land in the depot. The
+  rbcd write reverts in the same run unless it is kept on purpose. Intrusive except the reads.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When the collection shows a delegation to abuse: an account we hold that is trusted to
+    delegate for a service (constrained), a computer that already lets an account we hold act on its
+    behalf (allowed to act), or a right to write a computer we do not control (resource-based).
+    escalation_paths names the cases as constrained, allowed_to_act and rbcd.
+  prerequisites:
+    - "A held login (a depot loot id) for the account that holds the right or the delegation."
+    - "The DC's address, in scope: it is the plan's policy target."
+    - "For a right to write a computer: an account of ours to be trusted by it. A computer account (addcomputer), or any account we hold that has a service principal name."
+  selection:
+    - "enum lists every relationship of the domain in one read; target_user narrows it to one account. Run it once after the first credential, before asking what to abuse."
+    - "unconstrained lists the hosts with unconstrained delegation: a lead for a coercion, which no tool here runs on its own."
+    - "rbcd writes delegate_from into the attribute of delegate_to. By default it is taken back off in the same run, which proves the right and leaves nothing behind."
+    - "rbcd with keep=true leaves the write in place, because a ticket has to be requested while it exists. Close it with rbcd_remove, with the same three arguments and the same login, as soon as the ticket is held."
+    - "constrained requests a service ticket as impersonate through the delegation: spn names the service on the target (cifs/host.domain for file sharing and most remote execution, host, ldap, mssql). Login as the account that holds the delegation -- for a kept rbcd, as delegate_from."
+    - "s4u2self asks only for a ticket to the account itself; altservice rewrites the service of a ticket, force-forwardable is for an old domain controller."
+    - "request asks a service ticket for the login itself, with no impersonation: it is how a ticket the depot holds becomes one for a service (a ticket-granting ticket from gettgt, a forged one from ticketer, the inter-realm ticket from a trust). credential_id names the ticket item, username the account the ticket is for, spn the service."
+  chain:
+    - "A ticket lands in the depot as a ticket item: use it with remote_exec or secretsdump by ticket_id (with the DC's address and the host's name), or read what it is for with loot_list."
+    - "The order for a right to write a computer: rbcd keep (as the account with the right), constrained (as delegate_from, impersonating an account that is local administrator on the computer, spn cifs/that computer), rbcd_remove."
+    - "Then the objective: a ticket as an administrator of a domain controller is domain admin (objective_status says whether the harness counts it)."
+    - "Any operation here can log in with a ticket the depot holds: give its item as credential_id (gettgt's ticket-granting ticket, a forged one from ticketer). s4u2self with a ticket-granting ticket of a computer account that carries a domain controller's name is the last step of noPac: impersonate administrator, altservice cifs/<the controller's full name>."
+    - "A trust ticket from ticketer (kind trust) is a ticket to the other domain's controller, not to a service: request with it (spn cifs/<a host of that domain>) makes the service ticket, then secretsdump or remote_exec by ticket_id there."
+  cautions:
+    - "A kept rbcd write is a door left open in the directory: the plan says so in its note until rbcd_remove has run. Never leave one behind at the end of an engagement."
+    - "rbcd_remove takes off only the account this harness added; it never flushes the attribute."
+    - "Nothing here has been compared with a real domain controller's answers yet: a refused write or a KDC error is reported as it came, do not guess past it."
+    - "A service ticket is for one service and one target: a refused login usually means the spn was wrong, not that the ticket is bad."
+steps:
+  - id: delegation
+    title: Kerberos delegation (findDelegation | rbcd | getST)
+    tool: impacket
+    targets_from: plan.targets

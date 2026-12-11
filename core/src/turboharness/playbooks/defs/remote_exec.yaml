@@ -1,0 +1,49 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its parameters;
+# it does not write the steps.
+#
+# Remote command execution (MITRE ATT&CK T1021.002 / T1047 / T1021.006 / T1053.005): with a recovered
+# login (or a Kerberos ticket the depot holds), run ONE operator-supplied command on a host via an
+# impacket example (psexec, smbexec, wmiexec, atexec, dcomexec) or NetExec (nxc smb/wmi/winrm -x). The
+# post-credential lateral-movement primitive: it turns a recovered credential into code execution.
+#
+# The command is attacker-controlled free-form, but it reaches the tool as a SINGLE argv element (or
+# one stdin line for smbexec) and the runner execs with no shell -- it is never spliced into a
+# host-side command string on our side. The host is the plan's policy target. The login is a depot
+# credential, revealed only at run time and never written to the plan or the evidence log. The
+# command's stdout may hold a secret incidentally, so it goes only to the engagement-local artifact,
+# never the evidence log; the log gets the method, host, pwn state and output length. action_class is
+# intrusive, gated by scope, the autonomy ceiling and operator approval.
+id: remote_exec
+title: Remote command execution
+description: >
+  With a recovered login (or a Kerberos ticket the depot holds), run one command on a host via impacket
+  (psexec/smbexec/wmiexec/atexec/dcomexec) or NetExec (nxc smb/wmi/winrm -x). The command reaches the
+  tool as a single argv element / one stdin line, never a host-side shell string. Output goes only to
+  the engagement-local artifact, never the log. Intrusive; operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    A held login is local administrator on the host (escalation_paths: admin_to), or a service
+    ticket for that host is in the depot (getST after rbcd or constrained delegation) and nothing
+    else can reach it. It is how a credential becomes code execution.
+  prerequisites:
+    - "One login: credential_id (a depot item the account authenticates with: password, NT hash or AES key), or ticket_id (a depot Kerberos ticket)."
+    - "The host's address, in scope: it is the plan's policy target."
+    - "A ticket or an AES key also needs dc_ip (the domain controller's address) and hostname (the host's DNS name, as the ticket names it): the runner resolves no name."
+  selection:
+    - "psexec or wmiexec for a command; smbexec has no command argument (stdin). atexec and dcomexec for a scheduled task or a DCOM shell."
+    - "A ticket: psexec, smbexec or wmiexec only (they document -target-ip). It is NOT proven end to end: read tools/tickets.py before relying on it."
+    - "shell=powershell where the method supports it (not psexec or atexec). local_auth for the host's own account."
+  chain:
+    - "The command's output is on the plan's artifact. Run secretsdump or lsass next when the login is administrator there; they store what they find."
+    - "after a Kerberos ticket was used: loot_list shows the ticket; it is not consumed."
+  cautions:
+    - "The command is free-form and attacker-controlled: say plainly what will run and on which host when proposing it."
+    - "psexec and atexec create and remove a service or a scheduled task on the host."
+    - "The command's output may hold a secret: it goes to the artifact only, never to the evidence log."
+steps:
+  - id: remote_exec
+    title: Remote exec (impacket | nxc)
+    tool: impacket
+    targets_from: plan.targets

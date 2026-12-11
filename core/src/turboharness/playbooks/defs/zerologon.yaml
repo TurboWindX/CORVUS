@@ -1,0 +1,40 @@
+id: zerologon
+title: Zerologon vulnerability check (CVE-2020-1472)
+description: >
+  Unauthenticated check: probes the DC's Netlogon RPC with an all-zero challenge. Detection only;
+  the destructive exploit (password reset) is refused. Result is metadata (vulnerable yes/no).
+  Intrusive (thousands of Netlogon auth probes); operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    Last, not first. When the map is done, the enumeration is done and no cheaper route is open
+    (resume_brief says the work is at the targeted step), and a domain controller has not been
+    checked for Zerologon (CVE-2020-1472); or when the operator asks for it by name. On an
+    unpatched one a client completes the authentication of its Netlogon channel with an all-zero
+    challenge, which is a route to every hash in the domain. That it needs no credential does not
+    make it an opening move: it is loud, and on a maintained domain controller every one of its
+    attempts is a failed logon for nothing.
+  prerequisites:
+    - "The domain controller's IP address, in scope: it is the plan's policy target (host). A host that is not a domain controller is answered as such."
+    - "Nothing else by default: the check runs as a null session."
+    - "Only where the host refuses a null session: any low-privilege domain account, as credential_id (a depot item holding its password), username and domain."
+  selection:
+    - "Leave credential_id, username and domain out for the null-session check. That is the normal run, and no secret is revealed from the depot."
+    - "Name all three together when the SMB connection needs a login: credential_id must hold a password (a hash or a key is refused), username is the account's name, domain its FQDN. The login opens the connection only; the probes themselves are unauthenticated."
+    - "Nothing else is adjustable: the module takes no options, and there is no mode that changes anything on the domain controller."
+  chain:
+    - "The result is metadata only (vulnerable, and a one-line detail): no secret is recovered and nothing is stored in the depot."
+    - "Vulnerable: propose it as a finding (finding_propose; evidence_search gives the line to quote)."
+    - "Exploitation is not offered here: the password-reset exploit is refused, and the relay tools have no scenario that turns it into a replication of the directory. Both are the operator's to run outside the harness; say so."
+  cautions:
+    - "The check sends up to 2000 Netlogon authentication attempts: on a patched domain controller every one of them is a failed logon. It is a loud check, by nature."
+    - "Before the targeted step, do not propose it. If it is proposed there anyway the plan carries a note that says it was proposed before its turn: read that as the harness saying so, and take the cheaper step it names first."
+    - "The exploit it points at sets the domain controller's machine-account password to empty and breaks the domain's replication until it is restored. The tool cannot perform it and has no parameter that could."
+    - "'target is probably not a DC' means host is not a domain controller. 'no conclusive result' means none of the module's lines came back: check that the connection was made (a host that refuses null sessions needs the login named above) and run it again."
+    - "Nothing here has been compared with a real domain controller's answers: the vulnerable, patched and not-a-DC lines are known from the module's source only."
+steps:
+  - id: zerologon
+    title: Zerologon check (nxc -M zerologon)
+    tool: nxc
+    targets_from: plan.targets

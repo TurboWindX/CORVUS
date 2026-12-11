@@ -1,0 +1,33 @@
+# Engagement file for a GOAD range on a Ludus host (lab). Copy the folder, put the
+# WireGuard profile Ludus gives you (`ludus user wireguard`) in vpn/ludus.conf, and
+# start with compose.yaml + compose.vpn.yaml.
+engagement: goad-ludus
+
+kind: lab
+
+# What this work is and who allowed it. For the record, the report and the assistant's
+# brief; it allows nothing by itself (the tiers below decide). Change it to what is true.
+authorization:
+  purpose: Security audit of an Active Directory lab range (GOAD on Ludus) to find the weaknesses an attacker would use, with evidence, so they can be fixed
+  authorized_by: the operator, who owns and runs the range
+  reference: own lab, no client
+
+window: {}
+
+# The gate brings the WireGuard tunnel up itself. Tool traffic leaves through wg0
+# or not at all; the plain network carries packets to the Ludus host's WireGuard
+# port and nothing else.
+egress:
+  chain:
+    - { name: ludus, type: wireguard, config: vpn/ludus.conf, adapter: wg0 }
+
+# The five GOAD machines: kingslanding .10, winterfell .11, castelblack .12,
+# meereen .13, braavos .14.
+in_scope:
+  cidrs:
+    - 10.2.10.0/24
+
+# The range router belongs to Ludus, not to the lab.
+excluded:
+  cidrs:
+    - 10.2.10.254/32

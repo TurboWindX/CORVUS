@@ -1,0 +1,9 @@
+{
+  "exit_code": 0,
+  "family": "impacket",
+  "masked_command": "addcomputer.py corp.example/testuser:******** -dc-ip 127.0.0.1 -computer-name TESTPC01$ -method SAMR",
+  "name": "addcomputer_closed",
+  "stderr": "",
+  "stdout": "Impacket v0.13.1 - Copyright Fortra, LLC and its affiliated companies \n\nCould not connect: [Errno 111] Connection refused\n",
+  "timed_out": false
+}

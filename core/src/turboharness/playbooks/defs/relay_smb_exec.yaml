@@ -1,0 +1,39 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:smb_exec" is a LOADABLE playbook that an
+# autonomy mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:smb_exec"
+title: "Relay -> SMB: execute command"
+description: >
+  Relay a coerced auth to SMB and run a command on the target.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When a host's machine account is an administrator of another host with 445 open and the goal
+    is to change something there, not to read it: for example to add an account we hold to its
+    local administrators. If the target's accounts are what is wanted, smb_dump does it with the
+    same setup and brings back hashes.
+  prerequisites:
+    - "The relay target (the host the command runs on): its address, in scope. It is the gated target of `relay_start`."
+    - "A victim whose machine account is an administrator of the relay target: its address, in scope, and a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`. The listener itself uses no credential of ours."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach."
+    - "The relay target must not require SMB signing. The harness has no check for it; the symptom is a relay that never lands."
+    - "Approvals: the listener, then each coercion, are separate intrusive acts. Each waits for the operator unless a mandate covers it (`autonomy_status`)."
+  selection:
+    - "`scenario` is `smb_exec`, and `command` is required: one line without control characters, at most 4096 characters. It runs on the relay target with the relayed account's rights."
+    - "The command runs again on every authentication the listener relays: each `relay_coerce` is another run. A command that must run once gets exactly one coercion."
+    - "Choose a command whose effect can be checked from here (a group membership, a file, a service), because its output is not returned. Once a login is held on the host, `remote_exec` is the tool for a command whose output matters."
+    - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
+    - "Every option of the other scenarios (template, escalate_user, add_computer, shadow_target, query) is refused here."
+  chain:
+    - "`relay_stop` tears the listener down. The harness records that a command was executed, in the evidence entry of the stop; no output and no loot come back."
+    - "Check the effect with a tool that reads: `remote_exec` or `secretsdump` as an account that was added, `host_details` for what the harness has recorded of the host."
+    - "If the command added a local administrator, what needs a login on that host follows: `secretsdump`, `lsass`, `remote_exec`."
+  cautions:
+    - "Nothing comes back: not the command's output and not an error. Whether it ran is known only from the record `relay_stop` writes, so verify the effect another way and never report success from the coercion alone."
+    - "The command runs as the coerced machine account, which must be an administrator of the target."
+    - "A command that changes the target is a change that stays: say exactly what was run, on which host and how it is undone, and prefer a change the operator asked for by name."
+    - "Reflective relays are not supported: coercing a host toward a listener pointed back at itself (the SMB reflection bypasses of 2025 and later) needs options the listener does not pass."
+    - "A listener is a live foothold: up, it catches and relays any authentication that reaches it, and it stays up until it is stopped. Call `relay_stop` when the work is done, and `list_relays` when it is unclear whether one is still up. Every `relay_coerce` also logs in to the victim and makes it authenticate toward the listener. Drive the listener with `relay_coerce` only: `coerce` is a plan of its own, and what it fires is not recorded on the relay session."
+    - "Nothing here has been run against a real host."
+steps: []

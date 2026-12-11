@@ -1,0 +1,9 @@
+{
+  "exit_code": 0,
+  "family": "certipy",
+  "masked_command": "certipy find -u testuser@corp.example -dc-ip 127.0.0.1 -vulnerable -stdout -enabled -hide-admins -timeout 5 -p ********",
+  "name": "certipy_find_closed",
+  "stderr": "Certipy v5.1.0 - by Oliver Lyak (ly4k)\n\n",
+  "stdout": "[-] Got error: socket connection error while opening: [Errno 111] Connection refused\n[-] Use -debug to print a stacktrace\n",
+  "timed_out": false
+}

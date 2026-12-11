@@ -1,0 +1,43 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+node_modules/
+gui/dist/
+/data/
+.env
+*.ovpn
+*.token
+
+# Client data never goes into the repository. Only the demo engagement is tracked.
+/engagements/*
+!/engagements/demo/
+*.auth
+*.pfx
+*.kirbi
+*.ccache
+*.kdbx
+
+# Local offline mirror of The Hacker Recipes (GPL-3.0, its own license). Kept as a local clone that
+# can be `git pull`ed, not vendored into this repo (license/redistribution is an open item; see the
+# tracked README in that dir). The markdown still ships into the core image via COPY core/src.
+/core/src/turboharness/knowledge/mirror/the-hacker-recipes/
+
+# Local-only Claude Code settings
+.claude/settings.local.json
+*.tsbuildinfo
+
+# Generated VPN lab material (keys, profiles)
+/lab/vpn/generated/
+
+# SSH keys for pivot VMs
+/vantage/hyperv/keys/
+
+# VPN profiles next to a lab engagement file (private keys)
+/lab/*/vpn/
+
+# Local internal working notes / agent discussions
+COVERAGE_GAPS.md
+DISCUSSION_*.md
+NEON_NOTES/
+TASKS_FOR_NEON*.md

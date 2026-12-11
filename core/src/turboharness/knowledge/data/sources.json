@@ -1,0 +1,23 @@
+{
+  "attack": {
+    "url": "https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack.json",
+    "license": "MITRE ATT&CK Terms of Use",
+    "retrieved": "2026-12-07",
+    "source_sha256": "539a843a7b53ed9749740b2123dddae3726b1a4831841c32aca740b011b910b5",
+    "count": 706
+  },
+  "wstg": {
+    "url": "https://raw.githubusercontent.com/OWASP/wstg/master/checklists/checklist.json",
+    "license": "CC-BY-SA-4.0",
+    "retrieved": "2026-12-07",
+    "source_sha256": "03c1358e94d3f983fbe81df74bbc86efe30fe48730bcb53fac48e7fa0387127f",
+    "count": 134
+  },
+  "cwe": {
+    "url": "https://cwe.mitre.org/data/csv/1000.csv.zip",
+    "license": "MITRE CWE Terms of Use",
+    "retrieved": "2026-12-07",
+    "source_sha256": "b3b8fc1bb6e2398ce4f1a7b0f5f74949f6cd568a26190d203e1103c3aafa6ff5",
+    "count": 956
+  }
+}

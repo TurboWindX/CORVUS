@@ -1,0 +1,53 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# DCSync (MITRE ATT&CK T1003.006): with replication rights (Domain/Enterprise Admin, or an
+# account granted DS-Replication-Get-Changes), ask a domain controller over the directory-
+# replication protocol for account secrets — exactly what a replica DC asks. It returns the NT
+# hash of every account in the domain, krbtgt included. The highest-impact credential operation
+# in AD: one run is the whole domain.
+#
+# Post-exploitation: it needs an already-privileged login (not a foothold). The DC's address is
+# the plan's policy target. The login is a depot credential, revealed only at run time and never
+# written to the plan or the evidence log. The dumped NT hashes go to the depot (encrypted) and
+# NOWHERE else on disk — the artifact holds account names only. action_class is intrusive, gated
+# by scope, the autonomy ceiling and operator approval. just_user scopes the dump to one account
+# (e.g. krbtgt) to shrink the blast radius.
+id: dcsync
+title: DCSync (NTDS replication)
+description: >
+  With a privileged login, replicate the domain's account secrets from a domain controller over
+  DRSUAPI, keeping the NT hashes in the depot (and nowhere else on disk). Optionally scope to a
+  single account. Intrusive, highest blast radius; operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When a held account can already replicate the domain: escalation_paths returns a dcsync step
+    for it, or directory_object shows it in Domain Admins, Enterprise Admins or the domain's
+    Administrators. It is the last step of a route, not a foothold, and once is enough.
+  prerequisites:
+    - "A held login with the two replication rights on the domain (a depot loot id with its password, NT hash or AES key): username names the account, credential_id the loot item. Without the rights the DC refuses."
+    - "The DC's address, in scope: it is the plan's policy target and goes in dc_ip. The domain's DNS name goes in domain."
+    - "The operator's approval: intrusive with the largest blast radius of any tool here, so it waits unless an intrusive-class mandate covers it."
+  selection:
+    - "Left alone, it replicates every account of the domain: all NT hashes, krbtgt included."
+    - "just_user names one account (its sAMAccountName, krbtgt for example) to dump instead of the whole domain. Use it to shrink the blast radius when one hash is all the route needs."
+    - "enabled_only true leaves out disabled accounts."
+    - "It always asks the DC over the replication protocol. There is no variant here that copies the database file."
+  chain:
+    - "Every NT hash lands in the depot (loot_list, kind hash, type nt), usable at once as credential_id for remote_exec, secretsdump, lsass or ldap_enum: pass-the-hash, nothing to crack."
+    - "krbtgt's hash is the key to forged tickets: ticketer with kind golden takes it as credential_id."
+    - "A hash for an account that is local administrator somewhere is a login there. directory_object says where an account is administrator."
+    - "A finished dcsync plan for a domain is one of the two ways objective_status recognizes domain admin. Then stop proposing plans and write the report."
+  cautions:
+    - "objective_status counts any finished dcsync plan for the domain as domain admin, even one scoped by just_user or one that came back with no accounts. Read the plan's account count before relying on it."
+    - "A plan that ends done with no accounts is not success: the usual cause is a login without the replication rights, which the DC refuses. evidence_search the step for the refusal."
+    - "Only NT hashes are kept. Machine accounts and password-history entries are dropped, and the Kerberos keys and any cleartext a full dump also holds are not stored."
+    - "The hashes are in the depot and nowhere else on disk: the plan's result and the log carry counts and account names only. From this run on the depot holds the whole domain."
+    - "Nothing here has been compared with a real domain controller's output: the parser matches the line shape NetExec prints, taken from its own code and never from a live dump."
+steps:
+  - id: dcsync
+    title: DCSync (NTDS replication)
+    tool: netexec
+    targets_from: plan.targets

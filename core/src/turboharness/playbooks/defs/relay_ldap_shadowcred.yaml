@@ -1,0 +1,39 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:ldap_shadowcred" is a LOADABLE playbook that an
+# autonomy mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:ldap_shadowcred"
+title: "Relay -> LDAP: Shadow Credentials (AD write)"
+description: >
+  Relay a coerced auth to LDAP and add a key credential (msDS-KeyCredentialLink). Modifies AD.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When a domain controller can be coerced toward another one. A computer may write its own
+    msDS-KeyCredentialLink attribute, so relaying DC01's authentication to DC02 adds a key to
+    DC01's account, and the certificate that comes with it authenticates as DC01. It serves the
+    same way for a coerced account that holds a write right on some other account.
+  prerequisites:
+    - "The relay target is a domain controller's address (the write goes over LDAPS, port 636), other than the victim where the victim is a domain controller. In scope; it is the gated target of `relay_start`."
+    - "`shadow_target`: the account to take over, by sAMAccountName (a computer account with its trailing $). The coerced account must be able to write that account's key-credential attribute: its own, for a coerced computer, or one it holds a write right on."
+    - "The victim: the address of the host whose account authenticates, in scope, and a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`."
+    - "The domain must support certificate pre-authentication with the key-credential attribute: a domain controller on Windows Server 2016 or later, whose domain controllers hold key pairs (a certificate authority or AD CS present)."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach. The listener, then each coercion, wait for the operator unless a mandate covers them (`autonomy_status`)."
+  selection:
+    - "`scenario` is `ldap_shadowcred`, and `shadow_target` is required."
+    - "The usual target is the coerced computer itself: victim DC01, relay target DC02, `shadow_target` DC01 with its trailing $. The write then needs no right beyond what a computer has on itself, and only works while that attribute holds no key yet."
+    - "Any other `shadow_target` needs the coerced account to hold a write right on it. Check with `escalation_paths` or `directory_object` before counting on it."
+    - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
+    - "Every option of the other scenarios (template, escalate_user, add_computer, command, query) is refused here."
+  chain:
+    - "`relay_stop` collects two depot items for the target account: the certificate (a certificate item) and its password (a password item). Find them with `loot_list`, searching the account."
+    - "With the two, their holder authenticates as the target (pass-the-certificate); for a domain controller that is the domain. No tool here logs in with a depot certificate: `shadowcred` is the route that recovers an NT hash inside the harness, and it needs a login with write rights on the target."
+    - "Say in the report that the account is held by certificate and that `objective_status` counts only what the harness can use itself."
+  cautions:
+    - "The key stays in the target's attribute: nothing reverts it, no tool here removes a key another run added, and the session's change stays open with a manual revert hint. Tell the operator at once."
+    - "The change record does not name the account: its object reads as a placeholder. Give the operator the `shadow_target` you passed, in the report."
+    - "The depot counts a certificate as a usable secret, so the target appears among held accounts and `escalation_paths` may build on it. The login tools take a password, NT hash or AES key and refuse a certificate item; say that is what is missing."
+    - "The listener relays over LDAPS and strips nothing from the authentication. The reference notes that an authentication coerced over SMB usually needs its message integrity check removed before it will relay to LDAP(S). Report a refusal, do not retry."
+    - "A listener is a live foothold: call `relay_stop` when done, and `list_relays` when it is unclear whether one is up. Every `relay_coerce` logs in to the victim and makes it authenticate toward the listener. Drive the listener with `relay_coerce` only: `coerce` is a plan of its own, and what it fires is not recorded on the relay session. `relay_status` does not say whether the relay landed; the loot appears at the stop."
+    - "Nothing here has been run against a real domain controller. A stop with no certificate may also be signing or channel binding required there, or a domain without the key-credential support above."
+steps: []

@@ -1,0 +1,39 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:smb_dump" is a LOADABLE playbook that an
+# autonomy mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:smb_dump"
+title: "Relay -> SMB: dump SAM"
+description: >
+  Relay a coerced auth to SMB and dump the target's SAM hashes (its local accounts). ntlmrelayx
+  does not dump LSA secrets on a relay: those need secretsdump with a login.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When a host's machine account is local administrator on another host with 445 open and no
+    login is held there. The cases the reference gives are an SCCM site server to its site
+    database server and a passive site server to the active one: coerce the first toward a
+    listener pointed at the second, and the second's local accounts are dumped.
+  prerequisites:
+    - "The relay target (the host to dump): its address, in scope. It is the gated target of `relay_start`."
+    - "A victim whose machine account is an administrator of the relay target: its address, in scope, and a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`. The listener itself uses no credential of ours."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach."
+    - "The relay target must not require SMB signing. The harness has no check for it; the symptom is a relay that never lands."
+    - "Approvals: the listener, then each coercion, are separate intrusive acts. Each waits for the operator unless a mandate covers it (`autonomy_status`)."
+  selection:
+    - "`scenario` is `smb_dump`; it has no option of its own. Every option of the other scenarios (template, escalate_user, add_computer, shadow_target, command, query) is refused here."
+    - "Use it when nothing is held on the target. Once a login is held there, `secretsdump`, `lsass` and `remote_exec` are the tools for that host: they need no listener and bring back more."
+    - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
+    - "One session has one relay target. A second host to dump is a second `relay_start`."
+  chain:
+    - "`relay_stop` collects the dump: each local account's NT hash lands in the depot as a hash item found on that host (loot_list by host). Nothing is collected before the stop."
+    - "Propose `crack` for the hashes. A local account that is administrator on the target is then a login for `remote_exec`, `secretsdump` or `lsass` there, by `credential_id`."
+    - "Hosts built from one image share local account hashes: `spray` reads the lockout policy first, so it is the way to test a cracked password on other hosts, never a guess by hand."
+  cautions:
+    - "Only the local accounts' NT hashes (the SAM) reach the depot. LSA secrets (service and autologon passwords, cached domain logons) are not collected by the harness even where the tool dumps them: `secretsdump` with a login the dump gives is the way to those."
+    - "The relayed session runs as the coerced machine account, which must be an administrator of the target. Without that the dump is refused and nothing lands."
+    - "Reflective relays are not supported: coercing a host toward a listener pointed back at itself (the SMB reflection bypasses of 2025 and later) needs options the listener does not pass. Victim and relay target are different hosts here."
+    - "A listener is a live foothold: up, it catches and relays any authentication that reaches it, and it stays up until it is stopped. Call `relay_stop` when the work is done, and `list_relays` when it is unclear whether one is still up."
+    - "Every `relay_coerce` logs in to the victim with the named credential and makes it authenticate toward the listener's address: visible in the victim's logs and on the network. Drive the listener with `relay_coerce` only: `coerce` is a plan of its own, and what it fires is not recorded on the relay session. `relay_status` says only that it was fired; the loot appears at `relay_stop`."
+    - "Nothing here has been run against a real host. A stop with no hashes is reported as no loot, without the reason."
+steps: []

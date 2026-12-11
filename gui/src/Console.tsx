@@ -1,0 +1,383 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, AssistantEvent, AssistantState, Plan } from "./api";
+import { Markdown } from "./Markdown";
+
+type Act = (fn: () => Promise<unknown>) => Promise<void>;
+export type ConsoleSize = "small" | "normal" | "tall";
+
+const PROVIDER_SHORT: Record<string, string> = {
+  anthropic: "Claude",
+  anthropic_api: "Claude API",
+  glm: "GLM",
+  gemini: "Gemini",
+  bedrock: "Bedrock",
+  openrouter: "OpenRouter",
+  ollama: "Ollama",
+  lmstudio: "LM Studio",
+  custom: "Custom",
+};
+
+/** One tool call with its answer folded under it. Tool answers carry text from targets: shown as text, never as markup. */
+function ToolCall({ call, result }: { call: AssistantEvent; result?: AssistantEvent }) {
+  let input = call.input ?? "";
+  try {
+    const parsed = JSON.parse(input);
+    input = Object.keys(parsed).length ? JSON.stringify(parsed) : "";
+  } catch {
+    /* keep as sent */
+  }
+  return (
+    <details className={`chat-tool${result && !result.ok ? " failed" : ""}`}>
+      <summary>
+        <span className="chat-tool-name">{call.harness ? call.name : `${call.name} (not a harness tool)`}</span>
+        <span className="chat-tool-input">{input}</span>
+        <span className="muted">{result ? (result.ok ? "answered" : "refused or failed") : "running…"}</span>
+      </summary>
+      {result && <pre>{result.text}</pre>}
+    </details>
+  );
+}
+
+/** Number of addresses in an IPv4 network written as a.b.c.d/n (0 when it is not one). */
+function size(network: string): number {
+  const [address, prefix = "32"] = network.split("/");
+  return address.includes(":") ? 0 : 2 ** (32 - Number(prefix));
+}
+
+/** A plan that needs the operator, or is running, pinned above the prompt: decide here, no page change. */
+function PlanMini({
+  plan,
+  act,
+  refresh,
+  signedIn,
+  details,
+}: {
+  plan: Plan;
+  act: Act;
+  refresh: () => void;
+  signedIn: boolean;
+  details: () => void;
+}) {
+  const pieces = plan.scope.flatMap((part) => part.pieces);
+  const allowed = pieces.filter((piece) => piece.verdict === "allow").reduce((sum, piece) => sum + size(piece.network), 0);
+  const trimmed = pieces.filter((piece) => piece.verdict !== "allow");
+  const call = (what: "approve" | "reject" | "cancel") =>
+    act(async () => {
+      await api(`/plans/${plan.id}/${what}`, {});
+      refresh();
+    });
+  const current = plan.steps.find((step) => step.status === "running" || step.status === "waiting_output");
+  const pending = plan.status === "pending_approval";
+
+  return (
+    <div className={`plan-mini ${plan.status}`}>
+      <div className="plan-mini-text">
+        <span className={`badge ${plan.status}`}>{pending ? "needs your approval" : plan.status.replace("_", " ")}</span>{" "}
+        <strong>{plan.title}</strong>{" "}
+        <span className="muted">
+          {plan.id} · by {plan.requested_by}
+        </span>
+        <div className="muted">
+          {plan.requested_targets.join(", ")} · {allowed} address(es) · {plan.port_range === "all" ? "all 65535 ports" : "top ports"} ·{" "}
+          {plan.profile}
+          {trimmed.length > 0 && (
+            <span className="trimmed" title={trimmed.map((piece) => `${piece.network}: ${piece.rule}`).join("\n")}>
+              {" "}
+              · {trimmed.length} part(s) trimmed by scope
+            </span>
+          )}
+        </div>
+        <div className="muted">
+          {pending
+            ? plan.steps.map((step) => step.title).join(" → ")
+            : current
+              ? `Now: ${current.title}`
+              : plan.status === "approved"
+                ? "Starting…"
+                : ""}
+        </div>
+      </div>
+      <div className="plan-mini-buttons">
+        {pending && (
+          <>
+            <button className="approve" disabled={!signedIn} onClick={() => call("approve")}>
+              Approve
+            </button>
+            <button disabled={!signedIn} onClick={() => call("reject")}>
+              Reject
+            </button>
+          </>
+        )}
+        {(plan.status === "running" || plan.status === "approved") && (
+          <button disabled={!signedIn} onClick={() => call("cancel")}>
+            Stop
+          </button>
+        )}
+        <button onClick={details}>{plan.status === "waiting_output" ? "Bring back output" : "Details"}</button>
+      </div>
+    </div>
+  );
+}
+
+const ACTIVE = ["pending_approval", "approved", "running", "waiting_output"];
+
+export function Console({
+  act,
+  signedIn,
+  plans,
+  refreshPlans,
+  chips,
+  kick,
+  ask,
+  openView,
+  size: height,
+  setSize,
+}: {
+  act: Act;
+  signedIn: boolean;
+  plans: Plan[];
+  refreshPlans: () => void;
+  chips: { label: string; text: string }[];
+  /** changes when something outside the console sent a message: look for the answer now */
+  kick: number;
+  ask: (text: string) => Promise<void>;
+  openView: (view: string) => void;
+  size: ConsoleSize;
+  setSize: (size: ConsoleSize) => void;
+}) {
+  const [state, setState] = useState<AssistantState | null>(null);
+  const [events, setEvents] = useState<AssistantEvent[]>([]);
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const last = useRef(0);
+  const bottom = useRef<HTMLDivElement>(null);
+  const busy = state?.busy ?? false;
+
+  const refresh = useCallback(async () => {
+    try {
+      const next = await api<AssistantState>(`/assistant?after=${last.current}`);
+      setState(next);
+      const fresh = next.events ?? [];
+      if ((next.last_seq ?? 0) < last.current) {
+        // a new conversation was started: what we hold is the old one
+        last.current = next.last_seq ?? 0;
+        setEvents(fresh);
+      } else if (fresh.length) {
+        last.current = fresh[fresh.length - 1].seq;
+        setEvents((held) => [...held, ...fresh.filter((event) => !held.some((old) => old.seq === event.seq))]);
+      }
+    } catch (err) {
+      setState({ configured: true, reachable: false, problem: (err as Error).message, busy: false, events: [] });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => void refresh(), busy ? 300 : 2500); // often while an answer is being written
+    return () => clearInterval(timer);
+  }, [refresh, busy, kick]);
+
+  const active = plans.filter((plan) => ACTIVE.includes(plan.status));
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: "end" });
+  }, [events.length, busy, active.length, height, state?.partial?.length]);
+
+  const send = (text: string) =>
+    act(async () => {
+      if (!text.trim()) return;
+      setSending(true);
+      try {
+        await ask(text.trim());
+        setDraft((held) => (held.trim() === text.trim() ? "" : held));
+        await refresh();
+      } finally {
+        setSending(false);
+      }
+    });
+
+  const configured = state?.configured !== false;
+  const results = new Map(events.filter((event) => event.kind === "tool_result").map((event) => [event.id, event]));
+  const needsProviderSetup = configured && signedIn && state?.reachable !== false && !state?.problem && state && !state.signed_in;
+  const blocked = !configured
+    ? "No assistant container in this instance. Use the Mission panel, or Claude Code in the operator workspace."
+    : !signedIn
+      ? "Log in with the operator passphrase (top right) to talk to the assistant and to approve plans."
+      : state && !state.reachable
+        ? `Assistant container unreachable: ${state.problem ?? ""}`
+        : state?.problem
+          ? state.problem
+          : needsProviderSetup
+            ? "Assistant provider is not signed in or configured yet. Pick Claude, Z.ai GLM, Gemini, OpenRouter, Bedrock, or local Ollama/LM Studio in Assistant settings."
+            : "";
+  const providerKey = state?.provider ?? "anthropic";
+  const providerLabel = PROVIDER_SHORT[providerKey] ?? providerKey;
+  const statusSummary = configured
+    ? `${state?.claude ? `Claude Code ${state.claude}` : "Claude Code"} · ${
+        state?.model ? `${providerKey}:${state.model}` : `${providerKey} default`
+      } · harness tools only, no shell, no web · ${state?.signed_in ? "ready" : "setup needed"}`
+    : "Assistant container not configured";
+
+  return (
+    <section className={`console ${height}`}>
+      <div className="console-head">
+        <strong>Assistant</strong>
+        <button
+          type="button"
+          className={`console-model-chip ${configured && state?.signed_in ? "ok" : "warn"}`}
+          title={`${statusSummary}\nClick to configure provider & model`}
+          onClick={() => openView("Assistant")}
+        >
+          <span className={`chip-dot ${configured && state?.signed_in ? "allow" : "ask"}`} aria-hidden="true" />
+          <span>{configured ? `${providerLabel} · ${state?.model || "default"}` : "not configured"}</span>
+        </button>
+        <span className="spacer" />
+        {configured && (
+          <label
+            className="auto"
+            title={
+              "When on, the harness asks the assistant to brief you when an engagement opens and each time a plan finishes. " +
+              "It can only propose: plans still wait for you." +
+              (state?.auto_note ? `\nNow: ${state.auto_note}` : "")
+            }
+          >
+            <input
+              type="checkbox"
+              checked={state?.auto_propose ?? false}
+              disabled={!signedIn}
+              onChange={(event) => act(async () => { await api("/assistant/auto", { enabled: event.target.checked }); await refresh(); })}
+            />
+            proposes on its own
+          </label>
+        )}
+        {state?.queued && <span className="muted" title="Will be sent when the current turn ends">⏳ queued</span>}
+        {busy && (
+          <button type="button" className="kill" disabled={!signedIn} onClick={() => act(() => api("/assistant/stop", {}))}>
+            Stop
+          </button>
+        )}
+        {configured && (
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={!signedIn || busy || events.length === 0}
+            title="The harness keeps plans, hosts and findings. Only the conversation starts over."
+            onClick={() =>
+              act(async () => {
+                await api("/assistant/reset", {});
+                last.current = 0;
+                setEvents([]);
+                await refresh();
+              })
+            }
+          >
+            New chat
+          </button>
+        )}
+        <div className="seg-group" role="group" aria-label="Console height">
+          {(["small", "normal", "tall"] as const).map((sz) => (
+            <button
+              key={sz}
+              type="button"
+              className={height === sz ? "active" : ""}
+              aria-pressed={height === sz}
+              onClick={() => setSize(sz)}
+            >
+              {sz}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {height !== "small" && (
+        <div className="chat-log">
+          {events.length === 0 && (
+            <div className="chat-notice">
+              {configured
+                ? "Say what you want in your own words, or pick a suggestion. Plans the assistant proposes appear right here for your decision."
+                : "Plans waiting for you appear here."}
+            </div>
+          )}
+          {events.map((event) => {
+            if (event.kind === "user" && event.origin === "harness")
+              return (
+                <details key={event.seq} className="chat-nudge">
+                  <summary>The harness asked the assistant to report (not typed by you)</summary>
+                  <div>{event.text}</div>
+                </details>
+              );
+            if (event.kind === "queued")
+              return <div key={event.seq} className="chat-msg user queued" title="Queued — sent when the current turn ends">⏳ {event.text}</div>;
+            if (event.kind === "user") return <div key={event.seq} className="chat-msg user">{event.text}</div>;
+            if (event.kind === "text")
+              return (
+                <div key={event.seq} className="chat-msg assistant rich">
+                  <Markdown text={event.text ?? ""} />
+                </div>
+              );
+            if (event.kind === "tool") return <ToolCall key={event.seq} call={event} result={results.get(event.id)} />;
+            if (event.kind === "notice") return <div key={event.seq} className="chat-notice">{event.text}</div>;
+            if (event.kind === "done" && !event.ok) return <div key={event.seq} className="chat-notice error">{event.error}</div>;
+            return null;
+          })}
+          {busy && state?.partial && (
+            <div className="chat-msg assistant rich writing">
+              <Markdown text={state.partial} />
+            </div>
+          )}
+          {busy && !state?.partial && <div className="chat-notice working">working…</div>}
+          <div ref={bottom} />
+        </div>
+      )}
+
+      {active.map((plan) => (
+        <PlanMini key={plan.id} plan={plan} act={act} refresh={refreshPlans} signedIn={signedIn} details={() => openView("Plans")} />
+      ))}
+
+      {blocked && (
+        <div className="console-blocked">
+          <span>{blocked}</span>
+          {needsProviderSetup && (
+            <button type="button" className="console-setup-btn" onClick={() => openView("Assistant")}>
+              Configure Assistant →
+            </button>
+          )}
+        </div>
+      )}
+      {!blocked && chips.length > 0 && (
+        <div className="chips">
+          {chips.map((chip) => (
+            <button key={chip.label} disabled={busy || sending} title={chip.text} onClick={() => void send(chip.text)}>
+              {chip.label}
+            </button>
+          ))}
+        </div>
+      )}
+      {configured && (
+        <form
+          className="chat-input"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void send(draft);
+          }}
+        >
+          <textarea
+            rows={height === "small" ? 1 : 2}
+            value={draft}
+            placeholder={busy ? "Working… type to queue a message for when it's done (Enter queues)" : "Message the assistant (Enter sends, Shift+Enter for a new line)"}
+            disabled={!!blocked}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                if (!sending) void send(draft);
+              }
+            }}
+          />
+          <button type="submit" className="send-btn" disabled={!!blocked || sending || !draft.trim()}>
+            {busy ? "Queue" : "Send"}
+          </button>
+        </form>
+      )}
+    </section>
+  );
+}

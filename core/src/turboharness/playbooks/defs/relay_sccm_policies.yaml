@@ -1,0 +1,36 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:sccm_policies" is a LOADABLE playbook that an
+# autonomy mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:sccm_policies"
+title: "Relay -> SCCM MP: request policies"
+description: >
+  Relay a coerced auth to an SCCM management point and request policies (network access account creds).
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When the scan or the collection points at an SCCM management point serving HTTP and a domain
+    computer can be coerced. A machine account that authenticates at the management point's
+    Windows-authenticated registration endpoint is, by default, registered as an approved device,
+    and the secret policies it can then request carry the Network Access Account's credentials.
+    Worth it when no domain login is held, or when the Network Access Account may be over-privileged.
+  prerequisites:
+    - "The relay target is the management point's address (the relay goes over HTTP), in scope. It is the gated target of `relay_start`."
+    - "The victim is any domain computer, because its machine account is what registers as a device: its address, in scope, and a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`."
+    - "The management point must accept NTLM over plain HTTP. One that requires HTTPS and client certificates refuses this relay."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach. The listener, then each coercion, wait for the operator unless a mandate covers them (`autonomy_status`)."
+  selection:
+    - "`scenario` is `sccm_policies`; it has no option. It registers a device as the relayed machine account and requests the policies of the default collections. Every option of the other scenarios (template, escalate_user, add_computer, shadow_target, command, query) is refused here."
+    - "The relayed account must be a machine account: a user's authentication does not register an approved device by default. So the victim is a computer, coerced as itself."
+    - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
+    - "One session has one relay target. A second management point is a second `relay_start`."
+  chain:
+    - "`relay_stop` collects: each Network Access Account lands in the depot as a password item with its account (loot_list, searching the account). Nothing is collected before the stop."
+    - "The Network Access Account is an ordinary domain account, usually unprivileged but often over-privileged. Propose `spray` to mark the password valid where it works, `directory_object` to see what the account belongs to, and `escalation_paths` once it is held."
+    - "The same credentials are stored, DPAPI-protected, on every enrolled client: `dpapi` on a client where an administrator login is held is the other way to them."
+  cautions:
+    - "Only the Network Access Account credentials are extracted. Secret policies can also hold task-sequence and collection-variable passwords; the harness has no parser for those, and the policy files are shredded with the listener's workspace at `relay_stop`."
+    - "`relay_status` never says whether a relay landed: a coercion shows as fired, and the accounts appear only at `relay_stop`. A stop with nothing may be the HTTP requirement above, SMB signing on the coerced path, or nothing coerced; the harness does not say which."
+    - "A listener is a live foothold: call `relay_stop` when done, and `list_relays` when it is unclear whether one is up. Every `relay_coerce` logs in to the victim and makes it authenticate toward the listener. Drive the listener with `relay_coerce` only: `coerce` is a plan of its own, and what it fires is not recorded on the relay session."
+    - "Nothing here has been run against a real SCCM site. The registration page the listener targets is the documented one and cannot be changed."
+steps: []

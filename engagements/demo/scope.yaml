@@ -1,0 +1,41 @@
+# Demo engagement: the throwaway lab network from compose.yaml (profile "lab").
+# Copy this folder per engagement and point TH_ENGAGEMENT at the copy.
+engagement: demo-lab
+
+# client (default) | lab | ctf. Decides how much autonomy can be switched on:
+# unattended mode (L3) is available on lab and ctf only for now, and mandates on
+# a client engagement must name the rules-of-engagement clause that permits them.
+kind: lab
+
+# Optional time window. Outside it, everything except passive actions is denied.
+window: {}
+#  not_before: 2026-12-01T08:00:00-05:00
+#  not_after:  2026-12-19T18:00:00-05:00
+
+# The one network adapter tool traffic may leave through: an interface name
+# (tun0) or a network the adapter has an address in. Enforced by a firewall in
+# the runner's network namespace; if the adapter is missing or down, nothing is
+# sent. Without this line nothing runs.
+egress:
+  adapter: 10.213.77.0/24
+
+# Signed-off targets.
+in_scope:
+  cidrs:
+    - 10.213.77.0/24
+
+# Hard deny. Nothing overrides these. Here: the Docker gateway and the runner itself.
+excluded:
+  cidrs:
+    - 10.213.77.1/32
+    - 10.213.77.2/32
+
+# Identity providers needed to log in. Normal authentication only.
+auth_dependency:
+  domains:
+    - login.microsoftonline.com
+
+# CDNs / SaaS in front of in-scope hosts. Never targeted directly.
+third_party_infra:
+  domains:
+    - "*.cloudflare.com"

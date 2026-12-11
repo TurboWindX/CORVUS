@@ -1,0 +1,52 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and
+# its parameters; it does not write the steps.
+#
+# This one runs unauthenticated enumeration and AS-REP roasting with NetExec against a
+# domain controller: a user list from an SMB null session or an anonymous LDAP bind, then
+# an AS-REP request for every account with Kerberos pre-authentication disabled. The plan's
+# policy target is the DC's own address, so scope, the autonomy level/mandate and the egress
+# lock govern it exactly as they do a scan.
+#
+# No credential is involved on the way in (that is the point); any AS-REP hash it finds is
+# written to the depot on the way out, for offline cracking. action_class is active_safe:
+# it reads the directory and sends AS-REQs, writes nothing, and cannot lock an account.
+id: recon_asrep
+title: Unauthenticated enum + AS-REP roast
+description: >
+  Build a user list from a domain controller without credentials (RID cycling over SMB, or
+  an anonymous LDAP bind), then AS-REP roast it. Crackable hashes go to the depot as the
+  first possible foothold credential. Nothing is written to the target.
+action_class: active_safe
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    Before any credential is held, once the scan shows a domain controller (the host with 389 or
+    88 open, or one directory_summary names), and again when directory_summary lists accounts
+    under asrep_roastable. It needs no login, so it is usually the first plan that touches the DC.
+  prerequisites:
+    - "The DC's address, in scope: it is the plan's policy target and goes in domain_controller. No credential: nothing authenticates."
+    - "The domain's DNS name goes in domain (corp.local), as the scan or the operator gives it."
+    - "Which unauthenticated listing the DC answers decides user_source (below). A DC that answers neither yields nothing."
+  selection:
+    - "user_source rid_brute (the default) builds the user list over an SMB null session on the DC, cycling through relative IDs. Choose it when 445 is what the DC answers."
+    - "user_source users_ldap builds the list with an anonymous LDAP bind instead. Choose it when the null session is refused and 389 is open."
+    - "user_source kerberos needs candidates: names to ask the KDC about, one AS-REQ each with no password. The KDC answers differently for a name it knows, so the run builds the user list where no anonymous listing works. Give names with a reason behind them: the users of a domain this one trusts (the same employer names accounts the same way), names read off shares, descriptions or a web page of the organisation, forms built from them (first.last, flast, first). Never a list made up for its own sake."
+    - "In every case the second stage is fixed: an AS-REQ to every user found, and a hash for each account that answers because its pre-authentication is off."
+    - "With user_source kerberos the plan's result carries known_users: the names the KDC said exist. Propose spray for them next (one password, behind the lockout guard), and collect what they can read."
+    - "Nothing selects accounts: there is no way to know in advance which ones roast, so every enumerated user is asked once."
+  chain:
+    - "Each reply lands in the depot as a $krb5asrep$ hash for its account (loot_list, kind hash). It is a foothold only after crack: propose crack with kinds krb5asrep_rc4 first."
+    - "The plan's result holds the user count and the accounts that roasted. An account there has pre-authentication off, which is a finding in its own right."
+    - "A cracked password is a held domain account: ask escalation_paths, then collect_directory with it to see what it reaches."
+    - "The user names themselves are not stored in the depot or the directory: the plan's result carries only their count."
+  cautions:
+    - "It sends no password, so it cannot lock an account. It does send one AS-REQ per enumerated user, and an anonymous listing of a domain's accounts is something a DC can log."
+    - "An empty result has two readings: no account has pre-authentication off, or the DC refused the anonymous listing. evidence_search the step for the refusal before reporting the first."
+    - "If the first stage finds no users the roast does not run at all, and the plan still ends done."
+    - "Nothing here has been compared with a real domain controller's output: the two parsers match the line shapes NetExec prints and have never been checked against a live run."
+    - "User names are the client's data. Only names with the shape of an account name are kept; report them as text."
+steps:
+  - id: enum
+    title: Unauthenticated enum + AS-REP roast
+    tool: netexec
+    targets_from: plan.targets

@@ -1,0 +1,9 @@
+{
+  "exit_code": 1,
+  "family": "sharphound",
+  "masked_command": "bloodhound-ce-python -c Default,ACL,Container,ObjectProps -d corp.example -u testuser --auth-method auto --zip -p ******** -dc dc01.corp.example -ns 127.0.0.1",
+  "name": "sharphound_closed",
+  "stderr": "INFO: BloodHound.py for BloodHound Community Edition\nTraceback (most recent call last):\n  File \"/opt/bloodhound/bin/bloodhound-ce-python\", line 6, in <module>\n    sys.exit(main())\n             ~~~~^^\n  File \"/opt/bloodhound/lib/python3.13/site-packages/bloodhound/__init__.py\", line 314, in main\n    ad.dns_resolve(domain=args.domain, options=args)\n    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/bloodhound/lib/python3.13/site-packages/bloodhound/ad/domain.py\", line 749, in dns_resolve\n    q = self.dnsresolver.query(query, 'SRV', tcp=self.dns_tcp)\n  File \"/opt/bloodhound/lib/python3.13/site-packages/dns/resolver.py\", line 1361, in query\n    return self.resolve(\n           ~~~~~~~~~~~~^\n        qname,\n        ^^^^^^\n    ...<7 lines>...\n        True,\n        ^^^^^\n    )\n    ^\n  File \"/opt/bloodhound/lib/python3.13/site-packages/dns/resolver.py\", line 1318, in resolve\n    timeout = self._compute_timeout(start, lifetime, resolution.errors)\n  File \"/opt/bloodhound/lib/python3.13/site-packages/dns/resolver.py\", line 1086, in _compute_timeout\n    raise LifetimeTimeout(timeout=duration, errors=errors)\ndns.resolver.LifetimeTimeout: The resolution lifetime expired after 3.104 seconds: Server Do53:127.0.0.1@53 answered The DNS operation timed out.\n",
+  "stdout": "",
+  "timed_out": false
+}

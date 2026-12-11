@@ -1,0 +1,36 @@
+id: nopac
+title: noPac vulnerability check (CVE-2021-42278/42287)
+description: >
+  Authenticated check: compares TGT-with-PAC vs TGT-without-PAC sizes to determine if the DC is
+  vulnerable to noPac. Check only; the exploit is a chain of other playbooks (ad_account, gettgt, delegation). Result is metadata (vulnerable yes/no +
+  TGT sizes). Intrusive (active Kerberos requests); operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When any domain login is held and the domain controllers have not been checked for noPac
+    (CVE-2021-42278 and CVE-2021-42287): an unpatched one lets a standard user pass as a domain
+    controller and dump the domain. It is a check of one vulnerability, so it comes at the
+    targeted step of an assessment: when the enumeration is done and no cheaper route is open
+    (resume_brief says so), or when the operator asks for it by name. Once per domain controller,
+    and its answer belongs in the report either way.
+  prerequisites:
+    - "Any domain account (a depot loot id: password, NT hash or AES key): username and credential_id. No privilege is needed."
+    - "The DC's IP address, in scope (`nxc smb <dc_ip> -M nopac`): it is the plan's policy target (dc_ip) and must be a literal IP address, not a hostname."
+    - "domain: the FQDN of the AD domain the account belongs to."
+  selection:
+    - "There is nothing to choose. The run makes two ticket requests as the account, one with a PAC and one without, and compares their sizes; the module takes no options, and no parameter here changes what it does."
+  chain:
+    - "The result is metadata only (vulnerable, and the two ticket sizes): no secret is recovered, and nothing is written to the directory or the depot."
+    - "Vulnerable: propose it as a finding (finding_propose; evidence_search gives the exact lines to quote). Then ldap_enum with module maq: the exploit starts with a machine account the standard user may create (addcomputer, whose default method creates it without the service principal names the exploit would otherwise have to clear), which a quota above zero allows."
+    - "The exploit, step by step: addcomputer (its default method creates the account without the service principal names); ad_account with action update and sam set to the domain controller's name without the $; gettgt under that name with the machine account's password; ad_account update again at once, sam set back; delegation s4u2self with that ticket (impersonate administrator, altservice cifs/<the controller's full name>); dcsync or secretsdump with the service ticket; addcomputer with operation delete. The order is in playbook(\"ad_account\")."
+    - "Not vulnerable: note it and move on. The patch level of the domain controllers is the finding."
+  cautions:
+    - "'no verdict' in the result means the check did not get both ticket sizes: a connection or a logon problem, not a patched domain controller. Fix the cause and run it again."
+    - "The verdict is an inference from how the domain controller answers the two requests, never from the exploit. Nothing here has been compared with a real domain controller's answers."
+    - "The run makes Kerberos requests as the named account. It saves no ticket and changes nothing, but it is intrusive and waits for approval like every other plan."
+steps:
+  - id: nopac
+    title: noPac check (nxc -M nopac)
+    tool: nxc
+    targets_from: plan.targets

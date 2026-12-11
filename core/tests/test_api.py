@@ -1,0 +1,183 @@
+import json
+import time
+
+from fastapi.testclient import TestClient
+
+from turboharness.api.app import create_app
+
+
+def client(settings, runner) -> TestClient:
+    app = create_app(settings, runner=runner)
+    c = TestClient(app, base_url="http://localhost:8787")
+    c.harness = app.state.harness
+    c.token = ""
+    return c
+
+
+PASSPHRASE = "correct horse battery"
+
+
+def sign_in(c: TestClient) -> None:
+    """First-run setup with the one-time token, then log in."""
+    assert c.get("/api/auth").json() == {"setup_required": True, "authenticated": False}
+    setup_token = c.harness.auth.setup_token
+    assert c.post("/api/setup", json={"setup_token": "x", "passphrase": PASSPHRASE}).status_code == 401
+    assert c.post("/api/setup", json={"setup_token": setup_token, "passphrase": PASSPHRASE}).status_code == 200
+    assert c.post("/api/setup", json={"setup_token": setup_token, "passphrase": PASSPHRASE}).status_code == 409
+    assert c.post("/api/login", json={"passphrase": "wrong wrong wrong"}).status_code == 401
+    c.token = c.post("/api/login", json={"passphrase": PASSPHRASE}).json()["token"]
+    auth = c.get("/api/auth", headers={"X-Operator-Token": c.token}).json()
+    assert auth == {"setup_required": False, "authenticated": True}
+
+
+def rpc(c: TestClient, method: str, params: dict | None = None, session: str | None = None, id_: int | None = 1):
+    body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if id_ is not None:
+        body["id"] = id_
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if session:
+        headers["mcp-session-id"] = session
+    response = c.post("/mcp", json=body, headers=headers)
+    assert response.status_code in (200, 202), response.text
+    payload = None
+    for line in response.text.splitlines():
+        if line.startswith("data:"):
+            payload = json.loads(line[5:])
+    if payload is None and response.text.strip().startswith("{"):
+        payload = response.json()
+    return payload, response.headers.get("mcp-session-id")
+
+
+def mcp_session(c: TestClient) -> str:
+    init, session = rpc(
+        c,
+        "initialize",
+        {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}},
+    )
+    assert init["result"]["serverInfo"]["name"] == "TurboHarness"
+    rpc(c, "notifications/initialized", session=session, id_=None)
+    return session
+
+
+def call(c: TestClient, session: str, name: str, arguments: dict) -> dict:
+    payload, _ = rpc(c, "tools/call", {"name": name, "arguments": arguments}, session=session, id_=7)
+    result = payload["result"]
+    assert not result.get("isError"), result
+    return result.get("structuredContent") or json.loads(result["content"][0]["text"])
+
+
+def test_brain_proposes_operator_approves(settings, runner):
+    with client(settings, runner) as c:
+        sign_in(c)
+        session = mcp_session(c)
+
+        tools, _ = rpc(c, "tools/list", session=session, id_=2)
+        names = {t["name"] for t in tools["result"]["tools"]}
+        assert {"scope_check", "scan_plan", "plan_status", "discovered_hosts", "network_status"} <= names
+        # the brain has no way to approve, submit output or touch the kill switch
+        banned = ("approve", "reject", "kill", "output", "submit", "confirm", "dismiss", "login", "setup")
+        assert not any(w in n for n in names for w in banned)
+        assert {"coverage", "evidence_search", "finding_propose", "list_findings"} <= names
+
+        check = call(c, session, "scope_check", {"target": "10.213.77.1"})
+        assert check["verdict"] == "deny" and check["tier"] == "excluded"
+
+        plan = call(c, session, "scan_plan", {"targets": ["10.213.77.0/24"], "profile": "fast"})
+        assert plan["status"] == "pending_approval"
+        assert "approve" in plan["operator_action"]
+        pid = plan["plan_id"]
+
+        # no token, wrong token: refused, nothing runs
+        assert c.post(f"/api/plans/{pid}/approve").status_code == 401
+        assert c.post(f"/api/plans/{pid}/approve", headers={"X-Operator-Token": "nope"}).status_code == 401
+        assert runner.requests == []
+
+        ok = c.post(f"/api/plans/{pid}/approve", headers={"X-Operator-Token": c.token})
+        assert ok.status_code == 200
+        for _ in range(200):
+            if c.get(f"/api/plans/{pid}").json()["status"] == "done":
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("plan did not finish")
+        assert c.post(f"/api/plans/{pid}/approve", headers={"X-Operator-Token": c.token}).status_code == 409
+
+        status = call(c, session, "plan_status", {"plan_id": pid})
+        assert [s["status"] for s in status["steps"]] == ["done", "done", "done"]
+        hosts = call(c, session, "discovered_hosts", {})
+        assert {h["address"] for h in hosts["hosts"]} == {"10.213.77.10", "10.213.77.11", "10.213.77.12"}
+        # text that came from targets is fenced with a per-response nonce
+        product = next(h for h in hosts["hosts"] if h["address"] == "10.213.77.10")["open_ports"][0]["product"]
+        assert product.startswith("<<data:") and "nginx" in product and product.endswith(">>")
+        again = call(c, session, "discovered_hosts", {})
+        other = next(h for h in again["hosts"] if h["address"] == "10.213.77.10")["open_ports"][0]["product"]
+        assert other != product  # new nonce every response
+        assert all(isinstance(v, int) for s in status["steps"] for v in s["result"].values())
+
+        # coverage and a finding, proposed by the brain, decided by the operator
+        gaps = call(c, session, "coverage", {})["gaps"]
+        assert {g["kind"] for g in gaps} == {"ports_partly_scanned"}
+        found = call(c, session, "evidence_search", {"plan_id": pid, "step_id": "services", "text": "redis"})
+        assert found["lines"] and found["lines"][0].startswith("<<data:")
+        refused = call(c, session, "finding_propose", {
+            "title": "Invented", "severity": "high", "asset": "10.213.77.11:6379/tcp", "description": "x",
+            "evidence": [{"plan_id": pid, "step_id": "services", "quote": "requirepass is not set"}]})
+        assert "not found verbatim" in refused["error"]
+        filed = call(c, session, "finding_propose", {
+            "title": "Redis exposed on the network", "severity": "medium", "asset": "10.213.77.11:6379/tcp",
+            "description": "Service reachable from the vantage point.",
+            "evidence": [{"plan_id": pid, "step_id": "services", "quote": 'portid="6379"'}]})
+        assert filed["status"] == "proposed"
+        fid = filed["finding_id"]
+        assert c.post(f"/api/findings/{fid}/confirm").status_code == 401
+        confirmed = c.post(f"/api/findings/{fid}/confirm", headers={"X-Operator-Token": c.token})
+        assert confirmed.json()["status"] == "confirmed" and confirmed.json()["decided_by"] == "operator"
+        listed = call(c, session, "list_findings", {})
+        listed = listed.get("result", listed) if isinstance(listed, dict) else listed
+        assert listed["findings"][0]["finding_id"] == fid and listed["findings"][0]["status"] == "confirmed"
+        assert "findings 0 proposed, 1 confirmed" in listed["harness_status"]
+        assert c.get("/api/coverage").json()["ranges"][0]["percent"] == 100.0
+
+        graph = c.get("/api/graph").json()
+        kinds = [n["kind"] for n in graph["nodes"]]
+        assert kinds.count("host") == 3 and kinds.count("service") == 2 and kinds.count("vantage") == 1
+        assert kinds.count("finding") == 1
+
+        evidence = c.get("/api/evidence").json()
+        assert evidence["intact"] is True
+
+
+def test_network_overlay_and_kill_switch(settings, runner):
+    with client(settings, runner) as c:
+        sign_in(c)
+        net = c.get("/api/network").json()
+        assert net["overlay"]["in_scope_reachable"] == ["10.213.77.0/24"]
+        assert net["overlay"]["in_scope_no_route"] == []
+        # routed but nobody signed off on it; the control network is hidden
+        assert net["overlay"]["reachable_not_in_scope"] == ["192.168.50.0/24"]
+
+        assert c.post("/api/killswitch", json={"engaged": True}).status_code == 401
+        auth = {"X-Operator-Token": c.token}
+        assert c.post("/api/killswitch", json={"engaged": True}, headers=auth).json() == {"kill_switch": True}
+        assert c.get("/api/engagement").json()["kill_switch"] is True
+        c.post("/api/killswitch", json={"engaged": False}, headers=auth)
+        assert c.get("/api/engagement").json()["kill_switch"] is False
+
+
+def test_foreign_host_header_rejected(settings, runner):
+    app = create_app(settings, runner=runner)
+    with TestClient(app, base_url="http://evil.example") as c:
+        assert c.get("/api/engagement").status_code == 400
+
+
+def test_no_secret_reaches_disk_or_log(settings, runner, capsys):
+    with client(settings, runner) as c:
+        sign_in(c)
+        c.post("/api/logout", headers={"X-Operator-Token": c.token})
+        assert c.get("/api/auth", headers={"X-Operator-Token": c.token}).json()["authenticated"] is False
+        everything = "".join(
+            p.read_text(encoding="utf-8", errors="ignore") for p in settings.data_dir.rglob("*") if p.is_file()
+        )
+        assert PASSPHRASE not in everything and c.token not in everything
+        kinds = [r["kind"] for r in c.get("/api/evidence").json()["records"]]
+        assert "operator_setup" in kinds and "operator_login" in kinds and "auth_failed" in kinds

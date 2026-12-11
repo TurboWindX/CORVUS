@@ -1,0 +1,143 @@
+# TurboHarness, first slice.
+#
+#   docker compose --profile lab up --build     core + runner + throwaway lab targets
+#   docker compose up --build                   core + runner only
+#
+# GUI and MCP endpoint: http://127.0.0.1:8787  (published on loopback only)
+
+name: turboharness
+
+x-build: &build
+  context: .
+  dockerfile: core/Dockerfile
+
+services:
+  core:
+    build: { <<: *build, target: core }
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_ENGAGEMENTS_DIR: /engagements
+      TH_RUNNER_URL: http://10.213.250.3:8790
+      TH_CONTROL_NET: 10.213.250.0/29
+      TH_ASSISTANT_URL: http://10.213.251.3:8792
+    volumes:
+      - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
+      - th-engagements:/engagements
+      - th-data:/data
+    ports:
+      - "127.0.0.1:8787:8787"
+    networks:
+      edge: {}
+      control: { ipv4_address: 10.213.250.2 }
+      brain: { ipv4_address: 10.213.251.2 }
+    depends_on: [runner]
+    restart: unless-stopped
+
+  # The assistant for the GUI's chat panel: unmodified Claude Code, signed in by the
+  # operator (subscription, no API key), with the harness MCP tools and none of its own.
+  # It never sees the engagement folder, the data volume or the runner. Its home volume
+  # holds the sign-in and the conversation; sign in once with
+  #   docker compose exec assistant claude
+  assistant:
+    build: { <<: *build, target: assistant }
+    environment:
+      TH_ASSISTANT_BIND: 10.213.251.3
+      TH_CORE_ADDR: 10.213.251.2:8787
+    volumes:
+      - th-assistant:/home/th
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      brain: { ipv4_address: 10.213.251.3 }
+      brain-out: {}
+    restart: unless-stopped
+
+  # Egress gate: owns the network namespace the runner lives in, and installs a
+  # firewall whose only way out is the adapter named in scope.yaml (egress.adapter).
+  # The runner has no right to change it. No adapter, or adapter down: nothing leaves.
+  gate:
+    build: { <<: *build, target: runner }
+    command: ["python", "-m", "turboharness", "gate"]
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_ENGAGEMENTS_DIR: /engagements
+      TH_CONTROL_NET: 10.213.250.0/29
+    volumes:
+      - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
+      - th-engagements:/engagements:ro
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun"]
+    networks:
+      control: { ipv4_address: 10.213.250.3 }
+      lab: { ipv4_address: 10.213.77.2 }
+      uplink: {}
+    healthcheck:
+      test: ["CMD", "python", "-m", "turboharness", "gate-check"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  runner:
+    build: { <<: *build, target: runner }
+    environment:
+      TH_ENGAGEMENT_DIR: /engagement
+      TH_ENGAGEMENTS_DIR: /engagements
+      # Listen on the control network only, so targets cannot reach the job API.
+      TH_RUNNER_BIND: 10.213.250.3
+      TH_EGRESS_GATE: http://127.0.0.1:8791
+    volumes:
+      - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
+      - th-engagements:/engagements:ro
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    # No network of its own: it shares the gate's, and starts only once the lock is in place.
+    network_mode: service:gate
+    depends_on:
+      gate: { condition: service_healthy, restart: true }
+    restart: unless-stopped
+
+  # --- throwaway targets, profile "lab" ------------------------------------
+  lab-web:
+    image: nginx:1.27-alpine
+    profiles: [lab]
+    networks: { lab: { ipv4_address: 10.213.77.10 } }
+
+  lab-cache:
+    image: redis:7-alpine
+    profiles: [lab]
+    networks: { lab: { ipv4_address: 10.213.77.11 } }
+
+  lab-idle:
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+    profiles: [lab]
+    networks: { lab: { ipv4_address: 10.213.77.12 } }
+
+networks:
+  # Lets the core publish its port to the host. Nothing else lives here.
+  edge: {}
+  # Core <-> runner only. No route out.
+  control:
+    internal: true
+    ipam: { config: [{ subnet: 10.213.250.0/29 }] }
+  # Core <-> assistant only. No route out.
+  brain:
+    internal: true
+    ipam: { config: [{ subnet: 10.213.251.0/29 }] }
+  # The assistant's way to Anthropic.
+  brain-out: {}
+  # Stand-in for a client network. No route out, so the runner can only reach
+  # the lab targets. A real engagement replaces this with a vantage network.
+  lab:
+    internal: true
+    ipam: { config: [{ subnet: 10.213.77.0/24 }] }
+  # Outbound carrier network for VPN hops configured in egress.chain (dropped by nftables otherwise).
+  uplink: {}
+
+volumes:
+  th-data: {}
+  th-engagements: {}
+  th-assistant: {}

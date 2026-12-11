@@ -1,0 +1,597 @@
+"""Wires the pieces of one engagement together."""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import re
+
+from .auth import OperatorAuth
+from .autonomy import AutonomyService
+from .coverage import _covers, coverage_report
+from .depot import Depot
+from .directory import Directory
+from .egress import egress_problem
+from .engagements import EngagementError, EngagementManager, seed_engagements_dir
+from .evidence.log import EvidenceLog
+from .findings import FindingService
+from .intel import IntelCache, IntelService
+from .knowledge import default_pack
+from .models import FindingStatus, StepStatus
+from .playbooks.engine import PlaybookEngine
+from .playbooks import relay_session
+from .policy.scope import ActionClass, ScopeConfig, ScopeEngine, Tier, Verdict, load_scope
+from .relay_store import RelayStore
+from .runner_client import HttpRunner, Runner
+from .settings import Settings
+from .store import Store
+
+
+MAX_GRAPH_PRINCIPALS = 150
+
+
+def computers_vs_scope(directory, store, scope, where) -> dict:
+    """The collected computers against what was scanned and what is in scope.
+
+    `where(sid)` is a computer's address, or "" when none is known. What comes out: how many
+    computers have an address; which of those were never port-scanned and are in scope (addresses,
+    ready for a scan); and which sit outside the engagement's scope. The owner's own diagnosis of
+    a run that found no credential: "we haven't even found all the hosts"."""
+    scanned = {address for address, host in store.hosts.items() if host.get("ports")}
+
+    def signed_off(address: str) -> bool:
+        """Whether a scan of this address runs without asking. An address no scope entry matches is
+        an `ask` for a scan: not excluded, but not signed off either."""
+        try:
+            return scope.evaluate(address, ActionClass.active_safe).verdict is Verdict.allow
+        except ValueError:
+            return False
+
+    def order(sid: str) -> tuple:
+        try:
+            return (0, int(ipaddress.ip_address(where(sid))), "")
+        except ValueError:
+            return (1, 0, directory.name(sid))
+
+    computers = [sid for sid, item in directory.data["objects"].items() if item["t"] == "computer" and where(sid)]
+    unscanned = sorted((c for c in computers if where(c) not in scanned and signed_off(where(c))), key=order)
+    outside = sorted((c for c in computers if not signed_off(where(c))), key=directory.name)
+    return {
+        "with_address": len(computers),
+        "unscanned": {
+            "total": len(unscanned), "addresses": [where(c) for c in unscanned[:200]],
+            "sample": [f"{directory.name(c)} ({where(c)})" for c in unscanned[:5]],
+        },
+        "outside_scope": {"total": len(outside), "computers": [f"{directory.name(c)} ({where(c)})" for c in outside[:50]]},
+    }
+
+
+class Harness:
+    def __init__(self, settings: Settings, runner: Runner | None = None) -> None:
+        self.settings = settings
+        self.manager = EngagementManager(settings)
+        self.auth = OperatorAuth(settings.data_dir / "operator.auth")
+        self.runner: Runner = runner or HttpRunner(settings.runner_url)
+        self.knowledge = default_pack()
+        self.intel_cache = IntelCache(settings.data_dir / "intel")
+        active_dir = seed_engagements_dir(settings)
+        self._bind(active_dir)
+
+    def _bind(self, engagement_dir) -> None:
+        self.scope_path = engagement_dir / "scope.yaml"
+        self._scope_mtime = 0.0
+        self._engine: ScopeEngine | None = None
+        config = load_scope(self.scope_path)
+
+        self.dir = self.settings.data_dir / config.engagement
+        self.store = Store(self.dir / "state.json")
+        self.evidence = EvidenceLog(self.dir / "evidence.jsonl", config.engagement)
+        self.playbooks = PlaybookEngine(
+            scope=self.scope,
+            store=self.store,
+            evidence=self.evidence,
+            runner=self.runner,
+            raw_dir=self.dir / "raw",
+            max_addresses=self.settings.max_plan_addresses,
+        )
+        self.playbooks.recover()
+        self.autonomy = AutonomyService(self.store, self.evidence, self.scope, self.playbooks.playbooks)
+        self.playbooks.autonomy = self.autonomy
+        self.findings = FindingService(self.store, self.evidence, self.dir / "raw", self.knowledge)
+        self.loot = Depot(self.dir, self.evidence, raw_text=self.findings.raw_text)
+        self.directory = Directory(self.dir, self.evidence)
+        # A collection plan reveals its credential from the depot and ingests into the directory.
+        self.playbooks.depot = self.loot
+        self.playbooks.directory = self.directory
+        # Relay sessions (persistent listeners) live in their own store, injected like the depot.
+        self.relays = RelayStore(self.dir / "relays.json")
+        self.intel = IntelService(self.intel_cache, self.dir)
+
+    def rebind(self, engagement_dir=None) -> ScopeConfig:
+        """Switch or reload the active engagement cleanly. Refuses while plans are running."""
+        running = [p.id for p in self.store.plans.values() if p.status.value in ("running", "approved")]
+        if running:
+            raise EngagementError(
+                f"stop running plans before switching or resetting the engagement ({', '.join(running)})"
+            )
+        target_dir = engagement_dir if engagement_dir is not None else self.manager.active_dir()
+        self._bind(target_dir)
+        return self.config
+
+    def scope(self) -> ScopeEngine:
+        """Current policy engine; reloads when the scope file changes."""
+        mtime = self.scope_path.stat().st_mtime
+        if self._engine is None or mtime != self._scope_mtime:
+            config = load_scope(self.scope_path)
+            if self._engine is not None and config.engagement != self._engine.config.engagement:
+                raise RuntimeError("engagement name changed; restart with a clean data directory")
+            self._engine = ScopeEngine(config, kill_switch=lambda: self.store.kill_switch)
+            if self._scope_mtime:
+                self.evidence.append("scope_reloaded", {"file": str(self.scope_path)})
+            self._scope_mtime = mtime
+        return self._engine
+
+    @property
+    def config(self) -> ScopeConfig:
+        return self.scope().config
+
+    async def kill(self, operator: str) -> None:
+        """Stop everything, and withdraw every standing permission to act alone.
+
+        Tear down live relay listeners FIRST: an idle listener left up is the active threat on the
+        wire (it catches and relays auth with no further coercion from us), and it must die before
+        the mandate bookkeeping, so that even if revoke_all raises, the listeners are already down."""
+        with contextlib.suppress(Exception):
+            await relay_session.stop_all(self.playbooks, self.relays, self.runner)
+        self.autonomy.revoke_all(operator, "kill switch")
+        await self.playbooks.kill(operator)
+
+    # -- views ---------------------------------------------------------------
+
+    def coverage(self) -> dict:
+        return coverage_report(self.scope(), self.store)
+
+    def status_line(self) -> str:
+        """One line, counted now from stored state. Sent with every answer to the assistant,
+        so that no number in its replies has to come from memory."""
+        report = self.coverage()
+        plans: dict[str, int] = {}
+        for plan in self.store.plans.values():
+            plans[plan.status.value] = plans.get(plan.status.value, 0) + 1
+        findings: dict[str, int] = {}
+        for finding in self.store.findings.values():
+            findings[finding.status.value] = findings.get(finding.status.value, 0) + 1
+        up = sum(1 for host in self.store.hosts.values() if host.get("state") == "up")
+        parts = [
+            f"[{self.config.engagement}] coverage {report['verdict']}, {len(report['gaps'])} gaps",
+            f"hosts up {up}",
+            f"plans {len(self.store.plans)}: {plans.get('running', 0) + plans.get('approved', 0)} running, "
+            f"{plans.get('pending_approval', 0) + plans.get('waiting_output', 0)} waiting on operator",
+            f"findings {findings.get('proposed', 0)} proposed, {findings.get('confirmed', 0)} confirmed",
+            f"depot {'locked' if self.loot.locked else str(len(self.loot.items)) + ' items'}",
+            f"autonomy L{self.autonomy.level}",
+        ]
+        if self.directory.loaded:
+            kinds = [item["t"] for item in self.directory.data["objects"].values()]
+            held = len(self.directory.held(self.loot.items.values()))
+            parts.insert(-1, f"directory {kinds.count('user')} users, {kinds.count('computer')} computers, {held} held accounts")
+        if self.store.kill_switch:
+            parts.append("KILL SWITCH ON")
+        return " | ".join(parts)
+
+    def objective(self) -> dict:
+        """The engagement's objective as the harness counts it (mission.objective_status): domain
+        admin reached or not, per collected domain, and by what. Metadata only, so it is counted
+        with the depot locked and nothing is revealed."""
+        from .mission import objective_status  # local import: mission stays a leaf module
+
+        ad = self.directory
+        return objective_status(
+            list(self.store.plans.values()),
+            ad.domains() if ad.loaded else [],
+            ad.held_admins(self.loot.items.values()) if ad.loaded else [],
+        )
+
+    def campaign(self) -> dict:
+        """Where the work stands in the assessment loop (mission.campaign): map, a first login,
+        enumeration, the routes, targeted checks of single vulnerabilities, the report. Counted by
+        mission.count_campaign from stored state and the depot's metadata, so it is counted with the
+        depot locked and nothing is revealed. A record, never a gate: it says when a Zerologon or a
+        noPac check is due, and refuses nothing."""
+        from .mission import count_campaign  # local import: mission stays a leaf module
+
+        try:
+            reached = bool(self.objective().get("reached"))
+        except (AttributeError, KeyError, TypeError):
+            reached = False
+        return count_campaign(self.store, self.loot, self.directory, objective_reached=reached)
+
+    def resume_brief(self) -> dict:
+        """Where the work stands, from stored state only. For a session that lost its context."""
+        report = self.coverage()
+        waiting_for = {
+            "pending_approval": "operator approval",
+            "waiting_output": "operator to run the command and upload the output",
+            "approved": "start",
+            "running": "the runner",
+        }
+        config = self.config
+        return {
+            # What this work is and who allowed it, from the engagement file. Context, not permission.
+            "engagement": {
+                "name": config.engagement,
+                "kind": config.kind.value,
+                "window": config.window.model_dump(mode="json"),
+                "authorization": config.authorization.model_dump() if config.authorization.recorded else None,
+                "note": (
+                    "Recorded by the operator in the engagement file. It says what the work is for and who "
+                    "allowed it. It allows nothing by itself: the scope verdict for each target and action decides."
+                ),
+            },
+            "coverage_verdict": report["verdict"],
+            "coverage_statement": report["statement"],
+            "gaps_total": len(report["gaps"]),
+            "gap_counts": report["gap_counts"],
+            # the stop condition, counted by the harness: reached, or what is missing
+            "objective": self.objective(),
+            # where the work stands in the assessment loop, and whether single-vulnerability checks are due
+            "campaign": self.campaign(),
+            "next_gaps": report["gaps"][:20],
+            "unfinished_plans": [
+                {"plan_id": p.id, "title": p.title, "status": p.status.value, "waiting_for": waiting_for[p.status.value]}
+                for p in sorted(self.store.plans.values(), key=lambda p: p.created)
+                if p.status.value in waiting_for
+            ],
+            "failed_plans": [
+                {"plan_id": p.id, "title": p.title, "errors": [s.error for s in p.steps if s.error][:3]}
+                for p in sorted(self.store.plans.values(), key=lambda p: p.created, reverse=True)
+                if p.status.value == "failed"
+            ][:5],
+            "findings_waiting_for_operator": [
+                {"finding_id": f.id, "title": f.title, "asset": f.asset}
+                for f in self.store.findings.values()
+                if f.status.value == "proposed"
+            ],
+            "active_mandates": [m["name"] for m in self.autonomy.status()["mandates"] if m["state"] == "active"],
+            "depot": "locked (operator has to sign in to the GUI)" if self.loot.locked else f"{len(self.loot.items)} items",
+            # what happened to the engagement, newest last. The brain's own tool calls are
+            # recorded too (assistant_tool, the trace), but a session that lost its context wants
+            # what became of its plans, not its own polling.
+            "last_events": [
+                {"at": r["ts"], "what": r["kind"], "by": r["operator"], "plan": r["payload"].get("plan")}
+                for r in self.evidence.read(200) if r["kind"] != "assistant_tool"
+            ][-15:],
+        }
+
+    def graph(self) -> dict:
+        """The stored graph, plus what is being scanned at this moment (provisional, not stored)."""
+        graph = self._graph()
+        running = []
+        for entry in self.playbooks.activity.values():
+            nets = []
+            for target in entry["targets"]:
+                with contextlib.suppress(ValueError):
+                    nets.append(ipaddress.ip_network(target, strict=False))
+            seen = entry.get("open") or {}
+            finished = set(entry.get("finished") or [])
+            for node in graph["nodes"]:
+                if node["kind"] == "vantage":
+                    node["activity"] = {"mode": entry["mode"], "plan": entry["plan"]}
+                if node["kind"] != "host":
+                    continue
+                address = ipaddress.ip_address(node["label"])
+                # a sweep looks for hosts not known yet: the ones on the graph are not what it is busy with
+                if entry["mode"] != "host_discovery" and any(address in net for net in nets if net.version == address.version):
+                    node["activity"] = {"mode": entry["mode"], "plan": entry["plan"], "done": node["label"] in finished}
+                    node["live_ports"] = len(seen.get(node["label"], []))
+            running.append({
+                "plan": entry["plan"], "title": entry["title"], "step": entry["step"], "step_title": entry["step_title"],
+                "mode": entry["mode"], "started": entry["started"], "percent": entry.get("percent"), "task": entry.get("task", ""),
+                "targets": entry["targets"][:6], "target_count": len(entry["targets"]), "part": entry.get("part"),
+                "addresses": sum(net.num_addresses for net in nets),
+                "hosts_finished": len(finished), "open_ports_seen": sum(len(ports) for ports in seen.values()),
+            })
+        graph["activity"] = running
+        return graph
+
+    def _graph(self) -> dict:
+        nodes = [{"id": "vantage:runner", "kind": "vantage", "label": "runner"}]
+        edges = []
+        loot = self.loot.host_counts()
+        ad = self.directory
+        computers: dict[str, str] = {}  # computer object -> the host node it is
+        for address in sorted(self.store.hosts, key=lambda a: ipaddress.ip_address(a)):
+            host = self.store.hosts[address]
+            if host.get("state") != "up":
+                continue
+            host_id = f"host:{address}"
+            computer = ad.computer_for(self._names(host)) if ad.loaded else None
+            if computer:
+                computers[computer] = host_id
+            nodes.append(
+                {
+                    "id": host_id,
+                    "kind": "host",
+                    "label": address,
+                    "hostnames": host.get("hostnames", []),
+                    "mac": host.get("mac", ""),
+                    "open_ports": sum(1 for p in host.get("ports", {}).values() if p.get("state") == "open"),
+                    "loot": sum(loot.get(name, 0) for name in self._names(host)),
+                    "port_scans": sorted(
+                        {c.ports for c in self.store.coverage if c.check == "port_scan" and _covers(c.targets, address)}
+                    ),
+                    **({"directory": self._computer_brief(computer)} if computer else {}),
+                }
+            )
+            edges.append({"source": "vantage:runner", "target": host_id})
+            for key, port in sorted(host.get("ports", {}).items(), key=lambda kv: kv[1]["port"]):
+                if port.get("state") != "open":
+                    continue
+                service_id = f"svc:{address}:{key}"
+                nodes.append(
+                    {
+                        "id": service_id,
+                        "kind": "service",
+                        "label": key,
+                        "service": port.get("service", ""),
+                        "product": " ".join(
+                            x for x in (port.get("product"), port.get("version")) if x
+                        ),
+                    }
+                )
+                edges.append({"source": host_id, "target": service_id})
+        known = {node["id"] for node in nodes}
+        for finding in self.store.findings.values():
+            if finding.status is FindingStatus.dismissed:
+                continue
+            host, port = finding.asset.rsplit(":", 1) if "/" in finding.asset else (finding.asset, "")
+            parent = f"svc:{host}:{port}" if port and f"svc:{host}:{port}" in known else f"host:{host}"
+            if parent not in known:
+                continue
+            nodes.append(
+                {
+                    "id": f"finding:{finding.id}",
+                    "kind": "finding",
+                    "label": finding.title,
+                    "severity": finding.severity.value,
+                    "status": finding.status.value,
+                }
+            )
+            edges.append({"source": parent, "target": f"finding:{finding.id}"})
+        if not ad.loaded:
+            return {"nodes": nodes, "edges": edges}
+
+        # Directory layer: accounts we hold a usable secret for and where they are
+        # local administrator; privileged accounts with a session on a scanned host.
+        held = ad.held(self.loot.items.values())
+        shown: dict[str, dict] = {}
+        hidden = 0
+
+        def principal(sid: str) -> str | None:
+            nonlocal hidden
+            if sid not in shown:
+                if len(shown) >= MAX_GRAPH_PRINCIPALS:
+                    hidden += 1
+                    return None
+                brief = ad._brief(sid)
+                shown[sid] = {
+                    "id": f"principal:{sid}", "kind": "principal", "label": brief["name"],
+                    "principal_type": brief["type"], "tier_zero": brief["tier_zero"],
+                    "held": len(held.get(sid, [])), "admin_on_total": len(ad.admin_on(sid)),
+                }
+            return shown[sid]["id"]
+
+        for sid in sorted(held, key=ad.name):
+            node_id = principal(sid)
+            for computer in ad.admin_on(sid):
+                if node_id and computer in computers:
+                    edges.append({"source": node_id, "target": computers[computer], "kind": "admin"})
+        for computer, host_id in computers.items():
+            for user in ad.data["sessions"].get(computer, []):
+                if ad.is_tier_zero(user):
+                    node_id = principal(user)
+                    if node_id:
+                        edges.append({"source": node_id, "target": host_id, "kind": "session"})
+        nodes += shown.values()
+        total = sum(1 for item in ad.data["objects"].values() if item["t"] == "computer")
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "directory": {
+                "computers": total,
+                "matched_hosts": len(computers),
+                "held_accounts": len(held),
+                "principals_not_shown": hidden,
+            },
+        }
+
+    def _computer_brief(self, sid: str) -> dict:
+        view = self.directory.computer_view(sid)
+        return {
+            "name": view["name"], "os": view["os"], "domain_controller": view["domain_controller"],
+            "unconstrained_delegation": view["unconstrained_delegation"], "laps": view["laps"],
+            "sessions": len(view["sessions"]), "local_admins": len(view["local_groups"]["admin"]),
+        }
+
+    def directory_host(self, record: dict) -> dict | None:
+        """The directory's view of a scanned host, with the accounts we hold that are administrator on it."""
+        ad = self.directory
+        sid = ad.computer_for(self._names(record)) if ad.loaded else None
+        if sid is None:
+            return None
+        held = ad.held(self.loot.items.values())
+        admins = [
+            {"sid": s, "name": ad.name(s), "loot": ids} for s, ids in sorted(held.items(), key=lambda kv: ad.name(kv[0]))
+            if sid in ad.admin_on(s)
+        ]
+        return {**ad.computer_view(sid), "held_admins": admins}
+
+    def escalation_paths(self, goal: str | None = None) -> dict:
+        """Read-only: routes from a held credential to domain admin, from the stored data. A step
+        that names a computer gets its address when a scanned host was matched to it."""
+        from .paths import escalation_paths
+
+        ad = self.directory
+        held = ad.held(self.loot.items.values()) if ad.loaded else {}
+        names = {a: self._names(h) for a, h in self.store.hosts.items() if h.get("state") == "up"}
+        addresses = {sid: a for a, n in names.items() if (sid := ad.computer_for(n))}
+        # and what the directory resolved: a step that names a computer gets its address whether
+        # or not the computer was scanned
+        for sid, item in ad.data["objects"].items():
+            if item.get("address"):
+                addresses.setdefault(sid, item["address"])
+        return escalation_paths(ad, held, goal or None, addresses)
+
+    def directory_summary(self) -> dict:
+        """Counts and lists from the directory data, plus what the accounts we hold open up."""
+        ad = self.directory
+        summary = ad.summary()
+        if not ad.loaded:
+            return summary
+        names = {a: self._names(h) for a, h in self.store.hosts.items() if h.get("state") == "up"}
+        matched = {sid: a for a, n in names.items() if (sid := ad.computer_for(n))}
+        held = ad.held(self.loot.items.values())
+        def where(computer: str) -> str:
+            """A computer's address: where a scan found it, else where the directory resolved it."""
+            return matched.get(computer) or ad.data["objects"].get(computer, {}).get("address", "")
+
+        summary["scanned_hosts_matched"] = len(matched)
+        summary["scanned_hosts_not_in_directory"] = sorted(set(names) - set(matched.values()), key=ipaddress.ip_address)[:100]
+        summary["computers"] = self._computers(where)
+        summary["held_accounts"] = [
+            {
+                "name": ad.name(sid), "sid": sid, "loot": ids, "tier_zero": ad.is_tier_zero(sid),
+                "admin_on_total": len(targets := ad.admin_on(sid)),
+                "admin_on": [{"computer": ad.name(c), "address": where(c)} for c in targets[:50]],
+            }
+            for sid, ids in sorted(held.items(), key=lambda kv: ad.name(kv[0]))
+        ]
+        # certificates the depot holds for accounts nothing can log in as yet: one cert_auth each
+        with_login = {item.account.strip().lower() for item in self.loot.items.values()
+                      if ad.held([item])}
+        certificates: dict[str, list[str]] = {}
+        for item in self.loot.items.values():
+            if item.kind.value == "certificate" and item.account and item.account.strip().lower() not in with_login:
+                certificates.setdefault(item.account, []).append(item.id)
+        summary["certificates"] = {"total": len(certificates), "accounts": [
+            {"name": account, "loot": ids} for account, ids in sorted(certificates.items())][:100]}
+        zero_sessions = [
+            {"computer": ad.name(c), "address": where(c), "accounts": sorted(ad.name(u) for u in users if ad.is_tier_zero(u))}
+            for c, users in ad.data["sessions"].items()
+            if any(ad.is_tier_zero(u) for u in users) and not ad.data["objects"].get(c, {}).get("dc")
+        ]
+        summary["tier_zero_sessions_outside_domain_controllers"] = {
+            "total": len(zero_sessions), "computers": sorted(zero_sessions, key=lambda z: z["computer"])[:50],
+        }
+        return summary
+
+    def _computers(self, where) -> dict:
+        """The collected computers against what was scanned and what is in scope."""
+        return computers_vs_scope(self.directory, self.store, self.scope(), where)
+
+    @staticmethod
+    def _names(host: dict) -> set[str]:
+        """Every name loot may know this host by: address, hostnames and their short forms."""
+        names = {host["address"].lower()} | {h.lower() for h in host.get("hostnames", [])}
+        return names | {n.split(".")[0] for n in names if ":" not in n and not n.replace(".", "").isdigit()}
+
+    def host_detail(self, address: str) -> dict | None:
+        """Everything known about one host: parsed facts, history, coverage,
+        findings, and the raw tool output that mentions it."""
+        try:
+            address = str(ipaddress.ip_address(address.strip()))
+        except ValueError:
+            return None
+        record = self.store.hosts.get(address)
+        if record is None:
+            return None
+
+        checks = [c.model_dump(mode="json") for c in self.store.coverage if _covers(c.targets, address)]
+        findings = [
+            f.model_dump(mode="json")
+            for f in self.store.findings.values()
+            if f.asset == address or f.asset.startswith(f"{address}:")
+        ]
+        gaps = [
+            g for g in self.coverage()["gaps"] if g["target"] == address or g["target"].startswith(f"{address}:")
+        ]
+        plans = [
+            {"id": p.id, "title": p.title, "status": p.status.value, "created": p.created.isoformat()}
+            for p in (self.store.plans.get(pid) for pid in record.get("sources", []))
+            if p is not None
+        ]
+
+        # The untouched tool output for this host, so nothing the parser skipped is lost.
+        raw, wanted = [], re.compile(rf'<address addr="{re.escape(address)}"')
+        for plan in plans:
+            for step in self.store.plans[plan["id"]].steps:
+                path = self.dir / "raw" / plan["id"] / f"{step.id}.xml"
+                if step.status is not StepStatus.done or not path.is_file():
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                blocks = [m.group(0) for m in re.finditer(r"<host[ >].*?</host>", text, re.S)]
+                for block in blocks:
+                    if wanted.search(block):
+                        raw.append(
+                            {
+                                "plan": plan["id"],
+                                "step": step.id,
+                                "file": f"raw/{plan['id']}/{step.id}.xml",
+                                "excerpt": block[:20000],
+                            }
+                        )
+        return {
+            "host": record,
+            "plans": plans,
+            "checks": checks,
+            "gaps": gaps,
+            "findings": findings,
+            "loot": self.loot.for_host(self._names(record)),
+            "directory": self.directory_host(record),
+            "raw": raw,
+        }
+
+    async def network(self) -> dict:
+        """What the runner can reach, compared with what the scope says."""
+        info = await self.runner.info()
+        engine = self.scope()
+        control = (
+            ipaddress.ip_network(self.settings.control_net) if self.settings.control_net else None
+        )
+        routes, has_default = [], False
+        for route in info.get("routes", []):
+            dst = route.get("dst", "")
+            if dst == "default":
+                has_default = True
+                continue
+            try:
+                net = ipaddress.ip_network(dst, strict=False)
+            except ValueError:
+                continue
+            if control is not None and net.version == control.version and net.overlaps(control):
+                continue
+            routes.append(net)
+
+        def reachable(net) -> bool:
+            return has_default or any(r.version == net.version and r.overlaps(net) for r in routes)
+
+        in_scope = [ipaddress.ip_network(c) for c in engine.config.in_scope.cidrs]
+        outside = []
+        for net in routes:
+            for piece in engine.partition(str(net), ActionClass.active_safe).pieces:
+                if piece.tier is Tier.unknown:
+                    outside.append(piece.network)
+        return {
+            "vantage": {"id": "runner", "kind": "local-runner", **info},
+            "default_route": has_default,
+            "egress": {
+                "adapter": engine.config.egress.adapter,
+                "problem": egress_problem(engine.config.egress.adapter, info),
+            },
+            "overlay": {
+                "in_scope_reachable": [str(n) for n in in_scope if reachable(n)],
+                "in_scope_no_route": [str(n) for n in in_scope if not reachable(n)],
+                "reachable_not_in_scope": outside,
+            },
+            "kill_switch": self.store.kill_switch,
+        }

@@ -1,0 +1,50 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its parameters;
+# it does not write the steps.
+#
+# Read-only NetExec modules: pre2k (LDAP), webdav, timeroast, spooler, winlogon and reach (SMB).
+# Nothing is written to the directory or target host. Recovered pre2k credentials/TGTs, autologon
+# passwords and timeroast hashes go to the depot (encrypted); the artifact holds metadata only.
+id: nxc_reads
+title: NetExec targeted reads (pre2k, webdav, timeroast, spooler, winlogon, reach)
+description: >
+  Run one read-only NetExec module against an in-scope host: pre2k (LDAP: pre-created computer
+  accounts and default-password TGT check), webdav (SMB: WebClient service check for HTTP relay),
+  timeroast (SMB/NTP: computer/trust account SNTP-MS hashes), spooler (SMB: is the Print Spooler
+  running), winlogon (SMB: the autologon values) or reach (SMB: can the host reach an address).
+  Recovered secrets go to the depot; the artifact holds metadata only.
+action_class: auth_traverse
+tradecraft:
+  when: >
+    Before picking a first foothold or planning an HTTP relay: run pre2k against a domain controller
+    to check for unused pre-Windows 2000 computer accounts; run timeroast against a domain controller
+    to collect computer-account SNTP hashes without needing credentials; run webdav against candidate
+    coercion victims before attempting HTTP relays (ADCS ESC8 or SCCM); run spooler on a host before a
+    Printerbug coercion of it; run winlogon on any host the login administers, as a password to try;
+    run reach on a coercion victim before starting a relay listener it would have to talk to.
+  prerequisites:
+    - "host: the target's literal IP address, in scope (policy target). A DC for pre2k and timeroast; the candidate victim for webdav."
+    - "A held login (username, domain or local_auth, credential_id), OR omit username and credential_id for a null session where the host allows it (common for timeroast; anonymous LDAP for pre2k)."
+    - "For timeroast: UDP port 123 (NTP) on the domain controller must be reachable from the runner."
+  selection:
+    - "module=pre2k (LDAP): queries userAccountControl=4128 by default and requests a Kerberos TGT using each account's lowercased name (first 14 chars) as password. Set all_computers=true (-o ALL=True) to test every computer account in the domain."
+    - "module=webdav (SMB): probes IPC$\\DAV RPC Service. Returns enabled=true when WebClient is running; STATUS_OBJECT_NAME_NOT_FOUND returns enabled=false cleanly."
+    - "module=timeroast (SMB + UDP/123): sends SNTP-MD5 queries across RIDs until no replies arrive for 24 s. Takes no module options."
+    - "module=spooler (SMB): asks the host's endpoint mapper whether the Print Spooler is listening. enabled=true is what a Printerbug coercion needs; enabled=false with no error means the service is not running, and Petitpotam or another method is the one to coerce with."
+    - "module=winlogon (SMB, needs a login that is administrator on the host): reads the Winlogon key's autologon values. Where DefaultPassword is set, it goes to the depot as an untested password for DefaultUserName in DefaultDomainName."
+    - "module=reach (SMB, needs a login that is administrator on the host): makes the host ping reach_host. reachable=true means a listener on that address can be talked to from it; reachable=false means a relay toward it would have nothing to catch."
+  chain:
+    - "pre2k TGT obtained: both the confirmed computer password and the .ccache TGT land in the depot (loot_list). The computer account is a valid domain foothold: ask escalation_paths or run collect_directory / ldap_enum."
+    - "webdav enabled=true: the host can be coerced over HTTP (WebDAV connection string) into an HTTP relay (adcs_esc8, sccm_policies, sccm_dp) — bypassing SMB signing."
+    - "timeroast hashes: stored in the depot as sntp_ms hashes keyed by RID. Map RIDs via enum (RID brute) or directory_summary, and export for external cracking with hashcat >= 7.0 (-m 31300 --username)."
+  cautions:
+    - "The runner image ships hashcat 6.2.6, which does NOT support mode 31300 ($sntp-ms$ requires hashcat >= 7.0.0). Timeroast hashes are preserved in the depot for export, not cracked in-runner."
+    - "pre2k with all_computers=true attempts a Kerberos AS-REQ for every computer object in the domain, generating KDC_ERR_PREAUTH_FAILED events for non-vulnerable accounts."
+    - "timeroast maps replies only to RIDs, not hostnames, and stops after 24 seconds with no NTP response — a filtered UDP/123 looks identical to zero results."
+    - "winlogon's password is a candidate: it goes to the depot untested. Mark it valid with spray for that one account, never by guessing where it works."
+    - "spooler prints nothing at all when the service is off: enabled=false with no error is that, and no failure."
+    - "None of these modules has been compared with a live domain controller's output yet; parsers are verified against NetExec 1.5.1 module sources."
+steps:
+  - id: nxc_reads
+    title: NetExec read (pre2k | webdav | timeroast | spooler | winlogon | reach)
+    tool: netexec
+    targets_from: plan.targets

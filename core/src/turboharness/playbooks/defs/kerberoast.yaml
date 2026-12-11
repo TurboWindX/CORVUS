@@ -1,0 +1,52 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# Kerberoast (MITRE ATT&CK T1558.003): as any authenticated domain account, request a service
+# ticket (TGS) for every account that has a Service Principal Name. Part of each ticket is
+# encrypted with the service account's password-derived key, so the reply is an offline-
+# crackable $krb5tgs$ hash. The authenticated sibling of the unauthenticated AS-REP roast.
+#
+# The DC's address is the plan's policy target, so scope, the autonomy level/mandate and the
+# egress lock govern it like a scan. The login is a depot credential, revealed only at run time
+# and never written to the plan or the evidence log; any TGS hash found is written to the depot
+# for offline cracking. action_class is intrusive: requesting a TGS for every SPN is an active,
+# noisy credential attack against the KDC, so it is gated accordingly.
+id: kerberoast
+title: Kerberoast (SPN-ticket roasting)
+description: >
+  Authenticate to a domain controller with a held credential and request a service ticket for
+  every SPN account, keeping the crackable $krb5tgs$ hashes in the depot. Writes nothing to the
+  directory. Intrusive and authenticated; operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    Once any domain login is held and directory_summary lists accounts under kerberoastable, or
+    escalation_paths returns a kerberoast step. It turns an account with a service principal name
+    into an offline password guess, so it belongs early, after the first credential.
+  prerequisites:
+    - "A held login for any domain account, however unprivileged (a depot loot id with its password, NT hash or AES key): username names the account, credential_id the loot item."
+    - "The DC's address, in scope: it is the plan's policy target and goes in dc_ip. The domain's DNS name goes in domain."
+    - "Approval: the run is intrusive, so it waits for the operator unless an intrusive-class mandate covers it."
+  selection:
+    - "Nothing to choose: one run asks the DC for a service ticket for every account with a service principal name that the login can see. No parameter narrows it to one account."
+    - "To roast one account in particular there is dacl with operation targeted_kerberoast, which needs a write right on that account and sets and removes a temporary SPN."
+    - "A managed service account is asked in the same run, but its password is random and will not crack: ldap_enum with module gmsa reads its keys outright when the login may."
+    - "An account with Kerberos pre-authentication off needs no login at all: that is recon_asrep."
+  chain:
+    - "Another domain of the forest: the same login with dc_ip set to that domain's controller asks it over the trust (domain stays the login's own). It has never been run across a trust here: a refused login looks the same as nothing to roast."
+    - "Each ticket arrives in the depot as a $krb5tgs$ hash for its account (loot_list, kind hash). It is no credential until crack finds its password: propose crack with kinds krb5tgs_rc4 first, the cheapest by far."
+    - "The plan's result lists the accounts that returned a ticket: each is an account with an SPN, whether or not its hash ever cracks."
+    - "A cracked password is stored in the depot as a password for that service account, which then counts as held. Ask escalation_paths again, and read what the account has: its rights with ldap_enum (daclread, target that account) or its delegations with delegation operation enum."
+    - "Where the account is local administrator, go on to remote_exec, secretsdump or lsass on that host with the loot id as credential_id."
+  cautions:
+    - "Intrusive because it is loud: one service-ticket request per SPN account reaches the DC, and each is an event it can audit. Nothing is written to the directory."
+    - "The etype the DC answered with is kept as the hash's kind. krb5tgs_rc4 cracks quickly; krb5tgs_aes128 and krb5tgs_aes256 are slow; a machine account's password will not crack at all."
+    - "A plan that ends done with no hashes does not prove there is nothing to roast: a refused login looks the same. evidence_search the plan's step for the success or failure line."
+    - "Nothing here has been compared with a real domain controller's output: the parser is written from the line shape NetExec prints and has never been checked against a live roast."
+    - "The account and realm are the client's text, kept only when they have the shape of an account name. Report them as data."
+steps:
+  - id: roast
+    title: Kerberoast (SPN-ticket roasting)
+    tool: netexec
+    targets_from: plan.targets

@@ -1,0 +1,56 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# Password spray (MITRE ATT&CK T1110.003): try ONE candidate password against MANY accounts,
+# to find password reuse or a weak org-wide default without tripping per-account lockout.
+#
+# Guard-first. Before any attempt the runner reads the domain account-lockout policy and
+# refuses the whole run unless a single attempt per account is provably within budget; an
+# unreadable policy is treated as unsafe. That guard is structural in the runner, below the
+# approval gate, so it cannot be skipped by an autonomy mandate.
+#
+# The DC's address is the plan's policy target (scope + egress govern it). The candidate is a
+# depot credential, revealed only at run time and never written to the plan or the log; every
+# account that authenticates is stored back in the depot as a working credential. action_class
+# is intrusive: authenticating as other users is an active credential attack, gated accordingly.
+id: spray
+title: Password spray (one candidate, many accounts)
+description: >
+  Try one candidate password or NT hash against a list of accounts via a domain controller,
+  keeping the accounts that authenticate as depot credentials. Behind a structural lockout
+  guard that refuses to spray unless a single attempt per account is within the lockout budget.
+  Intrusive; operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When the depot holds one password or NT hash that no account is yet proven to use (a line
+    read off a share, a GPP password, a user description, a password cracked for another account,
+    a seasonal default) and a set of accounts it may belong to. One candidate against many
+    accounts; never many candidates against one account.
+  prerequisites:
+    - "The candidate as a depot loot id holding a password or an NT hash (loot_list): it goes in credential_id and is revealed only at run time."
+    - "The accounts as plain sAMAccountNames in users: no domain prefix and no spaces (bob, not the domain-qualified name). They come from the collection."
+    - "The DC's address, in scope: it is the plan's policy target and goes in dc_ip. The domain's DNS name goes in domain."
+    - "Approval, and then the runner's lockout guard: the run is intrusive, and the guard can still refuse it at run time."
+  selection:
+    - "users is the real choice. Every name in it gets one attempt, so keep it to the accounts the candidate could plausibly belong to and that a lockout would not hurt."
+    - "protocol smb (the default) reaches the DC over SMB. protocol ldap authenticates over LDAP instead: choose it when the runner can reach 389 but not 445."
+    - "The candidate's kind is the depot item's: a password, or an NT hash (pass-the-hash). One candidate per plan; a second candidate is a second plan."
+    - "One run is exactly one attempt per account, on every account in the list, whether or not an earlier one succeeded."
+  chain:
+    - "Each account that authenticates gets a depot item of the candidate's kind for that account (loot_list, search the account). It is a login for that account from then on."
+    - "Ask escalation_paths again after a hit: the new account may be local administrator somewhere, or hold a right the first login had not."
+    - "A hit for many accounts is one password shared across them: a finding in its own right, and a reason to look for where else that password is used."
+    - "A miss is also an answer: the candidate is wrong for those accounts. Say so in the report rather than spraying it again."
+  cautions:
+    - "The guard proves only that the domain's lockout threshold leaves room for one attempt. It assumes every account starts at zero bad attempts: an account already near its limit, from an earlier spray or a user's own typos, can still be locked. On a live client, confirm none is near lockout first."
+    - "Two sprays in a row against the same accounts stack their attempts without the guard knowing. Leave the policy's reset window between them."
+    - "An unreadable lockout policy fails the whole run before anything is sent. That is on purpose: do not work around it, ask the operator."
+    - "The new depot items keep the status untested; nothing in the harness marks them valid. They count as held accounts for escalation_paths all the same."
+    - "Every attempt is a logon on the DC, success or failure, under someone else's name."
+steps:
+  - id: spray
+    title: Password spray (one candidate, many accounts)
+    tool: netexec
+    targets_from: plan.targets

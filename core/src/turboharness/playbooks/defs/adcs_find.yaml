@@ -1,0 +1,40 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and
+# its parameters; it does not write the steps.
+#
+# This one authenticates to AD CS with a held credential and enumerates certificate
+# templates and CAs that are open to an ESC class (ESC1-ESC16), using `certipy find
+# -vulnerable`. It is read-only: it queries LDAP and the CA and requests no certificate,
+# so it writes nothing to the target. The plan's policy target is the DC's own address, so
+# scope, the autonomy level/mandate and the egress lock govern it exactly as they do a scan.
+#
+# A credential is revealed from the depot on the way in and masked everywhere it is recorded;
+# what comes out is a list of vulnerable template/CA names and their ESC ids, no key material.
+# action_class is auth_traverse: an authenticated directory read, no computer connections.
+id: adcs_find
+title: ADCS vulnerability enumeration
+description: >
+  Authenticate to AD CS with a held credential and list the certificate templates and CAs
+  open to an ESC class (ESC1-ESC16). Read-only enumeration: it queries the directory and the
+  CA and requests nothing, so nothing is written to the target. Surfaces the escalation edges
+  an attack path can use; the credential is revealed only at run time and never recorded.
+action_class: auth_traverse
+tradecraft:
+  when: >
+    Any authenticated foothold against a domain that runs AD CS. Run it early: a single
+    vulnerable template (e.g. ESC1) is often a path to domain admin from any authenticated
+    user, and it tells adcs_exploit / adcs_adwrite exactly what to abuse.
+  prerequisites:
+    - "One held domain credential in the depot (loot id): password, NT hash or AES key."
+    - The DC/CA address in scope; this is the plan's policy target.
+  chain:
+    - Read the ESC ids off the plan result (plan_status); nothing lands in the depot.
+    - Read-only ESCs (ESC1/2/3/6/9/10/13/15/17) -> adcs_exploit with that template/CA.
+    - AD-write ESCs (ESC4 template, ESC7 CA control, ESC9/10/16 UPN swap) -> adcs_adwrite.
+  cautions:
+    - "Read-only: queries LDAP and the CA, requests no certificate, writes nothing to the target."
+    - The credential is revealed only at run time and masked everywhere it is recorded.
+steps:
+  - id: find
+    title: ADCS vulnerability enumeration
+    tool: certipy
+    targets_from: plan.targets

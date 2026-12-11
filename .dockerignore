@@ -1,0 +1,9 @@
+**/__pycache__
+**/.venv
+**/.pytest_cache
+gui/node_modules
+gui/dist
+data
+.git
+**/.git
+BRAINSTORM.md

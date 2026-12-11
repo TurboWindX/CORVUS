@@ -1,0 +1,9 @@
+{
+  "exit_code": 0,
+  "family": "impacket",
+  "masked_command": "/opt/impacket/bin/python /opt/impacket/bin/smbclient.py -target-ip 127.0.0.1 -inputfile <workspace>/cmds.txt corp.example/testuser:********@127.0.0.1",
+  "name": "fileread_smbclient_closed",
+  "stderr": "",
+  "stdout": "Impacket v0.13.1 - Copyright Fortra, LLC and its affiliated companies \n\n[-] [Errno Connection error (127.0.0.1:445)] [Errno 111] Connection refused\n",
+  "timed_out": false
+}

@@ -1,0 +1,57 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its parameters;
+# it does not write the steps.
+#
+# Shadow Credentials (MITRE ATT&CK T1556 / T1649): with write rights over a target's
+# msDS-KeyCredentialLink (GenericWrite/GenericAll over the object), add a Key Credential, then use the
+# resulting certificate with PKINIT to authenticate AS the target and recover its NT hash
+# (UnPAC-the-hash). The credentialed, standalone twin of the relay's shadow-credential scenario: you
+# already hold a login with write rights, rather than coercing one.
+#
+# The DC's address is the plan's policy target. The login is a depot credential, revealed only at run
+# time and never written to the plan or the evidence log. The minted PFX and the recovered NT hash go
+# to the depot (encrypted); the key material is written in the clear by the tools, so the runner works
+# in a tmpfs-preferring dir and SHREDS it. The Key Credential is added only for the enrollment, then
+# removed in the same run (the exact DeviceID, not a blanket clear). If that auto-revert FAILS, the op
+# does NOT report a clean success: the still-present key and the exact manual removal command are
+# surfaced loudly on the plan. action_class is intrusive, gated by scope, the autonomy ceiling and
+# operator approval.
+id: shadowcred
+title: Shadow Credentials (standalone, with credentials)
+description: >
+  With write rights over a target's key credentials, add a Key Credential, authenticate the resulting
+  certificate via PKINIT to recover the target's NT hash (UnPAC-the-hash), then remove exactly the key
+  added -- all in one run, keeping the PFX and NT hash in the depot and the key material nowhere on
+  disk. A failed auto-revert is surfaced loudly with the exact manual command, never hidden. Intrusive;
+  operator-initiated.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When escalation_paths shows acl_shadowcred: a held account can write to a user's or a
+    computer's key credentials, and that account is one step short of the target's NT hash. It is
+    the route to a user whose rights we lack, a service account, or a computer whose machine
+    account we want. Without a login that can write it, the relay tools' shadow-credential
+    scenario is the other way to the same write.
+  prerequisites:
+    - "A held login (a depot loot id: password, NT hash or AES key) that can write the target's msDS-KeyCredentialLink: it is username and credential_id."
+    - "The DC's address, in scope: it is the plan's policy target (dc_ip)."
+    - "A domain where the technique works at all: PKINIT supported, a domain controller on Windows Server 2016 or later, and key pairs of their own on the domain controllers (so a certificate authority or AD CS in place). The collection does not say; when it is unknown, the run's failure is the answer."
+  selection:
+    - "target is the sAMAccountName of the object the key is added to: a user, or a computer with its trailing $. No domain part and no spaces."
+    - "authenticate true (the default) uses the new key to log on as the target straight away and recovers the target's NT hash. Leave it on: that is what the run is for."
+    - "authenticate false adds the key, keeps the unencrypted PFX in the depot, and removes the key without logging on. Because the key credential is removed in the same run, a later cert_auth plan can only authenticate with that certificate if the key is still on the object (for example, if auto-revert failed)."
+  chain:
+    - "The target's NT hash lands in the depot as an NT hash for that account (loot_list, search the account). From then on the target is a held account: ask escalation_paths again."
+    - "A user's hash goes into remote_exec, secretsdump or lsass where that user is local administrator, and dcsync if it is a domain admin. A computer's hash makes it an account we hold, which escalation_paths can use as delegate_from on a delegation route."
+    - "krbtgt is not a useful target here: its hash comes from dcsync, or secretsdump on a domain controller."
+    - "Then the objective: a domain admin's hash is domain admin (objective_status says whether the harness counts it)."
+  cautions:
+    - "The run writes a key credential to the directory and removes exactly that key again (by its device id) before it ends. A failed revert is loud: the plan's note says the key is still present and carries the exact masked command to remove it by hand. See that it is run before the run is called clean."
+    - "The certificate (an unencrypted PFX, NoEncryption() in nxc's shadow-creds module) goes to the depot as a certificate item and the NT hash as a hash item; the artifact holds the target, the device id and the revert state only. The TGT ccache that certipy writes is shredded with the workspace and is NOT stored in the depot."
+    - "A key credential already on the target may be another operator's work in progress. This tool adds its own key and removes only that one: add and remove nothing else from here."
+    - "Nothing here has been compared with a real domain controller's answers: the directory write, the certificate logon and the revert are verified against the tools' interfaces only."
+steps:
+  - id: shadowcred
+    title: Shadow Credentials (nxc add + certipy auth + nxc remove)
+    tool: netexec
+    targets_from: plan.targets

@@ -1,0 +1,60 @@
+"""Entry point: python -m turboharness core | runner | gate | gate-check | assistant"""
+
+from __future__ import annotations
+
+import argparse
+
+import uvicorn
+
+from .settings import Settings
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="turboharness")
+    parser.add_argument("role", choices=["core", "runner", "gate", "gate-check", "assistant"])
+    role = parser.parse_args().role
+    settings = Settings.from_env()
+
+    if role == "core":
+        from .api.app import create_app
+
+        app = create_app(settings)
+        auth = app.state.harness.auth
+        print(f"[turboharness] GUI: http://127.0.0.1:{settings.port}/", flush=True)
+        if auth.setup_required:
+            print(f"[turboharness] first run, one-time setup token: {auth.setup_token}", flush=True)
+        uvicorn.run(app, host=settings.bind, port=settings.port, log_level="info")
+    elif role == "gate":
+        from .egress import create_gate_app
+
+        # loopback only: the runner shares this network namespace, nobody else does
+        uvicorn.run(create_gate_app(settings), host="127.0.0.1", port=settings.gate_port, log_level="warning")
+    elif role == "assistant":
+        from .assistant import create_assistant_app
+
+        # reached by the core only, on the network the two share
+        uvicorn.run(create_assistant_app(), host=settings.assistant_bind, port=settings.assistant_port, log_level="warning")
+    elif role == "gate-check":
+        import json
+        import sys
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{settings.gate_port}/status", timeout=3) as reply:
+                state = json.load(reply)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"gate not answering: {exc}")
+        sys.exit(0 if state.get("locked") else f"not locked: {state.get('problem')}")
+    else:
+        from .runner import create_runner_app
+
+        uvicorn.run(
+            create_runner_app(settings),
+            host=settings.runner_bind,
+            port=settings.runner_port,
+            log_level="info",
+        )
+
+
+if __name__ == "__main__":
+    main()

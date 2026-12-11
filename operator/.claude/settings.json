@@ -1,0 +1,48 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(docker *)",
+      "Bash(docker-compose *)",
+      "Bash(podman *)",
+      "Bash(wsl *)",
+      "Bash(nmap *)",
+      "Bash(masscan *)",
+      "Bash(nxc *)",
+      "Bash(netexec *)",
+      "PowerShell(docker *)",
+      "PowerShell(docker-compose *)",
+      "PowerShell(podman *)",
+      "PowerShell(wsl *)",
+      "PowerShell(nmap *)",
+      "PowerShell(masscan *)",
+      "PowerShell(nxc *)",
+      "PowerShell(netexec *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|WebFetch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.py\" || python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "extraKnownMarketplaces": {
+    "caveman": {
+      "source": {
+        "source": "github",
+        "repo": "JuliusBrussee/caveman",
+        "ref": "ef6050c5e1848b6880ff47c32ade1a608a64f85e"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "caveman@caveman": true
+  }
+}

@@ -1,0 +1,61 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its parameters;
+# it does not write the steps.
+#
+# ADCS AD-WRITE exploitation (MITRE ATT&CK T1649): with an ordinary enrollment login, MODIFY the
+# directory or the CA to open an escalation window, mint a certificate through it, then RESTORE the
+# change -- all in a single runner job. The write and its exact inverse are paired:
+#   ESC4   overwrite a certificate template to the ESC1-vulnerable default, req+auth, restore the
+#          saved configuration.
+#   ESC7   enable a disabled vulnerable template (req+auth, then disable it); OR issue_request:
+#          add-officer, submit a req that goes pending, `ca -issue-request`, `req -retrieve` + auth,
+#          remove-officer; OR grant CA officer/manager rights and revert the grant (no mint alone).
+#   ESC9/10/16 swap a controlled account's userPrincipalName to the victim, req+auth as that account
+#          (the certificate maps to the victim), then restore the original UPN (or delete it). ESC16
+#          is the same swap when the CA disables the SID security extension CA-wide.
+#
+# The DC/CA address is the plan's policy target. The enrollment login is a depot credential, revealed
+# only at run time and never written to the plan or the evidence log. The minted PFX and the recovered
+# NT hash go to the depot (encrypted); the key material is written in the clear by certipy, so the
+# runner works in a tmpfs-preferring dir and SHREDS it. The directory is modified ONLY between the
+# setup write and the in-run auto-revert -- a far shorter and safer window than leaving the change
+# open. If the auto-revert FAILS, the op does NOT report a clean success: the open change and the exact
+# manual revert command are surfaced loudly on the plan so the operator closes the window by hand.
+# action_class is intrusive, gated by scope, the autonomy ceiling and operator approval. ESC3
+# (enrollment agent, a read-only two-cert mint) lives in the adcs_exploit playbook, not here.
+id: adcs_adwrite
+title: ADCS AD-write exploitation (write + mint + revert)
+description: >
+  With an enrollment login, modify a certificate template, the CA, or a controlled account's UPN to
+  open an escalation window (ESC4/ESC7/ESC9/ESC10), mint a certificate through it, authenticate to
+  recover the target's NT hash, then RESTORE the change in the same run -- keeping the cert and NT
+  hash in the depot and the key material nowhere on disk. The directory is modified only for the
+  enrollment; a failed auto-revert is surfaced loudly with the exact manual command, never hidden.
+  Intrusive; operator-initiated.
+action_class: intrusive
+tradecraft:
+  when: >
+    adcs_find reported an ESC that requires MODIFYING the directory or the CA to open an
+    escalation window -- where adcs_exploit (read-only abuse of an already-vulnerable
+    template) does not apply. The write and its exact inverse run in one job: modify, mint,
+    restore.
+  prerequisites:
+    - An enrollment credential in the depot (loot id).
+    - A CA name from adcs_find and the ESC variant it flagged.
+  selection:
+    - "esc4 (template overwrite): template (made ESC1-vulnerable then minted from) + upn/sid to spoof the victim in the SAN; esc1_target_sid optional (who gets enroll rights)."
+    - "esc7 + esc7_right=enable_template: esc7_template enabled, minted from (template/upn/sid), then disabled -- mints a cert."
+    - "esc7 + esc7_right=issue_request: add-officer, submit a pending req for template, issue it, retrieve + auth, remove-officer -- mints a cert."
+    - "esc7 + esc7_right=add_officer/add_manager: grant the login the right and revert it; no mint alone (pair with issue_request/enable_template)."
+    - "esc9/esc10/esc16: target_account (an account you CONTROL, MUST equal username) + victim_upn (identity to inject) + a client-auth template; cert maps to the victim. esc16 is the same swap when the CA disables the SID extension CA-wide."
+  chain:
+    - The recovered NT hash lands in the depot (loot_list); pass-the-hash onward as its privilege allows.
+  cautions:
+    - Intrusive AND writes to AD; nothing runs until operator approval or an active intrusive-class mandate.
+    - The directory is modified only between the setup write and the in-run auto-revert.
+    - If the revert FAILS, the plan carries a loud WARNING plus the exact manual revert command (plan_status / plan note) -- a failed revert is never reported as clean success.
+    - Only metadata (variant, who, success bools, revert state) hits the log.
+steps:
+  - id: adcs_adwrite
+    title: ADCS AD-write (certipy template|ca|account + req + auth + revert)
+    tool: certipy
+    targets_from: plan.targets

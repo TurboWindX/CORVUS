@@ -1,0 +1,226 @@
+# Build context is the repository root (see compose.yaml).
+
+FROM node:22-alpine AS gui
+WORKDIR /gui
+COPY gui/package.json gui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY gui/ ./
+RUN npm run build
+
+FROM python:3.13-slim AS base
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY core/pyproject.toml ./
+COPY core/src ./src
+RUN pip install --no-cache-dir .
+
+# Core: policy, playbooks, evidence, API, MCP endpoint, GUI. Never touches targets.
+FROM base AS core
+COPY --from=gui /gui/dist /app/gui
+RUN useradd --system --uid 10001 th && mkdir /data /engagements && chown th /data /engagements
+USER th
+ENV TH_GUI_DIR=/app/gui TH_DATA_DIR=/data TH_BIND=0.0.0.0
+CMD ["python", "-m", "turboharness", "core"]
+
+# Assistant: unmodified Claude Code plus the small service that runs it for the chat panel.
+# Claude Code is installed outside the home directory, which is a volume (sign-in, sessions).
+FROM base AS assistant
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN HOME=/opt/claude bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' \
+    && ln -s /opt/claude/.local/bin/claude /usr/local/bin/claude \
+    && chmod -R a+rX /opt/claude \
+    && claude --version
+COPY operator/ /workspace/
+RUN useradd --system --uid 10002 --create-home --home-dir /home/th th \
+    && mkdir -p /home/th/.claude /home/th/.th-assistant && chown -R th /home/th && chmod -R a+rX /workspace
+USER th
+ENV HOME=/home/th DISABLE_AUTOUPDATER=1 TH_ASSISTANT_WORKSPACE=/workspace
+WORKDIR /workspace
+CMD ["python", "-m", "turboharness", "assistant"]
+
+# NetExec is not on PyPI and at v1.5.1 pins its deps (certipy-ad, impacket, oscrypto,
+# pynfsclient) to git URLs that pip will not resolve from a wheel build (the direct-URL form
+# is mangled to an "unavailable" version). Rather than fight its packaging, its OFFICIAL
+# prebuilt image is used as a COPY source: it is python:3.13-slim-bookworm, the same ABI as
+# this base, so its compiled extensions load here. It is referenced only as a build source;
+# the offensive tool is never executed at build time. Pinned by digest so the image is
+# reproducible and cannot change under us. The argv in netexec.py, kerberoast.py and
+# certipy.py is verified against NetExec v1.5.x / its certipy-ad fork.
+FROM ghcr.io/pennyw0rth/netexec:latest@sha256:e890122547098ad02aaec2c59020d6f8f36132c4e81def200f871d1e858141ca AS nxc-src
+
+# The tools, on the bare Python image and under a stage of their own. The harness's own code goes
+# in on top of them at the very end (the runner stage below): installing the tools takes minutes,
+# and while they sat above the code every change to the code reinstalled all of them.
+FROM python:3.13-slim AS tools
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       nmap iproute2 nftables openvpn wireguard-tools openssl libxml2 libxslt1.1 libffi8 \
+    && rm -rf /var/lib/apt/lists/*
+# NetExec (`nxc`) from NetExec's official image. Its whole Python environment is copied into
+# an isolated /opt/nxc so its many deps never mix with (or downgrade) the core's own
+# site-packages; a wrapper puts nxc on PATH and sets PYTHONPATH to /opt/nxc so it imports its
+# own copies, while the system python that runs turboharness is untouched. recon_asrep and
+# kerberoast exec nxc.
+# NetExec ships inside its own venv at /usr/src/netexec/.venv in the official image; the whole
+# venv is copied to /opt/nxc so its deps stay isolated from the core's. The venv's python is
+# invoked explicitly (the copied console script's shebang points at the old path), and the
+# venv locates its own site-packages from /opt/nxc regardless of where it was built. The
+# build-time import check fails the build if the environment is wrong; it imports the module,
+# it does not run the tool.
+COPY --from=nxc-src /usr/src/netexec/.venv /opt/nxc
+RUN printf '#!/bin/sh\nexec /opt/nxc/bin/python /opt/nxc/bin/nxc "$@"\n' > /usr/local/bin/nxc \
+    && chmod +x /usr/local/bin/nxc \
+    && /opt/nxc/bin/python -c "import nxc.netexec"
+# Certipy (`certipy find`) is ly4k's certipy-ad from PyPI, in its own venv so its deps never
+# mix with the core's. NetExec bundles a fork for its own internal use; for standalone ADCS
+# enumeration the published tool is the one certipy.py's argv is verified against. certipy_find
+# execs certipy.
+RUN python3 -m venv /opt/certipy \
+    && /opt/certipy/bin/pip install --no-cache-dir certipy-ad==5.1.0 \
+    && printf '#!/bin/sh\nexec /opt/certipy/bin/certipy "$@"\n' > /usr/local/bin/certipy \
+    && chmod +x /usr/local/bin/certipy \
+    && /opt/certipy/bin/python -c "import certipy"
+# ntlmrelayx (the relay listener) from impacket, for the relay subsystem. impacket is on PyPI but
+# ships its example tools as BARE SCRIPTS (setup.py: scripts=glob('examples/*.py')), so the tool is
+# installed as the file `ntlmrelayx.py` -- NOT a console_scripts `impacket-ntlmrelayx` -- which is
+# exactly what relay.py's argv invokes. Its own venv keeps impacket's deps off the core's
+# site-packages; a PATH wrapper named `ntlmrelayx.py` runs the venv python explicitly (the script's
+# shebang points at the venv). The coercion trigger (`nxc -M coerce_plus`) is a NetExec module,
+# already present in /opt/nxc -- no extra dependency. Pinned: relay.py's ntlmrelayx argv (the -t URI
+# schemes and the per-scenario flags) is verified against impacket 0.13.x. The build-time check
+# imports the library and asserts the script is present; it never runs the tool.
+# The trailing loop gives EVERY impacket example a PATH wrapper of the same kind, so that a bare
+# name (getST.py, rbcd.py, dacledit.py, ticketer.py, raiseChild.py, ...) always means the example
+# from THIS venv. It used to name six examples and miss two the harness invokes (ticketer.py,
+# raiseChild.py), which resolved only because bloodhound-ce had installed its own impacket into the
+# core's site-packages. remote_exec calls the examples by their full /opt/impacket path and needs
+# no wrapper. The build fails if one the harness invokes by name is missing.
+RUN python3 -m venv /opt/impacket \
+    && /opt/impacket/bin/pip install --no-cache-dir impacket==0.13.1 \
+    && test -f /opt/impacket/bin/ntlmrelayx.py \
+    && printf '#!/bin/sh\nexec /opt/impacket/bin/python /opt/impacket/bin/ntlmrelayx.py "$@"\n' > /usr/local/bin/ntlmrelayx.py \
+    && chmod +x /usr/local/bin/ntlmrelayx.py \
+    && /opt/impacket/bin/python -c "import impacket" \
+    && for script in /opt/impacket/bin/*.py; do \
+         name=$(basename "$script"); \
+         printf '#!/bin/sh\nexec /opt/impacket/bin/python /opt/impacket/bin/%s "$@"\n' "$name" > /usr/local/bin/"$name"; \
+         chmod +x /usr/local/bin/"$name"; \
+       done \
+    && for name in getST.py rbcd.py findDelegation.py dacledit.py owneredit.py changepasswd.py \
+                    ticketer.py raiseChild.py ntlmrelayx.py; do \
+         test -x "/usr/local/bin/$name" || { echo "no wrapper for impacket example: $name" >&2; exit 1; }; \
+       done
+# krbrelayx (dirkjanm): plain scripts over impacket for Kerberos relaying, SPN edits over LDAP and
+# AD-integrated DNS records. Not on PyPI, so the archive of one commit is unpacked (pinned by that
+# commit and by the digest of the archive) and each script the harness calls gets a PATH wrapper that
+# runs it on the impacket venv's python. Its two dependencies that impacket does not bring are
+# installed into that venv. renameMachine.py is NOT in krbrelayx nor in impacket 0.13.1: it exists
+# only as the unmerged impacket PR that adds it (the noPac chain's rename step, as the GOAD author's
+# own walkthrough runs it), so that one file is taken from the PR's head commit, by digest.
+# The build-time checks print each script's help (exit 0 or the build fails); none runs an attack.
+# None of the three is wired into the harness yet (no tool calls them): the Kerberos relay to ADCS, an AD DNS record and unconstrained-delegation capture on the attacker side are the uses, each a tool of its own once this is in the image.
+RUN /opt/impacket/bin/pip install --no-cache-dir dnspython==2.9.2 ldap3-ad-auth==0.1.1
+ADD --checksum=sha256:d4510053ffdb706d14fd524c223d0a8a894a783ac6132918e6a99fe9d9479de3 \
+    https://codeload.github.com/dirkjanm/krbrelayx/tar.gz/dd2294331affb46e1dfb5bd761b59fcfec8d5714 /tmp/krbrelayx.tar.gz
+RUN mkdir -p /opt/krbrelayx \
+    && tar xzf /tmp/krbrelayx.tar.gz -C /opt/krbrelayx --strip-components=1 \
+    && rm /tmp/krbrelayx.tar.gz
+ADD --checksum=sha256:7bb334bd96f5308b8ae4f88260618cd39c9bdb888408b925ec85587511ddbf26 \
+    https://raw.githubusercontent.com/fortra/impacket/0c74df065eeffde8c24edb56e880ab49c82530b7/examples/renameMachine.py \
+    /opt/krbrelayx/renameMachine.py
+RUN for name in addspn.py dnstool.py krbrelayx.py renameMachine.py; do \
+         printf '#!/bin/sh\nexec /opt/impacket/bin/python /opt/krbrelayx/%s "$@"\n' "$name" > /usr/local/bin/"$name"; \
+         chmod +x /usr/local/bin/"$name"; \
+       done \
+    && test -f /opt/krbrelayx/lib/clients/ldaprelayclient.py \
+    && for name in addspn.py dnstool.py krbrelayx.py renameMachine.py; do \
+         "$name" --help >/dev/null || { echo "krbrelayx script does not answer --help: $name" >&2; exit 1; }; \
+       done
+# adidnsdump (dirkjanm): a domain's DNS records read over LDAP by any authenticated user. It is the
+# lab author's own step for the records (NetExec's enum_dns needs an administrator login there and
+# reads over WMI). One file over impacket, ldap3 and ldap3-ad-auth, which the venv above has.
+# pyGPOAbuse (Hackndo): GPO abuse from Linux. The Hacker Recipes names it for that and marks
+# GPOwned "buggy, not to use in production"; the owner left the choice to this harness on
+# 2026-12-10 and approved dirkjanm's tool the same day. It writes an immediate scheduled task into
+# a GPO over SYSVOL and bumps the GPO's version; --cleanup removes the task and rolls the version
+# back. Its one dependency impacket does not bring (msldap) goes into the same venv, installed
+# with --no-deps for the tool itself so that impacket's own pins are not touched.
+# Both are taken from one commit of each repository, by digest. The build-time checks print each
+# tool's help and then make sure the venv still imports impacket and its examples still answer:
+# none of it runs an attack. tools/dnsrecords.py and tools/gpoabuse.py's argv are checked against
+# these by tests/test_tool_usage.py.
+ADD --checksum=sha256:21fb9e010e8f773fac0f95b710f322b1f4882f5957c96cffc6a9beed03ec1db6 \
+    https://codeload.github.com/dirkjanm/adidnsdump/tar.gz/c6bff9a9cc14761eb9ce8e68fa032df0bec05213 /tmp/adidnsdump.tar.gz
+ADD --checksum=sha256:0a113819ad2ac21bd25e13289e83d28190dbd2e47ad4f49faf3e610ca73b4c8a \
+    https://codeload.github.com/Hackndo/pyGPOAbuse/tar.gz/c18e1de919ed465f6b55104d596f7eabba6b9668 /tmp/pygpoabuse.tar.gz
+RUN mkdir -p /opt/adidnsdump /opt/pygpoabuse \
+    && tar xzf /tmp/adidnsdump.tar.gz -C /opt/adidnsdump --strip-components=1 \
+    && tar xzf /tmp/pygpoabuse.tar.gz -C /opt/pygpoabuse --strip-components=1 \
+    && rm /tmp/adidnsdump.tar.gz /tmp/pygpoabuse.tar.gz \
+    && /opt/impacket/bin/pip install --no-cache-dir msldap==0.5.15 \
+    && /opt/impacket/bin/pip install --no-cache-dir --no-deps /opt/pygpoabuse \
+    && printf '#!/bin/sh\nexec /opt/impacket/bin/python /opt/adidnsdump/adidnsdump/dnsdump.py "$@"\n' > /usr/local/bin/adidnsdump.py \
+    && printf '#!/bin/sh\nexec /opt/impacket/bin/python /opt/impacket/bin/pygpoabuse "$@"\n' > /usr/local/bin/pygpoabuse \
+    && chmod +x /usr/local/bin/adidnsdump.py /usr/local/bin/pygpoabuse \
+    && test -f /opt/adidnsdump/adidnsdump/dnsdump.py \
+    && test -f /opt/pygpoabuse/pygpoabuse/gpo.py \
+    && adidnsdump.py --help >/dev/null \
+    && pygpoabuse --help >/dev/null \
+    && /opt/impacket/bin/python -c "import impacket, ldap3, msldap" \
+    && for name in ntlmrelayx.py getST.py ticketer.py secretsdump.py; do \
+         "$name" --help >/dev/null || { echo "impacket example does not answer --help any more: $name" >&2; exit 1; }; \
+       done
+
+# The remote SharpHound collector (sharphound.py execs `bloodhound-ce-python`): BloodHound CE's
+# Python ingestor, the format GOAD and BloodHound CE read. In a venv of its own, like the others:
+# it depends on impacket and pycryptodome, and installed into the core's site-packages (as it once
+# was here) it put a SECOND impacket next to the isolated one and its example scripts on PATH,
+# running on the core's own python. A PATH wrapper runs the venv's script explicitly.
+# Pinned: the argv in sharphound.py is verified against this release's CLI.
+RUN python3 -m venv /opt/bloodhound \
+    && /opt/bloodhound/bin/pip install --no-cache-dir bloodhound-ce==1.9.1 \
+    && test -f /opt/bloodhound/bin/bloodhound-ce-python \
+    && printf '#!/bin/sh\nexec /opt/bloodhound/bin/bloodhound-ce-python "$@"\n' > /usr/local/bin/bloodhound-ce-python \
+    && chmod +x /usr/local/bin/bloodhound-ce-python \
+    && /opt/bloodhound/bin/python -c "import bloodhound"
+# hashcat, for the crack tool (tools/cracker.py). Debian's package, with PoCL as the OpenCL and the
+# ICD loader that the package only recommends: without the loader hashcat stops at "No OpenCL
+# installation found". It runs on the processor. The wordlist is rockyou.txt, pinned by digest: the
+# file that brannondorsey/naive-hashcat's release page hosts (139,921,497 bytes, 14,344,391 lines).
+# The last layer is the image's proof that cracking works here: it runs two tiny dictionary attacks
+# and fails the build unless each outfile holds exactly the line hashcat should write
+# (`hash:plain`, the format the crack tool reads). It also fails if a rule set the tool can name is
+# missing from the package. The options the tool passes are checked against `hashcat --help` by
+# tests/test_tool_usage.py. Verified against hashcat 6.2.6: --outfile-format 2 alone writes the
+# password without the hash, and errors go to the standard output.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends hashcat pocl-opencl-icd ocl-icd-libopencl1 \
+    && rm -rf /var/lib/apt/lists/*
+ADD --checksum=sha256:6dfa76aa0e02303994fd1062d0ac983f0b69ece5474d85a5bba36362e19c1076 \
+    https://github.com/brannondorsey/naive-hashcat/releases/download/data/rockyou.txt /opt/wordlists/rockyou.txt
+RUN printf '8846f7eaee8fb117ad06bdd830b7586c\n' > /tmp/th-hash \
+    && printf 'not-it\npassword\n' > /tmp/th-words \
+    && hashcat -m 1000 -a 0 --potfile-disable --restore-disable --logfile-disable --quiet \
+           --outfile-format 1,2 -o /tmp/th-out /tmp/th-hash /tmp/th-words \
+    && grep -qx '8846f7eaee8fb117ad06bdd830b7586c:password' /tmp/th-out \
+    && rm -f /tmp/th-out \
+    && printf '32ed87bdb5fdc5e9cba88547376818d4\n' > /tmp/th-hash \
+    && hashcat -m 1000 -a 0 --potfile-disable --restore-disable --logfile-disable --quiet \
+           --outfile-format 1,2 -l 1000 -o /tmp/th-out /tmp/th-hash /opt/wordlists/rockyou.txt \
+    && grep -qx '32ed87bdb5fdc5e9cba88547376818d4:123456' /tmp/th-out \
+    && rm -f /tmp/th-hash /tmp/th-words /tmp/th-out \
+    && for rule in best64 toggles1 toggles2 toggles3 toggles4 toggles5 leetspeak T0XlC dive rockyou-30000; do \
+         test -f "/usr/share/hashcat/rules/$rule.rule" || { echo "hashcat rules missing: $rule" >&2; exit 1; }; \
+       done
+
+# Runner: the only image that carries tools and sits on a target network. The egress gate is built
+# from this same target (compose.yaml).
+FROM tools AS runner
+COPY core/pyproject.toml ./
+COPY core/src ./src
+RUN pip install --no-cache-dir .
+CMD ["python", "-m", "turboharness", "runner"]

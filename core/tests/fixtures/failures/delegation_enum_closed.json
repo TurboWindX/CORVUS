@@ -1,0 +1,9 @@
+{
+  "exit_code": 0,
+  "family": "impacket",
+  "masked_command": "findDelegation.py corp.example/testuser:******** -dc-ip 127.0.0.1",
+  "name": "delegation_enum_closed",
+  "stderr": "",
+  "stdout": "Impacket v0.13.1 - Copyright Fortra, LLC and its affiliated companies \n\n[-] [Errno 111] Connection refused\n",
+  "timed_out": false
+}

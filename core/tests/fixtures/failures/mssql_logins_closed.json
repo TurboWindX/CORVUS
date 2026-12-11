@@ -1,0 +1,9 @@
+{
+  "exit_code": 0,
+  "family": "nxc",
+  "masked_command": "nxc mssql 127.0.0.1 -u testuser --port 1433 -d corp.example -p ******** -M enum_logins",
+  "name": "mssql_logins_closed",
+  "stderr": "",
+  "stdout": "[*] Creating missing folder logs\n[*] Creating missing folder modules\n[*] Creating missing folder workspaces\n[*] Creating missing folder obfuscated_scripts\n[*] Creating missing folder screenshots\n[*] Creating missing folder logs/sam\n[*] Creating missing folder logs/lsa\n[*] Creating missing folder logs/ntds\n[*] Creating missing folder logs/dpapi\n[*] Creating default workspace\n[*] Initializing WINRM protocol database\n[*] Initializing MSSQL protocol database\n[*] Initializing LDAP protocol database\n[*] Initializing NFS protocol database\n[*] Initializing SSH protocol database\n[*] Initializing VNC protocol database\n[*] Initializing FTP protocol database\n[*] Initializing WMI protocol database\n[*] Initializing SMB protocol database\n[*] Initializing PSQL protocol database\n[*] Initializing RDP protocol database\n[*] Copying default configuration file\n",
+  "timed_out": false
+}

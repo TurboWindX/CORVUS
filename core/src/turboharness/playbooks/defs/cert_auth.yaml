@@ -1,0 +1,45 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# Pass-the-certificate (MITRE ATT&CK T1649): authenticate with a certificate and its private key
+# that the depot holds. certipy does it over PKINIT against a domain controller, and the Kerberos
+# answer carries the account's NT hash (UnPAC-the-hash) and a ticket-granting ticket. It is what
+# makes a certificate the harness kept -- from a relayed ESC8, or from an earlier run -- into a
+# login. The DC's address is the plan's policy target. The certificate is revealed only at run time
+# and never written to the plan or the evidence log; it is written into the job's workspace, which
+# is shredded when the job ends. What the run recovers goes to the depot. action_class is
+# auth_traverse: an authentication with something already held, a read.
+id: cert_auth
+title: Certificate login (certipy auth)
+description: >
+  Authenticate with a certificate the depot holds and store the NT hash and the ticket-granting
+  ticket it gives. Changes nothing anywhere. Operator-initiated or covered by a mandate.
+action_class: auth_traverse
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When loot_list shows an item of kind certificate for an account, and no password or NT hash of
+    that account is held: a relayed ESC8 leaves one, and so does a certificate kept from an earlier
+    run. shadowcred and the ADCS exploits authenticate with their certificate inside their own run
+    and store the hash, so for those there is nothing left to do here.
+  prerequisites:
+    - "The certificate as a depot item (loot_list, kind certificate): its id goes in certificate_id."
+    - "The DC's address, in scope: it is the plan's policy target."
+    - "The certificate must be one the domain's certificate authority issued for a client logon or PKINIT, and not revoked or expired: a refusal here is not a tool fault."
+  selection:
+    - "Leave username and domain out when the certificate carries them, as one requested through a template does."
+    - "username and domain name the identity when the certificate carries none: the key credential a shadow-credentials run adds has no name in it."
+    - "A certificate protected by a password cannot be used here: the password would be a second depot secret, and a plan reveals one. That is the relayed shadow-credentials certificate (its key stays in the directory, so it is worth a lead for the operator). The shadowcred plan's own certificate has no password, but the plan removes its key again, so it no longer authenticates once the run has ended cleanly."
+  chain:
+    - "The NT hash lands in the depot for that account: from then on it is a held account (directory_summary, escalation_paths)."
+    - "The ticket-granting ticket lands in the depot as a ticket item: use it with remote_exec or secretsdump by ticket_id, with the DC's address and the target host's name."
+    - "Then escalation_paths, and objective_status when a route ends."
+  cautions:
+    - "An authentication is logged on the domain controller: a PKINIT login from a certificate is unusual, and the sensors that watch for it may say so."
+    - "'Got no hash' or a refused login usually means the certificate is not one that allows PKINIT (no client authentication, or a hardening in place): say what the tool said."
+    - "Nothing here has been compared with a real certificate authority's answers."
+steps:
+  - id: cert_auth
+    title: Certificate login (certipy auth)
+    tool: certipy
+    targets_from: plan.targets

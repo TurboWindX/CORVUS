@@ -1,0 +1,9 @@
+{
+  "exit_code": 0,
+  "family": "impacket",
+  "masked_command": "dacledit.py -action write -principal testuser -target victim01 -rights FullControl -ace-type allowed -dc-ip 127.0.0.1 -use-ldaps corp.example/testuser:********",
+  "name": "dacl_grant_closed",
+  "stderr": "",
+  "stdout": "Impacket v0.13.1 - Copyright Fortra, LLC and its affiliated companies \n\n[-] socket connection error while opening: [Errno 111] Connection refused\n",
+  "timed_out": false
+}

@@ -1,0 +1,53 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+#
+# GPO abuse (MITRE ATT&CK T1484.001, in service of T1053.005 and T1136): with a login that may
+# edit a Group Policy Object, an immediate scheduled task is written into the GPO's folder on
+# SYSVOL, and it runs on every computer (or in every user session) the GPO reaches the next time
+# the policy is applied. It is pyGPOAbuse (Hackndo), at one commit in the runner image -- the tool
+# The Hacker Recipes names for this from Linux, and the lab author's own step in part 11.
+#
+# The domain controller is the plan's policy target (SYSVOL is written there, over SMB). The login
+# is a depot credential (a password or an NT hash), revealed only at run time. The command is
+# REQUIRED: left without one the tool adds a local administrator with a password everyone can read.
+#
+# The write stays: the plan says so, the ledger's change record names the file and the task, and
+# operation cleanup removes it. The cleanup removes the task, never what the command did on the
+# hosts.
+id: gpo_abuse
+title: GPO abuse (pyGPOAbuse)
+description: >
+  Write an immediate scheduled task into a GPO the login may edit (it runs on every host the GPO
+  reaches), or remove it again with operation cleanup. The command is required. Intrusive; the
+  write stays until cleanup runs. Operator-initiated or covered by a mandate.
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When a held login has the right to edit a GPO (escalation_paths names a gpo step, or the
+    directory's ACLs say WriteProperty or GenericAll on a GPO) and the GPO reaches a host that
+    matters. It is the slowest route here: it waits for the policy to be applied.
+  prerequisites:
+    - "A held login (a depot loot id holding a password or an NT hash) that may edit the GPO: the directory says which (ldap_enum daclread on the GPO, or a collection)."
+    - "The GPO: gpo_id (its GUID) or gpo_name (its display name, which the tool resolves)."
+    - "The domain controller's address, in scope (dc_ip): SYSVOL is written there."
+    - "A GPO that has NO ScheduledTasks.xml yet. One that has some is refused by the tool, and the refusal is reported: this harness never appends (see cautions)."
+  selection:
+    - "command is the one shell command the task runs. It is required: without one the tool adds a local administrator with a password everyone can read."
+    - "scope computer (the default) runs it as SYSTEM on every computer the GPO reaches; scope user runs it as each user the GPO reaches, at logon."
+    - "taskname and description name the task; powershell runs the command through PowerShell instead of cmd."
+    - "operation cleanup takes the GPO and the login only: it removes the task file and nothing else."
+  chain:
+    - "Written: the task runs when the policy is next applied on each host the GPO reaches (a refresh on a host, or its schedule: 90 minutes by default). Say that, and do not poll for it."
+    - "What the command did on those hosts is NOT undone by cleanup. A local user it added stays until it is deleted by hand, a command's output stays where the command put it: name each in the report, and plan its removal."
+    - "When it has served, propose gpo_abuse with operation cleanup and the same arguments (gpo, scope, login): the plan's note has the exact command. Then objective_status."
+  cautions:
+    - "The write is on the domain's policy, for every host the GPO reaches: one run, the smallest command that does the job, never a loop."
+    - "This harness never appends to a GPO that already has scheduled tasks (-f is not offered): the tool's cleanup deletes the GPO's whole ScheduledTasks.xml, which would destroy legitimate tasks. Choose a GPO without tasks, or say so to the operator."
+    - "A policy write is loud in the domain's event logs and in any change audit of SYSVOL. Name it in the finding."
+    - "None of this has been compared with a real domain controller: a refusal is reported as it came, do not guess past it."
+steps:
+  - id: gpo_abuse
+    title: GPO abuse (pygpoabuse)
+    tool: pygpoabuse
+    targets_from: plan.targets

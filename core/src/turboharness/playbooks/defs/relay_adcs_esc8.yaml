@@ -1,0 +1,38 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:adcs_esc8" is a LOADABLE playbook that an
+# autonomy mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:adcs_esc8"
+title: "Relay -> AD CS: ESC8 (mint cert)"
+description: >
+  Relay a coerced auth to AD CS web enrollment and mint a certificate as the victim (ESC8).
+action_class: intrusive
+# The when, the how and the what-next, served to the assistant by the playbook tool.
+tradecraft:
+  when: >
+    When adcs_find reports ESC8 on a CA and a host can be coerced to authenticate to us: the
+    certificate is issued as the coerced account. It is worth most when that account is privileged
+    (a domain controller, an Exchange or SCCM site server); a coerced workstation yields only its
+    machine account's certificate.
+  prerequisites:
+    - "adcs_find run without dc_only (it has to probe the web-enrollment pages to report ESC8), and the address of the server that hosts them, usually the CA's own host: a discovered host with 80 or 443 open."
+    - "The relay target's address, in scope: it is the gated target of `relay_start`."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the coerced victim can reach."
+    - "A victim to coerce, by address and in scope, and a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`. The listener itself uses no credential of ours."
+    - "Approvals: the listener, then each coercion, are separate intrusive acts. Each waits for the operator unless a mandate covers it (`autonomy_status`)."
+  selection:
+    - "`scenario` is `adcs_esc8`. Every scenario is its own playbook entry (smb_dump, smb_exec, ldap_dump, ldap_rbcd, ldap_shadowcred, mssql_query, sccm_policies, sccm_dp) with its own relay target and options; here only `template` is allowed, and command, query, escalate_user, add_computer and shadow_target are refused."
+    - "`template` left out takes the CA's default: Machine for an account whose name ends in $, User for a person. The default templates fit and are very often enabled."
+    - "`template` names another one when the default will not do; the reference's example is DomainController for a relayed domain controller. It must let the coerced account enroll and be usable for authentication (client authentication, PKINIT, smart card logon, any purpose, or no extended key usage at all)."
+    - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
+  chain:
+    - "`relay_stop` collects the certificate into the depot as a certificate item (loot_list with kind certificate) and tears the listener down. Nothing is collected before the stop."
+    - "With it, its holder authenticates as the coerced account (pass-the-certificate). No tool here logs in with a certificate that is already in the depot: `adcs_exploit` and `shadowcred` are the routes that turn a freshly minted certificate into an NT hash, and both need a login we hold. Hand the item to the operator."
+    - "A domain controller's machine account, held by certificate, lets its holder replicate the directory. Say so in the report, and say that `objective_status` counts only what the harness can use itself."
+  cautions:
+    - "A listener is a live foothold: up, it catches and relays any authentication that reaches it, and it stays up until it is stopped. Call `relay_stop` when the work is done, and `list_relays` when it is unclear whether one is still up."
+    - "Every `relay_coerce` logs in to the victim with the named credential and makes it authenticate toward the listener's address: visible in the victim's logs and on the network. Drive the listener with `relay_coerce` only: `coerce` is a plan of its own, and what it fires is not recorded on the relay session."
+    - "`relay_status` never says whether an authentication landed: a coercion shows as fired, and loot appears only at `relay_stop`. A stop with nothing may be SMB signing on the coerced path, extended protection on the enrollment site, a host not vulnerable to the coercion, or nothing coerced; the harness does not say which."
+    - "The depot item is filed under the relay target as its account, not under the coerced account. Find it by kind, and say which account it really belongs to."
+    - "A note that a minted certificate was not collected means one exists and never reached the depot. Report it, and propose the relay again rather than reading it as nothing found."
+    - "Nothing here has been run against a real certification authority. The listener targets the standard enrollment page over plain HTTP, and neither the page nor the scheme can be changed."
+steps: []
