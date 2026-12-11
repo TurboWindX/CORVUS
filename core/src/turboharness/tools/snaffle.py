@@ -52,8 +52,10 @@ against a Samba file server, by lab/snaffle/smoke.sh. Two lines the tool really 
 fixtures REAL_LINES in tests/test_snaffle.py; they are what corrected the column order above,
 which had been read wrong from the source. Also seen there:
   * the enumeration of a host's shares (NetShareEnum over the srvsvc pipe) was refused by every
-    lab server at hand: impacket's smbserver.py has no such pipe, and a bare smbd from the
-    distribution does not serve it either. The run then writes ONLY an error file, exits 0, and
+    lab server at hand: impacket's smbserver.py has no such pipe; a bare smbd from the
+    distribution does not serve it either (bookworm 4.17 and trixy 4.23: the RPC workers it
+    spawns cannot bind their sockets under Docker Desktop, with or without the seccomp filter);
+    and the servercontainers/samba images answer the same way to NetExec. The run then writes ONLY an error file, exits 0, and
     prints "Total files downloaded: 0". Whether a Windows or a full Samba server enumerates is
     for a lab that has one.
   * the default rule set is narrow: of a script assigning `$pass = "..."`, an unattend.xml with
