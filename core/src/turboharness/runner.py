@@ -196,8 +196,9 @@ def kill_process_group(proc: asyncio.subprocess.Process) -> None:
     """Stop a tool and anything it started. Children are started as session leaders, so the whole
     process group goes; where there are no process groups (Windows, tests) the process itself."""
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, _SIGKILL)
+        pid = getattr(proc, "pid", None)
+        if pid is not None and hasattr(os, "killpg"):
+            os.killpg(pid, _SIGKILL)
         else:
             proc.kill()
 

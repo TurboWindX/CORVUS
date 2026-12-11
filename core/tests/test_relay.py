@@ -248,13 +248,13 @@ def test_the_query_output_and_the_distribution_point_files_are_collected(tmp_pat
            "[*] Executing SQL: select name from sys.databases\n"
            "name\nmaster\ntempdb\n\n"
            "[*] Executing SQL: select suser_name()\n"
-           "CORP\WS01$\n"
+           "CORP\\WS01$\n"
            "[-] Something failed\n")
     assert relay.parse_query_output(out) == "name\nmaster\ntempdb\n\nCORP\\WS01$"
     assert relay.parse_query_output("[*] nothing\n") == ""
     root = tmp_path / "ws01_sccm_dp_loot" / "packages"
     (root / "PKG010001").mkdir(parents=True)
-    (root / "PKG010001" / "install.ps1").write_text("$pw = 'Svc-P@ss-1'\n", encoding="utf-8")
+    (root / "PKG010001" / "install.ps1").write_bytes(b"$pw = 'Svc-P@ss-1'\n")
     (root / "PKG010001" / "settings.xml").write_bytes(b"<settings/>")
     (root / "PKG010001" / "cert.pfx").write_bytes(b"\x30\x82\x01\x02pfx")
     (root / "PKG010002").mkdir()
@@ -265,7 +265,7 @@ def test_the_query_output_and_the_distribution_point_files_are_collected(tmp_pat
     assert [f["path"] for f in files] == ["ws01_sccm_dp_loot/packages/PKG010001/cert.pfx",
                                           "ws01_sccm_dp_loot/packages/PKG010001/install.ps1",
                                           "ws01_sccm_dp_loot/packages/PKG010001/settings.xml"]
-    assert skipped == 2 and files[1]["size"] == 20
+    assert skipped == 2 and files[1]["size"] == 19
     import base64
     assert base64.b64decode(files[1]["b64"]).startswith(b"$pw")
     assert relay.parse_dp_loot(tmp_path / "nowhere") == ([], 0)

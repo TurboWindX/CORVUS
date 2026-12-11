@@ -21,6 +21,7 @@ new entry or raise one to make room for prose; move the prose to the def instead
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 
 from turboharness.mcp_server import build_mcp
@@ -57,7 +58,7 @@ GRANDFATHERED = {
 def _descriptions(settings, runner) -> dict[str, int]:
     async def go() -> dict[str, int]:
         mcp = build_mcp(Harness(settings, runner=runner))
-        return {t.name: len(t.description or "") for t in await mcp.list_tools()}
+        return {t.name: len(inspect.cleandoc(t.description or "")) for t in await mcp.list_tools()}
 
     return asyncio.run(go())
 
