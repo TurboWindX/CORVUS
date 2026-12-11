@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Governed autonomous offensive security for internal networks.</strong><br/>
-  Built to break networks, engineered never to break scope.
+  Flies where you send it. Comes home with shiny things.
 </p>
 
 <p align="center">
