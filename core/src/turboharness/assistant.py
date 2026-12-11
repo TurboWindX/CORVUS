@@ -425,7 +425,7 @@ PROVIDERS: dict[str, Provider] = {
         token_env="TH_ASSISTANT_OPENAI_API_KEY",
         default_base_url="https://api.openai.com/v1",
         runtime="augur_openai",
-        note="Direct OpenAI Chat Completions via AUGUR (zero bridge). Phase 1: available for Murder of Crows workers.",
+        note="Direct OpenAI Chat Completions via AUGUR (zero bridge) — works for both Brain and Murder of Crows.",
     ),
     "gemini_api": Provider(
         "gemini_api",
@@ -437,7 +437,7 @@ PROVIDERS: dict[str, Provider] = {
         token_env="TH_ASSISTANT_GEMINI_API_KEY",
         default_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         runtime="augur_openai",
-        note="Direct Google Gemini API via Google's OpenAI-compatible endpoint (zero bridge). Phase 1: available for Murder of Crows workers.",
+        note="Direct Google Gemini API via Google's OpenAI-compatible endpoint (zero bridge) — works for both Brain and Murder of Crows.",
     ),
     "custom_openai": Provider(
         "custom_openai",
@@ -451,7 +451,7 @@ PROVIDERS: dict[str, Provider] = {
         default_base_url="http://host.docker.internal:8000/v1",
         default_token="local",
         runtime="augur_openai",
-        note="Any local or self-hosted OpenAI-compatible server (vLLM, llama.cpp, Ollama /v1, LM Studio /v1) via AUGUR. Phase 1: Murder of Crows workers.",
+        note="Any local or self-hosted OpenAI-compatible server (vLLM, llama.cpp, Ollama /v1, LM Studio /v1) via AUGUR — works for both Brain and Murder of Crows.",
     ),
 }
 
@@ -547,11 +547,13 @@ class Brain:
         claude: str = "claude",
         extra_args: tuple[str, ...] = (),
         allow_third_party: bool | None = None,
+        augur_runner=None,
     ) -> None:
         self.workspace = workspace
         self.state_dir = state_dir
         self.claude = claude
         self.extra_args = extra_args
+        self._augur_runner = augur_runner
         state_dir.mkdir(parents=True, exist_ok=True)
         self._session_file = state_dir / "session"
         self._model_file = state_dir / "model.json"
@@ -750,6 +752,8 @@ class Brain:
         self.threads.pop(thread_id, None)
         with contextlib.suppress(OSError):
             self._thread_log(thread_id).unlink()
+        with contextlib.suppress(OSError):
+            self._thread_messages_path(thread_id).unlink()
         if not self.threads:
             return self.create_thread("New conversation")
         if self.active_thread_id == thread_id:
@@ -761,6 +765,41 @@ class Brain:
             return self.select_thread(nxt)
         self._save_threads()
         return self.list_threads()
+
+    def _thread_messages_path(self, thread_id: str) -> Path:
+        return self._threads_dir / f"{thread_id}.messages.json"
+
+    def _load_thread_messages(self, thread_id: str, *, target_provider: str | None = None) -> list[dict]:
+        """Load canonical AUGUR conversation history for `thread_id` (sanitizing on provider switch)."""
+        from .augur import sanitize_for_provider_switch
+
+        path = self._thread_messages_path(thread_id)
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if isinstance(data, dict) and isinstance(data.get("messages"), list):
+            msgs = [m for m in data["messages"] if isinstance(m, dict)]
+            prev_provider = str(data.get("provider") or "")
+            if target_provider and prev_provider and prev_provider != target_provider:
+                msgs = sanitize_for_provider_switch(msgs)
+            return msgs
+        if isinstance(data, list):
+            return [m for m in data if isinstance(m, dict)]
+        return []
+
+    def _save_thread_messages(self, thread_id: str, messages: list[dict], *, provider: str) -> None:
+        path = self._thread_messages_path(thread_id)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"provider": provider, "messages": messages}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
 
     # -- which model & provider credentials --------------------------------
 
@@ -1013,11 +1052,6 @@ class Brain:
         spec = PROVIDERS.get(provider)
         if spec is None:
             raise ModelError(f"unknown provider: {provider}")
-        if spec.runtime != "claude_cli":
-            raise ModelError(
-                f"{spec.label} runs on AUGUR (Murder of Crows worker role only in Phase 1); "
-                "save its credentials here and select it under Murder of Crows"
-            )
         if spec.third_party and not self.allow_third_party:
             raise ModelError(
                 f"{spec.label} would send engagement data outside Anthropic; "
@@ -1215,15 +1249,19 @@ class Brain:
         return dict(self.usage)
 
     def state(self, after: int = 0) -> dict:
+        spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        has_native_history = bool(self.active_thread_id and self._thread_messages_path(self.active_thread_id).is_file())
         return {
             "busy": self.busy,
             "queued": bool(self.queued),
             "signed_in": self.signed_in(),
             "claude": self.version,
             "problem": self.problem,
-            "conversation": bool(self.session),
+            "conversation": bool(self.session) or has_native_history,
             "provider": self.provider,
             "model": self.model,
+            "runtime": spec.runtime,
+            "cost_known": True if (spec.runtime == "claude_cli" or spec.local) else False,
             "last_seq": self.seq,
             "events": [event for event in self.events if event["seq"] > after],
             # the finished message arrives as an event and replaces this
@@ -1381,7 +1419,190 @@ class Brain:
         self.task = asyncio.get_running_loop().create_task(self._turn(text))
         return "started"
 
+    def _core_base_url(self) -> str:
+        addr = os.environ.get("TH_CORE_ADDR", "127.0.0.1:8787").strip()
+        if addr.startswith(("http://", "https://")):
+            return addr.rstrip("/")
+        return f"http://{addr}"
+
+    def _augur_denied_cidrs(self) -> tuple[str, ...]:
+        import ipaddress as _ipaddress
+
+        denied: list[str] = []
+        for env_key in ("TH_CONTROL_NET",):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                denied.append(val)
+        extra = os.environ.get("TH_DENIED_CIDRS", "").strip()
+        if extra:
+            denied.extend(c.strip() for c in extra.split(",") if c.strip())
+        for env_key in ("TH_ASSISTANT_BIND", "TH_CORE_ADDR"):
+            raw = os.environ.get(env_key, "").strip()
+            if not raw:
+                continue
+            host = raw.removeprefix("http://").removeprefix("https://").split("/", 1)[0].split(":", 1)[0]
+            with contextlib.suppress(ValueError):
+                ip = _ipaddress.ip_address(host)
+                denied.append(f"{ip}/{32 if ip.version == 4 else 128}")
+        return tuple(dict.fromkeys(denied))
+
+    def _augur_system_prompt(self) -> str:
+        claude_md = self.workspace / "CLAUDE.md"
+        with contextlib.suppress(OSError):
+            if claude_md.is_file():
+                return claude_md.read_text(encoding="utf-8").strip()
+        return (
+            "You are CORVUS, a governed security assessment assistant. "
+            "Use only the MCP tools provided by the harness. Never invent host or scan facts."
+        )
+
+    @staticmethod
+    def _normalize_augur_line(line: dict) -> dict:
+        """Prefix AUGUR MCP tool names with `TOOL_PREFIX` so `reduce()` marks them as harness tools."""
+        if line.get("type") != "assistant":
+            return line
+        msg = line.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            return line
+        blocks = []
+        for b in msg["content"]:
+            if isinstance(b, dict) and b.get("type") == "tool_use":
+                name = str(b.get("name") or "")
+                if name and not name.startswith(TOOL_PREFIX):
+                    b = {**b, "name": f"{TOOL_PREFIX}{name}"}
+            blocks.append(b)
+        return {**line, "message": {**msg, "content": blocks}}
+
+    async def _run_augur_events(
+        self,
+        text: str,
+        *,
+        history: list[dict] | None,
+        calls: int,
+        seconds: float,
+        on_text_delta,
+    ):
+        from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
+
+        spec = self.augur_spec_for(self.provider, self.model)
+        if self._augur_runner is not None:
+            async for ev in self._augur_runner(
+                spec=spec,
+                text=text,
+                history=history,
+                system_prompt=self._augur_system_prompt(),
+                limits=TurnLimits(calls=calls, tokens=400_000, seconds=seconds),
+                on_text_delta=on_text_delta,
+            ):
+                yield ev
+            return
+
+        core_base = self._core_base_url()
+        bearer = os.environ.get("TH_MCP_TOKEN", "").strip()
+        wire = OpenAIWire(
+            netguard_config=NetGuardConfig(
+                denied_cidrs=self._augur_denied_cidrs(),
+                allow_local=spec.local,
+            )
+        )
+        async with StreamableMcpClient(f"{core_base}/mcp", bearer_token=bearer) as mcp:
+            async for ev in run_turn(
+                provider=spec,
+                mcp=mcp,
+                system_prompt=self._augur_system_prompt(),
+                user_prompt=text,
+                history=history,
+                limits=TurnLimits(calls=calls, tokens=400_000, seconds=seconds),
+                wire=wire,
+                on_text_delta=on_text_delta,
+            ):
+                yield ev
+
+    async def _turn_augur(self, text: str) -> None:
+        finished = False
+        thread_id = self.active_thread_id
+        history = self._load_thread_messages(thread_id, target_provider=self.provider)
+        updated_history: list[dict] | None = None
+
+        def _on_delta(piece: str) -> None:
+            if len(self.partial) < PARTIAL_LIMIT:
+                self.partial += piece
+
+        try:
+            async for line in self._run_augur_events(
+                text,
+                history=history,
+                calls=30,
+                seconds=600.0,
+                on_text_delta=_on_delta,
+            ):
+                if not isinstance(line, dict):
+                    continue
+                kind = line.get("type")
+                if kind == "compacted":
+                    mode = line.get("mode")
+                    if mode == "micro":
+                        self.emit(
+                            {
+                                "kind": "notice",
+                                "text": f"Context micro-compacted ({line.get('pruned_tools', 0)} stale tool outputs pruned).",
+                            }
+                        )
+                    else:
+                        self.emit(
+                            {
+                                "kind": "notice",
+                                "text": (
+                                    f"Context compacted ({line.get('dropped_turns', 0)} older turns dropped; "
+                                    "deterministic resume brief refreshed from core)."
+                                ),
+                            }
+                        )
+                    continue
+                if kind == "local_reject":
+                    self.emit(
+                        {
+                            "kind": "notice",
+                            "text": f"AUGUR rejected invalid tool call {line.get('tool')!r} ({line.get('reason')}).",
+                        }
+                    )
+                    continue
+                if kind == "assistant":
+                    self.partial = ""
+                if kind == "result" and isinstance(line.get("history"), list):
+                    updated_history = line["history"]
+                for event in reduce(self._normalize_augur_line(line)):
+                    if event["kind"] == "done":
+                        finished = True
+                        self._record_usage(event)
+                    self.emit(event)
+            if updated_history is not None and thread_id:
+                with contextlib.suppress(OSError):
+                    self._save_thread_messages(thread_id, updated_history, provider=self.provider)
+            if not finished:
+                self.emit(
+                    {
+                        "kind": "done",
+                        "ok": False,
+                        "error": "stopped by the operator" if self._stopped else "AUGUR turn ended without a result",
+                    }
+                )
+        except asyncio.CancelledError:
+            self.emit({"kind": "done", "ok": False, "error": "stopped by the operator"})
+        except Exception as exc:
+            self.emit({"kind": "done", "ok": False, "error": f"AUGUR error: {exc}"})
+        finally:
+            self.proc, self.busy, self.partial = None, False, ""
+            if self.queued and not self._stopped:
+                nxt, self.queued = self.queued, ""
+                self.start(nxt, "operator")
+
     async def _turn(self, text: str) -> None:
+        spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        if spec.runtime != "claude_cli":
+            await self._turn_augur(text)
+            return
+
         finished, errors = False, []
         try:
             self.proc = await asyncio.create_subprocess_exec(
@@ -1437,15 +1658,21 @@ class Brain:
     async def stop(self) -> bool:
         self.queued = ""  # stopping cancels anything the operator had queued behind the turn
         proc = self.proc
-        if proc is None or proc.returncode is not None:
-            return False
-        self._stopped = True
-        proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), 5)
-        except asyncio.TimeoutError:
-            proc.kill()
-        return True
+        if proc is not None and proc.returncode is None:
+            self._stopped = True
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 5)
+            except asyncio.TimeoutError:
+                proc.kill()
+            return True
+        if self.busy and self.task is not None and not self.task.done():
+            self._stopped = True
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(asyncio.shield(self.task), 5)
+            return True
+        return False
 
     async def reset(self) -> None:
         """Start a new conversation thread while keeping previous threads accessible and archived."""
@@ -1463,6 +1690,41 @@ class Brain:
 
     async def side_question(self, text: str, timeout: float = 90.0) -> dict:
         """Run a stateless one-shot Q&A turn without touching the active thread or session."""
+        spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        if spec.runtime != "claude_cli":
+            started = time.monotonic()
+            texts: list[str] = []
+            tools: list[str] = []
+            done_event: dict | None = None
+            try:
+                async for line in self._run_augur_events(
+                    text,
+                    history=None,
+                    calls=6,
+                    seconds=timeout,
+                    on_text_delta=None,
+                ):
+                    if not isinstance(line, dict):
+                        continue
+                    for ev in reduce(self._normalize_augur_line(line)):
+                        if ev["kind"] == "text":
+                            texts.append(ev["text"])
+                        elif ev["kind"] == "tool":
+                            tools.append(str(ev.get("name") or ""))
+                        elif ev["kind"] == "done":
+                            done_event = ev
+            except Exception as exc:
+                return {"ok": False, "text": "", "tools": tools, "error": f"AUGUR error: {exc}"}
+            ok = bool(done_event and done_event.get("ok"))
+            return {
+                "ok": ok,
+                "text": "\n\n".join(t for t in texts if t.strip()).strip(),
+                "tools": tools,
+                "error": "" if ok else str((done_event or {}).get("error") or "side question failed"),
+                "cost_usd": (done_event or {}).get("cost_usd"),
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }
+
         raw_argv = list(self.command())
         argv: list[str] = []
         skip_next = False

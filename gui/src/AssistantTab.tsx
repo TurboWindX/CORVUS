@@ -279,6 +279,9 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             <div className="assistant-summary-title">
               <strong>{activeEntry?.label ?? activeName}</strong>
               <span className="badge kind">{info.model || "default model"}</span>
+              <span className="badge kind" title="Execution runtime used for the Brain orchestrator">
+                {activeEntry?.runtime === "augur_openai" ? "AUGUR · OpenAI wire" : "Claude CLI"}
+              </span>
               <span className={`badge ${activeBoundary.cls}`}>{activeBoundary.label}</span>
               <span className={`badge ${info.signed_in ? "allow" : "ask"}`}>
                 {info.signed_in ? "ready" : "setup needed"}
@@ -551,7 +554,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           <div className="card-head">
             <h3>{selected.label}</h3>
             <span className={`badge ${boundaryBadge(selected).cls}`}>{boundaryBadge(selected).label}</span>
-            {selected.runtime === "augur_openai" && <span className="badge kind">AUGUR · Workers</span>}
+            {selected.runtime === "augur_openai" && <span className="badge kind">AUGUR · Brain &amp; Crows</span>}
             {selected.name === activeName && <span className="badge allow">Active</span>}
           </div>
           {selected.note && <p className="muted config-note">{selected.note}</p>}
@@ -794,33 +797,31 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           </div>
 
           <div className="config-actions">
-            {selected.runtime !== "augur_openai" && (
-              <button
-                type="button"
-                className="send-btn"
-                disabled={!signedIn || saving || thirdPartyBlocked || (selected.needs_model && !modelDraft.trim())}
-                title={
-                  !signedIn
-                    ? "Log in first (top right)"
-                    : thirdPartyBlocked
-                      ? "Enable third-party providers above first"
-                      : selected.needs_model && !modelDraft.trim()
-                        ? "Enter a model id first"
-                        : ""
-                }
-                onClick={() => void saveProvider(true)}
-              >
-                {saving ? "Saving…" : selected.name === activeName ? "Save & Update" : "Save & Activate"}
-              </button>
-            )}
+            <button
+              type="button"
+              className="send-btn"
+              disabled={!signedIn || saving || thirdPartyBlocked || (selected.needs_model && !modelDraft.trim())}
+              title={
+                !signedIn
+                  ? "Log in first (top right)"
+                  : thirdPartyBlocked
+                    ? "Enable third-party providers above first"
+                    : selected.needs_model && !modelDraft.trim()
+                      ? "Enter a model id first"
+                      : ""
+              }
+              onClick={() => void saveProvider(true)}
+            >
+              {saving ? "Saving…" : selected.name === activeName ? "Save & Update" : "Save & Activate"}
+            </button>
             {selected.name !== "anthropic" && (
               <button
                 type="button"
-                className={selected.runtime === "augur_openai" ? "send-btn" : "ghost-btn"}
+                className="ghost-btn"
                 disabled={!signedIn || saving}
                 onClick={() => void saveProvider(false)}
               >
-                {selected.runtime === "augur_openai" ? "Save for Murder workers" : "Save only"}
+                Save only
               </button>
             )}
             <button type="button" className="ghost-btn" disabled={!signedIn || testing} onClick={() => void runTest(selected.name)}>

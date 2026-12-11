@@ -120,3 +120,4 @@ class WireResponse:
     cost_usd: float | None = None
     cost_known: bool = False
     finish_reason: str = ""
+    thinking_blocks: list[dict[str, Any]] = field(default_factory=list)

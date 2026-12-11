@@ -591,6 +591,8 @@ export interface AssistantState {
   conversation?: boolean;
   provider?: string;
   model?: string;
+  runtime?: "claude_cli" | "augur_openai";
+  cost_known?: boolean;
   last_seq?: number;
   auto_propose?: boolean;
   auto_note?: string;

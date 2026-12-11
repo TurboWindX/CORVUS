@@ -26,6 +26,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from .compact import estimate_history_bytes, hard_compact, micro_compact
 from .mcp_client import McpClient
 from .schema import mcp_tool_to_openai
 from .types import (
@@ -35,6 +36,7 @@ from .types import (
     TurnLimits,
     TurnUsage,
 )
+from .wire_anthropic import AnthropicWire
 from .wire_openai import OpenAIWire
 
 logger = logging.getLogger(__name__)
@@ -58,23 +60,47 @@ async def _fire_reject_hook(hook: LocalRejectHook | None, tool_name: str, reason
         pass
 
 
+async def _fetch_deterministic_brief(mcp: McpClient, allowed_names: set[str]) -> str:
+    """Pull deterministic engagement state from `core` over MCP for hard compaction (zero LLM summary)."""
+    chunks: list[str] = []
+    for tool_name in ("resume_brief", "exploration_summary"):
+        if tool_name not in allowed_names:
+            continue
+        try:
+            text, is_err = await mcp.call_tool(tool_name, {})
+            if not is_err and text.strip():
+                chunks.append(f"## {tool_name}\n{text.strip()[:6000]}")
+        except Exception:
+            continue
+    return "\n\n".join(chunks)
+
+
 async def run_turn(
     *,
     provider: ProviderSpec,
     mcp: McpClient,
     system_prompt: str,
     user_prompt: str,
+    history: list[dict[str, Any]] | None = None,
     limits: TurnLimits | None = None,
-    wire: OpenAIWire | None = None,
+    wire: OpenAIWire | AnthropicWire | None = None,
     on_local_reject: LocalRejectHook | None = None,
+    on_text_delta: Callable[[str], None] | None = None,
+    compact_threshold_bytes: int = 120_000,
+    compact_max_bytes: int = 200_000,
     clock: Callable[[], float] = time.monotonic,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run one bounded, MCP-only multi-step agent turn and yield normalized stream events."""
-    if provider.wire != "openai":
-        raise AugurError(f"AUGUR Phase 1 supports wire='openai', got {provider.wire!r}")
+    if provider.wire not in ("openai", "anthropic"):
+        raise AugurError(f"AUGUR supports wire='openai' or 'anthropic', got {provider.wire!r}")
 
     lim = limits or TurnLimits()
-    driver = wire or OpenAIWire()
+    if wire is not None:
+        driver = wire
+    elif provider.wire == "anthropic":
+        driver = AnthropicWire()
+    else:
+        driver = OpenAIWire()
     started = clock()
 
     raw_specs = await mcp.list_tools()
@@ -88,10 +114,30 @@ async def run_turn(
             # Never loosen an unconvertible schema: withhold and log it.
             logger.warning("AUGUR withheld MCP tool %r: %s", spec.name, exc)
 
-    messages: list[dict[str, Any]] = []
-    if system_prompt.strip():
-        messages.append({"role": "system", "content": system_prompt.strip()})
-    messages.append({"role": "user", "content": user_prompt})
+    # Seed from prior canonical thread history (if multi-turn Brain) and run threshold compaction.
+    convo: list[dict[str, Any]] = [
+        dict(m) for m in (history or []) if isinstance(m, dict) and m.get("role") != "system"
+    ]
+    if convo and estimate_history_bytes(convo) >= compact_threshold_bytes:
+        convo, pruned = micro_compact(convo, threshold_bytes=compact_threshold_bytes)
+        if pruned:
+            yield {"type": "compacted", "mode": "micro", "pruned_tools": pruned}
+    if convo and estimate_history_bytes(convo) > compact_max_bytes:
+        brief = await _fetch_deterministic_brief(mcp, allowed_names)
+        convo, dropped = hard_compact(
+            convo,
+            max_bytes=compact_max_bytes,
+            deterministic_brief=brief,
+        )
+        if dropped:
+            yield {"type": "compacted", "mode": "hard", "dropped_turns": dropped}
+
+    convo.append({"role": "user", "content": user_prompt})
+
+    def _wire_messages() -> list[dict[str, Any]]:
+        if system_prompt.strip():
+            return [{"role": "system", "content": system_prompt.strip()}, *convo]
+        return list(convo)
 
     total_usage = TurnUsage()
     total_cost: float | None = 0.0 if provider.local else None
@@ -113,11 +159,18 @@ async def run_turn(
                 "cost_known": cost_known,
                 "usage": total_usage.as_dict(),
                 "usage_estimated": total_usage.estimated,
+                "history": convo,
             }
             return
 
         req_timeout = max(5.0, min(lim.idle_seconds, remaining))
-        reply = await driver.complete(provider, messages, openai_tools, timeout_s=req_timeout)
+        reply = await driver.complete(
+            provider,
+            _wire_messages(),
+            openai_tools,
+            timeout_s=req_timeout,
+            on_text_delta=on_text_delta,
+        )
 
         total_usage.add(reply.usage)
         if reply.cost_known and reply.cost_usd is not None:
@@ -143,6 +196,8 @@ async def run_turn(
             assistant_blocks.append({"type": "text", "text": reply.text})
 
         openai_assistant_msg: dict[str, Any] = {"role": "assistant", "content": reply.text or None}
+        if reply.thinking_blocks:
+            openai_assistant_msg["thinking_blocks"] = list(reply.thinking_blocks)
         if executable_calls:
             openai_assistant_msg["tool_calls"] = [
                 {
@@ -173,6 +228,7 @@ async def run_turn(
         }
 
         if total_usage.total_tokens > lim.tokens:
+            convo.append(openai_assistant_msg)
             yield {
                 "type": "result",
                 "subtype": "capped",
@@ -183,11 +239,13 @@ async def run_turn(
                 "cost_known": cost_known,
                 "usage": total_usage.as_dict(),
                 "usage_estimated": total_usage.estimated,
+                "history": convo,
             }
             return
 
         # No tool calls -> the model finished its turn cleanly.
         if not reply.tool_calls:
+            convo.append(openai_assistant_msg)
             yield {
                 "type": "result",
                 "subtype": "success",
@@ -197,6 +255,7 @@ async def run_turn(
                 "cost_known": cost_known,
                 "usage": total_usage.as_dict(),
                 "usage_estimated": total_usage.estimated,
+                "history": convo,
             }
             return
 
@@ -211,10 +270,11 @@ async def run_turn(
                 "cost_known": cost_known,
                 "usage": total_usage.as_dict(),
                 "usage_estimated": total_usage.estimated,
+                "history": convo,
             }
             return
 
-        messages.append(openai_assistant_msg)
+        convo.append(openai_assistant_msg)
         user_result_blocks: list[dict[str, Any]] = []
 
         for tc in executable_calls:
@@ -232,7 +292,7 @@ async def run_turn(
                 user_result_blocks.append(
                     {"type": "tool_result", "tool_use_id": tc.id, "content": err_msg, "is_error": True}
                 )
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
+                convo.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
                 continue
 
             # Local rejection 2: malformed JSON or non-object arguments
@@ -247,7 +307,7 @@ async def run_turn(
                 user_result_blocks.append(
                     {"type": "tool_result", "tool_use_id": tc.id, "content": err_msg, "is_error": True}
                 )
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
+                convo.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
                 continue
 
             # Dispatch to core over MCP (core enforces scope, slice, crowfence, and logs assistant_tool).
@@ -260,7 +320,7 @@ async def run_turn(
                     "is_error": is_error,
                 }
             )
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result_text})
+            convo.append({"role": "tool", "tool_call_id": tc.id, "content": result_text})
 
         yield {"type": "user", "message": {"content": user_result_blocks}}
 
@@ -275,6 +335,7 @@ async def run_turn(
                 "cost_known": cost_known,
                 "usage": total_usage.as_dict(),
                 "usage_estimated": total_usage.estimated,
+                "history": convo,
             }
             return
 
@@ -288,4 +349,5 @@ async def run_turn(
         "cost_known": cost_known,
         "usage": total_usage.as_dict(),
         "usage_estimated": total_usage.estimated,
+        "history": convo,
     }

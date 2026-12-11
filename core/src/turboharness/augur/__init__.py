@@ -6,6 +6,13 @@ Invariants:
 - Zero imports from the rest of `turboharness` (enforced by `test_augur_isolation.py`).
 """
 
+from .compact import (
+    estimate_history_bytes,
+    hard_compact,
+    micro_compact,
+    sanitize_for_provider_switch,
+    split_turns,
+)
 from .loop import run_turn
 from .mcp_client import McpClient, StreamableMcpClient
 from .netguard import PinnedTarget, check_and_pin_url
@@ -22,9 +29,11 @@ from .types import (
     TurnUsage,
     WireResponse,
 )
+from .wire_anthropic import AnthropicWire
 from .wire_openai import OpenAIWire, reset_wire_cache
 
 __all__ = [
+    "AnthropicWire",
     "AugurError",
     "McpClient",
     "NetGuardConfig",
@@ -40,7 +49,12 @@ __all__ = [
     "TurnUsage",
     "WireResponse",
     "check_and_pin_url",
+    "estimate_history_bytes",
+    "hard_compact",
     "mcp_tool_to_openai",
+    "micro_compact",
     "reset_wire_cache",
     "run_turn",
+    "sanitize_for_provider_switch",
+    "split_turns",
 ]
