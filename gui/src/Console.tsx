@@ -17,6 +17,50 @@ const PROVIDER_SHORT: Record<string, string> = {
   custom: "Custom",
 };
 
+/** One Murder-of-Crows worker event (started, tool call, or finished with collapsible report). */
+export function CrowEventCard({ event }: { event: AssistantEvent }) {
+  const label = event.name || event.crow || "crow";
+  if (event.event === "started") {
+    const slice = [
+      event.addresses?.length ? event.addresses.join(", ") : "",
+      event.tools?.length ? `${event.tools.length} tools` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      <div className="crow-event started">
+        <span className="crow-tag">crow · {label}</span>
+        <span>dispatched</span>
+        {slice && <span className="muted mono">{slice}</span>}
+      </div>
+    );
+  }
+  if (event.event === "tool") {
+    return (
+      <div className="crow-event tool">
+        <span className="crow-tag">crow · {label}</span>
+        <span className="chat-tool-name">{event.tool || "tool"}</span>
+        {event.call ? <span className="muted">#{event.call}</span> : null}
+      </div>
+    );
+  }
+  const st = event.status || "done";
+  const failed = st === "failed" || st === "capped" || st === "stopped";
+  const plans = event.plans ?? [];
+  return (
+    <details className={`crow-event finished${failed ? " failed" : ""}`}>
+      <summary>
+        <span className="crow-tag">crow · {label}</span>
+        <span className={`badge ${st === "done" ? "allow" : failed ? "deny" : "kind"}`}>{st}</span>
+        {event.calls !== undefined && <span className="muted">{event.calls} calls</span>}
+        {plans.length > 0 && <span className="muted mono">plans: {plans.join(", ")}</span>}
+        {event.reason && <span className="muted">{event.reason}</span>}
+      </summary>
+      {event.report && <pre className="crow-report">{event.report}</pre>}
+    </details>
+  );
+}
+
 /** One tool call with its answer folded under it. Tool answers carry text from targets: shown as text, never as markup. */
 function ToolCall({ call, result }: { call: AssistantEvent; result?: AssistantEvent }) {
   let input = call.input ?? "";
@@ -150,12 +194,23 @@ export function Console({
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const last = useRef(0);
+  const lastThread = useRef("");
   const bottom = useRef<HTMLDivElement>(null);
   const busy = state?.busy ?? false;
 
   const refresh = useCallback(async () => {
     try {
       const next = await api<AssistantState>(`/assistant?after=${last.current}`);
+      if (next.active_thread && lastThread.current && next.active_thread !== lastThread.current) {
+        lastThread.current = next.active_thread;
+        last.current = 0;
+        const full = await api<AssistantState>("/assistant?after=0");
+        setState(full);
+        setEvents(full.events ?? []);
+        last.current = full.last_seq ?? 0;
+        return;
+      }
+      if (next.active_thread) lastThread.current = next.active_thread;
       setState(next);
       const fresh = next.events ?? [];
       if ((next.last_seq ?? 0) < last.current) {
@@ -217,6 +272,8 @@ export function Console({
       } · harness tools only, no shell, no web · ${state?.signed_in ? "ready" : "setup needed"}`
     : "Assistant container not configured";
 
+  const activeCrows = (state?.crows?.active ?? 0) + (state?.crows?.queued ?? 0);
+
   return (
     <section className={`console ${height}`}>
       <div className="console-head">
@@ -230,6 +287,23 @@ export function Console({
           <span className={`chip-dot ${configured && state?.signed_in ? "allow" : "ask"}`} aria-hidden="true" />
           <span>{configured ? `${providerLabel} · ${state?.model || "default"}` : "not configured"}</span>
         </button>
+        {activeCrows > 0 && (
+          <span className="crow-live-pill" title="Parallel scoped workers (Murder of Crows)">
+            <span className="chip-dot deny pulse" aria-hidden="true" />
+            <span>
+              {state?.crows?.active ?? 0} crow{(state?.crows?.active ?? 0) === 1 ? "" : "s"} active
+              {(state?.crows?.queued ?? 0) > 0 ? ` · ${state?.crows?.queued} queued` : ""}
+            </span>
+            <button
+              type="button"
+              className="crow-stop-inline"
+              disabled={!signedIn}
+              onClick={() => act(async () => { await api("/murder/stop", {}); await refresh(); })}
+            >
+              Stop all
+            </button>
+          </span>
+        )}
         {state?.budget &&
           (state.budget.usage.turns > 0 || state.budget.budget.max_cost_usd !== null || state.budget.budget.max_turns !== null) && (
             <button
@@ -272,6 +346,16 @@ export function Console({
         {busy && (
           <button type="button" className="kill" disabled={!signedIn} onClick={() => act(() => api("/assistant/stop", {}))}>
             Stop
+          </button>
+        )}
+        {configured && (
+          <button
+            type="button"
+            className="ghost-btn"
+            title="Open full multi-thread Chat view with Side question and @ record references"
+            onClick={() => openView("Chat")}
+          >
+            Full chat ↗
           </button>
         )}
         {configured && (
@@ -334,6 +418,7 @@ export function Console({
                 </div>
               );
             if (event.kind === "tool") return <ToolCall key={event.seq} call={event} result={results.get(event.id)} />;
+            if (event.kind === "crow") return <CrowEventCard key={event.seq} event={event} />;
             if (event.kind === "notice") return <div key={event.seq} className="chat-notice">{event.text}</div>;
             if (event.kind === "done" && !event.ok) return <div key={event.seq} className="chat-notice error">{event.error}</div>;
             return null;

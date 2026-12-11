@@ -26,18 +26,45 @@ CMD ["python", "-m", "turboharness", "core"]
 # Claude Code is installed outside the home directory, which is a volume (sign-in, sessions).
 FROM base AS assistant
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates nodejs \
     && rm -rf /var/lib/apt/lists/*
 RUN HOME=/opt/claude bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' \
     && ln -s /opt/claude/.local/bin/claude /usr/local/bin/claude \
     && chmod -R a+rX /opt/claude \
     && claude --version
+# The caveman plugin (JuliusBrussee/caveman), for the brain's chat with the operator. The operator
+# workspace enables it (operator/.claude/settings.json) and its rule is in operator/CLAUDE.md:
+# short answers for chat, full sentences for everything the harness stores. The plugin acts
+# through two Node hooks (SessionStart and UserPromptSubmit), which fire whatever --tools is set
+# to, so it works under the brain's launch flags. Three things were missing until 2026-12-11 and
+# the plugin never loaded: no Node on the image, no git to clone the marketplace with, and a home
+# directory that is a volume (empty on first start, hiding anything built under it). So: Node
+# with the other packages above; the plugin at ONE commit (the one the workspace pins), by the
+# digest of its archive; and a start script that seeds it into the volume
+# (core/assistant-plugins/seed.py: the files and the three records Claude Code reads).
+# TH_ASSISTANT_CAVEMAN=0 in the environment takes it out again. The build-time checks are that
+# Node runs and that the plugin's manifests are where the seeder looks for them.
+ADD --checksum=sha256:990a66d13e236756884f8a6d2218e0da27b54f008a30dc52acbd5b34edcfed33 \
+    https://codeload.github.com/JuliusBrussee/caveman/tar.gz/ef6050c5e1848b6880ff47c32ade1a608a64f85e /tmp/caveman.tar.gz
+RUN mkdir -p /opt/th-plugins/caveman \
+    && tar xzf /tmp/caveman.tar.gz -C /opt/th-plugins/caveman --strip-components=1 \
+    && rm /tmp/caveman.tar.gz \
+    && rm -rf /opt/th-plugins/caveman/evals /opt/th-plugins/caveman/benchmarks \
+              /opt/th-plugins/caveman/tests /opt/th-plugins/caveman/docs \
+    && test -f /opt/th-plugins/caveman/.claude-plugin/plugin.json \
+    && test -f /opt/th-plugins/caveman/.claude-plugin/marketplace.json \
+    && test -f /opt/th-plugins/caveman/hooks/caveman-activate.js \
+    && chmod -R a+rX /opt/th-plugins
+COPY core/assistant-plugins/seed.py core/assistant-plugins/entrypoint.sh /opt/th-plugins/
+RUN chmod 755 /opt/th-plugins/entrypoint.sh /opt/th-plugins/seed.py \
+    && node --version
 COPY operator/ /workspace/
 RUN useradd --system --uid 10002 --create-home --home-dir /home/th th \
     && mkdir -p /home/th/.claude /home/th/.th-assistant && chown -R th /home/th && chmod -R a+rX /workspace
 USER th
 ENV HOME=/home/th DISABLE_AUTOUPDATER=1 TH_ASSISTANT_WORKSPACE=/workspace
 WORKDIR /workspace
+ENTRYPOINT ["/opt/th-plugins/entrypoint.sh"]
 CMD ["python", "-m", "turboharness", "assistant"]
 
 # NetExec is not on PyPI and at v1.5.1 pins its deps (certipy-ad, impacket, oscrypto,

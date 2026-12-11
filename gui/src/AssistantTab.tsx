@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { api, CrowRole, ModelChoice, ProviderInfo, usePoll } from "./api";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
@@ -24,7 +24,9 @@ interface OAuthStatus {
 
 export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
   const modelPoll = usePoll<ModelChoice>("/assistant/model", 5000);
+  const crowRolePoll = usePoll<CrowRole>("/murder/role", 5000);
   const info = modelPoll.data;
+  const crowRole = crowRolePoll.data;
   const catalog: ProviderInfo[] = info?.catalog ?? info?.providers ?? [];
 
   const [selectedName, setSelectedName] = useState<string>("");
@@ -42,8 +44,32 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const [oauthBusy, setOauthBusy] = useState(false);
   const [oauthCode, setOauthCode] = useState("");
 
+  // Murder of Crows (worker role) draft state
+  const [crowProvider, setCrowProvider] = useState("");
+  const [crowModel, setCrowModel] = useState("");
+  const [crowParallel, setCrowParallel] = useState(4);
+  const [crowCalls, setCrowCalls] = useState(12);
+  const [crowTokens, setCrowTokens] = useState(200000);
+  const [crowSeconds, setCrowSeconds] = useState(900);
+  const [crowSaving, setCrowSaving] = useState(false);
+  const [crowLoaded, setCrowLoaded] = useState(false);
+
   const activeName = info?.provider ?? "anthropic";
   const selected = catalog.find((p) => p.name === (selectedName || activeName)) ?? catalog[0];
+
+  // Sync crow role fields once on initial load.
+  useEffect(() => {
+    if (!crowRole || crowRole.configured === false || crowLoaded) return;
+    setCrowProvider(crowRole.provider || "anthropic");
+    setCrowModel(crowRole.model || "");
+    if (crowRole.limits) {
+      setCrowParallel(crowRole.limits.parallel ?? 4);
+      setCrowCalls(crowRole.limits.calls ?? 12);
+      setCrowTokens(crowRole.limits.tokens ?? 200000);
+      setCrowSeconds(crowRole.limits.seconds ?? 900);
+    }
+    setCrowLoaded(true);
+  }, [crowRole, crowLoaded]);
 
   // Sync form fields whenever the selected provider changes or initial data loads.
   useEffect(() => {
@@ -207,13 +233,49 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       }
     });
 
+  const crowActiveCount = (crowRole?.active ?? 0) + (crowRole?.queued ?? 0);
+  const crowProviderEntry = catalog.find((p) => p.name === (crowProvider || crowRole?.provider || "anthropic"));
+
+  const saveCrowRole = () =>
+    act(async () => {
+      setCrowSaving(true);
+      setSavedNotice(null);
+      try {
+        const res = await api<CrowRole>("/murder/role", {
+          provider: crowProvider || crowRole?.provider || "anthropic",
+          model: crowModel.trim(),
+          limits: {
+            parallel: Math.max(1, Math.min(16, Math.round(crowParallel) || 4)),
+            calls: Math.max(1, Math.min(200, Math.round(crowCalls) || 12)),
+            tokens: Math.max(1000, Math.round(crowTokens) || 200000),
+            seconds: Math.max(10, Math.min(7200, Math.round(crowSeconds) || 900)),
+          },
+        });
+        setCrowProvider(res.provider);
+        setCrowModel(res.model);
+        await crowRolePoll.refresh();
+        setSavedNotice(
+          `Saved Murder worker role: ${res.label ?? res.provider}${res.model ? ` (${res.model})` : ""}.`,
+        );
+      } finally {
+        setCrowSaving(false);
+      }
+    });
+
+  const stopAllCrows = () =>
+    act(async () => {
+      await api("/murder/stop", {});
+      await crowRolePoll.refresh();
+      setSavedNotice("Stopped all active and queued crows.");
+    });
+
   return (
     <div className="assistant-page">
       {/* Active provider summary */}
       <section className="card assistant-summary">
         <div className="assistant-summary-main">
           <div>
-            <div className="assistant-summary-eyebrow">Active assistant</div>
+            <div className="assistant-summary-eyebrow">Active brain (orchestrator)</div>
             <div className="assistant-summary-title">
               <strong>{activeEntry?.label ?? activeName}</strong>
               <span className="badge kind">{info.model || "default model"}</span>
@@ -240,6 +302,163 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           </p>
         )}
       </section>
+
+      {/* Murder of Crows: parallel scoped worker role */}
+      {crowRole && crowRole.configured !== false && (
+        <section className="card murder-role-card">
+          <div className="assistant-summary-main">
+            <div>
+              <div className="assistant-summary-eyebrow">Murder of Crows (parallel worker role)</div>
+              <div className="assistant-summary-title">
+                <strong>{crowRole.label ?? crowRole.provider}</strong>
+                <span className="badge kind">{crowRole.model || "default model"}</span>
+                <span className={`badge ${crowRole.ready ? "allow" : "ask"}`}>
+                  {crowRole.ready ? "ready" : "setup needed"}
+                </span>
+                {crowActiveCount > 0 && (
+                  <span className="badge crow-live-badge">
+                    {crowRole.active} active{crowRole.queued > 0 ? ` · ${crowRole.queued} queued` : ""}
+                  </span>
+                )}
+              </div>
+              {!crowRole.ready && crowRole.why && (
+                <div className="muted" style={{ marginTop: 4, fontSize: 12.5 }}>
+                  {crowRole.why}
+                </div>
+              )}
+            </div>
+            <div className="assistant-summary-actions">
+              {crowActiveCount > 0 && (
+                <button
+                  type="button"
+                  className="kill"
+                  disabled={!signedIn}
+                  onClick={() => void stopAllCrows()}
+                >
+                  Stop all crows
+                </button>
+              )}
+              <button
+                type="button"
+                className="approve"
+                disabled={!signedIn || crowSaving || crowActiveCount > 0}
+                title={
+                  crowActiveCount > 0
+                    ? "Stop running crows before switching the worker model"
+                    : "Save provider, model, and per-crow resource caps for parallel workers"
+                }
+                onClick={() => void saveCrowRole()}
+              >
+                {crowSaving ? "Saving…" : "Save worker role"}
+              </button>
+            </div>
+          </div>
+
+          <div className="murder-role-grid">
+            <label className="field">
+              <span>Worker provider</span>
+              <select
+                value={crowProvider || crowRole.provider}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCrowProvider(next);
+                  const entry = catalog.find((p) => p.name === next);
+                  if (entry?.suggested?.length) setCrowModel(entry.suggested[0]);
+                  else setCrowModel("");
+                }}
+              >
+                {catalog.map((p) => {
+                  const locked = p.third_party && !info.third_party_allowed;
+                  return (
+                    <option key={p.name} value={p.name}>
+                      {p.label}
+                      {locked ? " (enable 3rd-party)" : ""}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+
+            <label className="field">
+              <span>Worker model</span>
+              <input
+                type="text"
+                value={crowModel}
+                disabled={!signedIn || crowActiveCount > 0}
+                placeholder={crowProviderEntry?.suggested?.[0] || "default"}
+                onChange={(e) => setCrowModel(e.target.value)}
+              />
+            </label>
+
+            <label className="field">
+              <span>Parallel crows</span>
+              <input
+                type="number"
+                min={1}
+                max={16}
+                value={crowParallel}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => setCrowParallel(Number(e.target.value))}
+              />
+            </label>
+
+            <label className="field">
+              <span>Max calls / crow</span>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={crowCalls}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => setCrowCalls(Number(e.target.value))}
+              />
+            </label>
+
+            <label className="field">
+              <span>Max tokens / crow</span>
+              <input
+                type="number"
+                min={1000}
+                step={10000}
+                value={crowTokens}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => setCrowTokens(Number(e.target.value))}
+              />
+            </label>
+
+            <label className="field">
+              <span>Max seconds / crow</span>
+              <input
+                type="number"
+                min={10}
+                max={7200}
+                step={30}
+                value={crowSeconds}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => setCrowSeconds(Number(e.target.value))}
+              />
+            </label>
+          </div>
+
+          {crowProviderEntry?.suggested && crowProviderEntry.suggested.length > 0 && (
+            <div className="murder-suggested">
+              <span className="muted">Suggested:</span>
+              {crowProviderEntry.suggested.map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={`chip-btn${crowModel === m ? " active" : ""}`}
+                  disabled={!signedIn || crowActiveCount > 0}
+                  onClick={() => setCrowModel(m)}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Third-party data boundary opt-in */}
       <section className="card assistant-policy">

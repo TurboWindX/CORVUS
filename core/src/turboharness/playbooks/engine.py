@@ -25,6 +25,7 @@ from pydantic import BaseModel, ValidationError
 
 log = logging.getLogger(__name__)
 
+from .. import crowfence
 from ..depot import REVEAL_MAX
 from ..evidence.log import EvidenceLog
 from ..models import CoverageEntry, Plan, PlanStatus, StepState, StepStatus, Transport
@@ -186,6 +187,8 @@ class PlaybookEngine:
         self.depot = None  # set by the harness; reveals the collection credential at run time
         self.directory = None  # set by the harness; a finished collection is ingested into it
         self._tasks: dict[str, asyncio.Task] = {}
+        # The plan queue has one door: a plan a crow proposes outside its slice is refused there.
+        crowfence.install(store, evidence)
         # What is being sent right now, per plan: for the operator's eyes, never stored.
         # Port numbers and addresses in it are provisional until the step's result is read.
         self.activity: dict[str, dict] = {}
@@ -532,6 +535,22 @@ class PlaybookEngine:
                 self.autonomy.used(approver, plan)
         return plan
 
+    def _keep_host_facts(self, runner, plan: Plan) -> None:
+        """What NetExec said about a host on the way to this plan's result -- its name, its domain,
+        whether it requires SMB signing, whether it is a domain controller -- is kept on the host's
+        record whatever became of the plan: it is printed before any login is tried, so a plan whose
+        login was refused still leaves it. Never a reason for a plan to fail."""
+        drain = getattr(runner, "drain_host_facts", None)
+        if drain is None:
+            return
+        try:
+            facts = drain()
+        except Exception:  # noqa: BLE001
+            return
+        if facts:
+            with contextlib.suppress(Exception):
+                self.store.note_smb_hosts(facts, source=plan.id)
+
     async def _run_acting(self, plan_id: str) -> None:
         """Run one acting plan (collect, enum, certipy_find, or any registered tool) through the
         shared lifecycle. The per-tool parts come from its `acting.Acting` descriptor; everything
@@ -646,6 +665,7 @@ class PlaybookEngine:
                     )
             finally:
                 self.activity.pop(plan.id, None)
+                self._keep_host_facts(self.runner, plan)
 
             # ingest is the single place the raw output is handled: it does every depot/directory
             # write and returns only safe, projected fields. raw is not used again below.

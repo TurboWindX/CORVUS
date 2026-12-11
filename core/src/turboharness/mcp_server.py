@@ -7,7 +7,9 @@ Those belong to the operator and exist only in the GUI API.
 from __future__ import annotations
 
 import functools
+import inspect
 import secrets
+from collections.abc import Awaitable, Callable
 
 from mcp.server.mcpserver import MCPServer
 
@@ -16,6 +18,7 @@ from .exploration import build_exploration_graph
 from .findings import FindingError
 from .knowledge import KnowledgeError
 from .models import Plan, Transport
+from .murder import MurderError, current_crow
 from .playbooks.acting_kerberoast import create_kerberoast
 from .playbooks.acting_spray import create_spray
 from .playbooks.acting_gpp import create_gpp
@@ -246,7 +249,10 @@ def _relay_view(session, gui_url: str) -> dict:
     }
 
 
-def build_mcp(harness: Harness) -> MCPServer:
+def build_mcp(
+    harness: Harness,
+    assistant_call: Callable[..., Awaitable[dict]] | None = None,
+) -> MCPServer:
     mcp = MCPServer(
         "TurboHarness",
         instructions=(
@@ -269,6 +275,7 @@ def build_mcp(harness: Harness) -> MCPServer:
         ),
     )
     gui_url = f"http://127.0.0.1:{harness.settings.port}/"
+    registered_tools: set[str] = set()
 
     def tool(fn):
         """Register a tool whose answer always starts with the counted status line, and whose every
@@ -279,14 +286,41 @@ def build_mcp(harness: Harness) -> MCPServer:
         login, a hash or a ticket named in a call stays out of the log. Until this existed nobody
         could tell whether the brain read a playbook's tradecraft at all (it cannot be told from
         the plans alone), which is what deciding how much to put in front of it depends on."""
+        tool_name = getattr(fn, "__name__", "tool")
+        registered_tools.add(tool_name)
+        fn_sig = inspect.signature(fn)
 
         @functools.wraps(fn)
         async def answered(*args, **kwargs):
             import time as _time
 
             started = _time.monotonic()
-            record = {"tool": getattr(fn, "__name__", "tool"), "plan": None, "error": False}
+            record: dict = {"tool": tool_name, "plan": None, "error": False}
+            lease = current_crow()
+            if lease is not None:
+                record["crow"] = lease.crow_id
+                record["murder"] = lease.murder_id
             try:
+                if lease is not None:
+                    if not lease.allows_tool(tool_name):
+                        record["error"] = True
+                        return {
+                            "error": (
+                                f"crow {lease.crow_id} ({lease.name}) is not permitted "
+                                f"to call tool {tool_name!r}"
+                            )
+                        }
+                    bound_kwargs = dict(kwargs)
+                    if args:
+                        try:
+                            bound_kwargs = dict(fn_sig.bind_partial(*args, **kwargs).arguments)
+                        except TypeError:
+                            pass
+                    refusal = lease.check_kwargs(bound_kwargs)
+                    if refusal is not None:
+                        record["error"] = True
+                        return {"error": refusal}
+
                 result = await fn(*args, **kwargs)
                 if isinstance(result, dict):
                     record["plan"] = result.get("plan_id")
@@ -1811,8 +1845,136 @@ def build_mcp(harness: Harness) -> MCPServer:
         }
 
     @tool
+    async def murder_dispatch(tasks: list[dict], murder_id: str = "") -> dict:
+        """Dispatch parallel scoped worker crows (a Murder) for independent bounded tasks.
+
+        Each item in `tasks` is an object with:
+          - name: short lowercase slug (a-z0-9-, unique in this murder)
+          - brief: concrete task instructions for the worker
+          - addresses: optional list of IP/CIDR strings pinning the crow's target slice
+          - tools: optional list of MCP tool names the crow may call (recursive murder_* refused)
+
+        Every crow receives its own ephemeral MCP lease enforced on tools/list and tools/call.
+        Poll progress and collect reports with `murder_results(murder_id)`.
+        """
+        if assistant_call is None:
+            return {"error": "murder dispatch requires the assistant service"}
+        if harness.store.kill_switch:
+            return {"error": "kill switch engaged: release it before dispatching crows"}
+        budget = harness.autonomy.budget_status()
+        if budget["exceeded"]:
+            return {"error": f"engagement budget exceeded ({', '.join(budget['reasons'])})"}
+
+        try:
+            mid, crow_ids, tokens, leases = harness.crows.mint_murder(
+                tasks, registered_tools, murder_id=murder_id
+            )
+        except MurderError as exc:
+            return {"error": str(exc)}
+
+        lease_by_name = {lease.name: lease for lease in leases}
+        wire_tasks = []
+        for raw in tasks:
+            slug = str(raw.get("name") or "").strip().lower()
+            lease = lease_by_name[slug]
+            wire_tasks.append(
+                {
+                    "name": slug,
+                    "brief": str(raw.get("brief") or "").strip(),
+                    "addresses": list(lease.addresses),
+                    "tools": sorted(lease.tools),
+                }
+            )
+
+        try:
+            res = await assistant_call(
+                "POST",
+                "/murder",
+                json={
+                    "murder_id": mid,
+                    "tasks": wire_tasks,
+                    "tokens": tokens,
+                    "crow_ids": crow_ids,
+                },
+                timeout=30.0,
+            )
+        except Exception as exc:
+            harness.crows.revoke_murder(mid)
+            return {"error": str(getattr(exc, "detail", exc))}
+
+        harness.evidence.append(
+            "crow_dispatched",
+            {
+                "murder": mid,
+                "crows": [
+                    {
+                        "crow": lease.crow_id,
+                        "name": lease.name,
+                        "addresses": list(lease.addresses),
+                        "tools": sorted(lease.tools),
+                    }
+                    for lease in leases
+                ],
+            },
+            operator="brain",
+        )
+        harness.record_murder_views(res)
+        return {
+            "murder_id": res.get("murder_id") or mid,
+            "crows": res.get("crows") or [],
+        }
+
+    @tool
+    async def murder_results(murder_id: str = "") -> dict:
+        """Read status, reports, and created plan IDs for dispatched worker crows.
+
+        Calling this reconciles finished crows (revoking their MCP leases and rolling their
+        spend into the engagement budget). Crow `report` and `text` fields are nonce-framed as
+        untrusted content because crows read target outputs.
+        """
+        if assistant_call is None:
+            return {"error": "murder results requires the assistant service"}
+        params = {"murder_id": murder_id} if murder_id else None
+        try:
+            res = await assistant_call("GET", "/murder", params=params, timeout=20.0)
+        except Exception as exc:
+            return {"error": str(getattr(exc, "detail", exc))}
+
+        harness.record_murder_views(res)
+        frame = _framer()
+        framed_crows = []
+        for view in res.get("crows") or []:
+            if not isinstance(view, dict):
+                continue
+            item = dict(view)
+            if item.get("report"):
+                item["report"] = frame(str(item["report"]))
+            if item.get("text"):
+                item["text"] = frame(str(item["text"]))
+            framed_crows.append(item)
+        return {
+            "untrusted_content_notice": _UNTRUSTED,
+            "murders": int(res.get("murders") or 0),
+            "active": int(res.get("active") or 0),
+            "queued": int(res.get("queued") or 0),
+            "ended": int(res.get("ended") or 0),
+            "crows": framed_crows,
+        }
+
+    @tool
     async def network_status() -> dict:
         """What the runner can reach compared with the scope, and the kill switch state."""
         return await harness.network()
+
+    _orig_list_tools = mcp._tool_manager.list_tools
+
+    def _scoped_list_tools():
+        all_tools = _orig_list_tools()
+        lease = current_crow()
+        if lease is None:
+            return all_tools
+        return [t for t in all_tools if lease.allows_tool(t.name)]
+
+    mcp._tool_manager.list_tools = _scoped_list_tools
 
     return mcp

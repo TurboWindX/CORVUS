@@ -19,6 +19,7 @@ from .findings import FindingService
 from .intel import IntelCache, IntelService
 from .knowledge import default_pack
 from .models import FindingStatus, StepStatus
+from .murder import CrowTokenRegistry
 from .playbooks.engine import PlaybookEngine
 from .playbooks import relay_session
 from .policy.scope import ActionClass, ScopeConfig, ScopeEngine, Tier, Verdict, load_scope
@@ -107,6 +108,10 @@ class Harness:
         # Relay sessions (persistent listeners) live in their own store, injected like the depot.
         self.relays = RelayStore(self.dir / "relays.json")
         self.intel = IntelService(self.intel_cache, self.dir)
+        # Per-engagement crow token registry (switching engagements revokes any stale leases).
+        if hasattr(self, "crows"):
+            self.crows.revoke_all()
+        self.crows = CrowTokenRegistry()
 
     def rebind(self, engagement_dir=None) -> ScopeConfig:
         """Switch or reload the active engagement cleanly. Refuses while plans are running."""
@@ -144,8 +149,77 @@ class Harness:
         the mandate bookkeeping, so that even if revoke_all raises, the listeners are already down."""
         with contextlib.suppress(Exception):
             await relay_session.stop_all(self.playbooks, self.relays, self.runner)
+        self.crows.revoke_all()
         self.autonomy.revoke_all(operator, "kill switch")
         await self.playbooks.kill(operator)
+
+    def record_murder_views(self, payload: dict | None) -> dict:
+        """Reconcile finished crow views: revoke leases, roll spend into budget once, persist to DB."""
+        if not isinstance(payload, dict):
+            return {}
+        views = [v for v in (payload.get("crows") or []) if isinstance(v, dict)]
+        if not views:
+            return payload
+
+        newly_finished = self.crows.reconcile_views(views)
+        for view in newly_finished:
+            self.autonomy.record_crow_usage(
+                cost_usd=float(view.get("cost_usd") or 0.0),
+                usage=view.get("usage") if isinstance(view.get("usage"), dict) else None,
+            )
+            self.evidence.append(
+                "crow_finished",
+                {
+                    "murder": view.get("murder_id"),
+                    "crow": view.get("id"),
+                    "name": view.get("name"),
+                    "status": view.get("status"),
+                    "reason": str(view.get("reason") or "")[:300],
+                    "calls": int(view.get("calls") or 0),
+                    "plans": list(view.get("plans") or []),
+                    "cost_usd": round(float(view.get("cost_usd") or 0.0), 6),
+                },
+                operator="brain",
+            )
+
+        grouped: dict[str, list[dict]] = {}
+        for v in views:
+            mid = str(v.get("murder_id") or "")
+            if not mid:
+                continue
+            grouped.setdefault(mid, []).append(
+                {
+                    "id": v.get("id"),
+                    "murder_id": mid,
+                    "name": v.get("name"),
+                    "status": v.get("status"),
+                    "reason": v.get("reason") or "",
+                    "calls": int(v.get("calls") or 0),
+                    "tool_names": list(v.get("tool_names") or []),
+                    "addresses": list(v.get("addresses") or []),
+                    "tools": list(v.get("tools") or []),
+                    "plans": list(v.get("plans") or []),
+                    "cost_usd": round(float(v.get("cost_usd") or 0.0), 6),
+                    "usage": dict(v.get("usage") or {}),
+                    "started": v.get("started"),
+                    "finished": v.get("finished"),
+                    "report": str(v.get("report") or "")[:4000],
+                }
+            )
+        changed = False
+        for mid, crow_list in grouped.items():
+            existing = self.store.murders.get(mid) or {"id": mid, "created_at": crow_list[0].get("started") or ""}
+            updated = {
+                "id": mid,
+                "created_at": existing.get("created_at") or crow_list[0].get("started") or "",
+                "crows": crow_list,
+            }
+            if updated != self.store.murders.get(mid):
+                self.store.murders[mid] = updated
+                changed = True
+        if changed:
+            self.store.save()
+        return payload
 
     # -- views ---------------------------------------------------------------
 

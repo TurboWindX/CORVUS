@@ -484,7 +484,7 @@ export const setToken = (value: string) =>
 export interface AssistantEvent {
   seq: number;
   at: string;
-  kind: "user" | "text" | "tool" | "tool_result" | "notice" | "done" | "queued";
+  kind: "user" | "text" | "tool" | "tool_result" | "notice" | "done" | "queued" | "crow";
   /** who started the turn: the operator, or the harness speaking on its own */
   origin?: "operator" | "harness";
   text?: string;
@@ -494,6 +494,85 @@ export interface AssistantEvent {
   input?: string;
   ok?: boolean;
   error?: string;
+  /** Murder of Crows event fields (kind === "crow") */
+  crow?: string;
+  murder?: string;
+  event?: "started" | "tool" | "finished";
+  tool?: string;
+  call?: number;
+  status?: string;
+  report?: string;
+  plans?: string[];
+  calls?: number;
+  reason?: string;
+  addresses?: string[];
+  tools?: string[];
+}
+
+export interface CrowLimits {
+  parallel: number;
+  calls: number;
+  tokens: number;
+  seconds: number;
+}
+
+export interface CrowRole {
+  configured?: boolean;
+  provider: string;
+  label?: string;
+  model: string;
+  limits: CrowLimits;
+  ready: boolean;
+  why?: string;
+  active: number;
+  queued: number;
+}
+
+export interface CrowView {
+  id: string;
+  murder_id: string;
+  name: string;
+  status: "queued" | "running" | "done" | "failed" | "stopped" | "capped";
+  reason: string;
+  calls: number;
+  tool_names: string[];
+  addresses: string[];
+  tools: string[];
+  plans: string[];
+  cost_usd: number;
+  started: string | null;
+  finished: string | null;
+  report: string;
+  text?: string;
+}
+
+export interface MurderStatus {
+  configured?: boolean;
+  murders: number;
+  active: number;
+  queued: number;
+  ended: number;
+  crows: CrowView[];
+}
+
+export interface AssistantThread {
+  id: string;
+  title: string;
+  pinned: boolean;
+  has_session: boolean;
+  message_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+  active: boolean;
+}
+
+export interface SideQuestionResult {
+  ok: boolean;
+  text: string;
+  tools: string[];
+  error: string;
+  cost_usd?: number | null;
+  duration_ms?: number | null;
 }
 
 export interface AssistantState {
@@ -513,6 +592,9 @@ export interface AssistantState {
   /** the answer being written right now; replaced by an event when the message is whole */
   partial?: string;
   budget?: BudgetStatus;
+  crows?: { active: number; queued: number };
+  active_thread?: string;
+  threads?: AssistantThread[];
   events: AssistantEvent[];
 }
 

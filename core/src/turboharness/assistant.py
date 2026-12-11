@@ -39,6 +39,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -320,7 +321,7 @@ PROVIDERS: dict[str, Provider] = {
         "Claude (Subscription)",
         third_party=False,
         category="subscription",
-        suggested=("opus", "sonnet", "haiku"),
+        suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
         needs_model=False,
         note="Uses your Claude Code subscription OAuth login. Engagement data stays within Anthropic.",
     ),
@@ -350,7 +351,7 @@ PROVIDERS: dict[str, Provider] = {
         "Claude (Anthropic API)",
         third_party=False,
         category="api",
-        suggested=("opus", "sonnet", "haiku"),
+        suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
         token_env="TH_ASSISTANT_ANTHROPIC_API_KEY",
         default_base_url="https://api.anthropic.com",
         use_api_key=True,
@@ -518,9 +519,14 @@ class Brain:
         self._config_file = state_dir / "config.json"
         self._creds_file = state_dir / "providers.json"
         self._usage_file = state_dir / "usage.json"
+        self._threads_file = state_dir / "threads.json"
+        self._threads_dir = state_dir / "threads"
+        self._threads_dir.mkdir(parents=True, exist_ok=True)
         self._log = state_dir / "transcript.jsonl"
         self._creds: dict[str, dict[str, str]] = self._load_creds()
         self.usage: dict[str, int | float | str | None] = self._load_usage()
+        self.threads: dict[str, dict] = {}
+        self.active_thread_id: str = ""
         if allow_third_party is None:
             env_opt = os.environ.get("TH_ASSISTANT_ALLOW_THIRD_PARTY", "") not in ("", "0", "false", "no")
             allow_third_party = env_opt or self._load_third_party_opt_in()
@@ -536,20 +542,75 @@ class Brain:
         self.problem = ""
         self._stopped = False
         self.provider, self.model = self._load_model()
+        self._init_threads()
         self._load()
 
     # -- what is kept ------------------------------------------------------
 
+    def _thread_log(self, thread_id: str) -> Path:
+        return self._threads_dir / f"{thread_id}.jsonl"
+
+    def _save_threads(self) -> None:
+        tmp = self._threads_file.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"active": self.active_thread_id, "threads": self.threads}, indent=1),
+            encoding="utf-8",
+        )
+        os.replace(tmp, self._threads_file)
+
+    def _init_threads(self) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        loaded = None
+        if self._threads_file.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                loaded = json.loads(self._threads_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("threads"), dict) and loaded["threads"]:
+            self.threads = {k: v for k, v in loaded["threads"].items() if isinstance(v, dict)}
+            active = str(loaded.get("active") or "")
+            self.active_thread_id = active if active in self.threads else next(iter(self.threads))
+        else:
+            # First run or upgrade from legacy single-transcript state: adopt existing session/log cleanly
+            tid = "th-main"
+            legacy_session = ""
+            with contextlib.suppress(OSError):
+                legacy_session = self._session_file.read_text(encoding="utf-8").strip()
+            tlog = self._thread_log(tid)
+            if self._log.is_file() and not tlog.is_file():
+                with contextlib.suppress(OSError):
+                    shutil.copy2(self._log, tlog)
+            self.threads = {
+                tid: {
+                    "id": tid,
+                    "title": "Main conversation",
+                    "session": legacy_session,
+                    "pinned": False,
+                    "created_at": now,
+                    "updated_at": now,
+                    "message_count": 0,
+                }
+            }
+            self.active_thread_id = tid
+            self._save_threads()
+        self._log = self._thread_log(self.active_thread_id)
+
     def _load(self) -> None:
+        self.events = []
+        self.seq = 0
         with contextlib.suppress(OSError):
             for raw in self._log.read_text(encoding="utf-8").splitlines()[-KEEP_EVENTS:]:
                 with contextlib.suppress(ValueError):
                     event = json.loads(raw)
                     self.events.append(event)
                     self.seq = max(self.seq, int(event.get("seq", 0)))
+        cur = self.threads.get(self.active_thread_id)
+        if cur is not None:
+            cur["message_count"] = sum(1 for e in self.events if e.get("kind") == "user")
 
     @property
     def session(self) -> str:
+        cur = self.threads.get(self.active_thread_id)
+        if cur is not None and isinstance(cur.get("session"), str) and cur["session"]:
+            return cur["session"]
         with contextlib.suppress(OSError):
             return self._session_file.read_text(encoding="utf-8").strip()
         return ""
@@ -557,6 +618,110 @@ class Brain:
     def _remember(self, session: str) -> None:
         if session and session != self.session:
             self._session_file.write_text(session, encoding="utf-8")
+            cur = self.threads.get(self.active_thread_id)
+            if cur is not None:
+                cur["session"] = session
+                cur["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                self._save_threads()
+
+    def list_threads(self) -> dict:
+        ordered = sorted(
+            self.threads.values(),
+            key=lambda t: (1 if t.get("pinned") else 0, str(t.get("updated_at") or "")),
+            reverse=True,
+        )
+        return {
+            "active": self.active_thread_id,
+            "threads": [
+                {
+                    "id": t["id"],
+                    "title": t.get("title") or "New conversation",
+                    "pinned": bool(t.get("pinned")),
+                    "has_session": bool(t.get("session")),
+                    "message_count": int(t.get("message_count") or 0),
+                    "created_at": t.get("created_at"),
+                    "updated_at": t.get("updated_at"),
+                    "active": t["id"] == self.active_thread_id,
+                }
+                for t in ordered
+            ],
+        }
+
+    def create_thread(self, title: str = "") -> dict:
+        if self.busy:
+            raise RuntimeError("assistant is busy; stop or wait before starting a new conversation")
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        tid = f"th-{uuid.uuid4().hex[:8]}"
+        clean_title = (title or "").strip()[:80] or "New conversation"
+        self.threads[tid] = {
+            "id": tid,
+            "title": clean_title,
+            "session": "",
+            "pinned": False,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+        }
+        self.active_thread_id = tid
+        self._log = self._thread_log(tid)
+        with contextlib.suppress(OSError):
+            self._session_file.unlink()
+        self.events = []
+        self.seq = 0
+        self._save_threads()
+        return self.list_threads()
+
+    def select_thread(self, thread_id: str) -> dict:
+        if self.busy:
+            raise RuntimeError("assistant is busy; stop or wait before switching conversations")
+        if thread_id not in self.threads:
+            raise KeyError(f"unknown conversation: {thread_id}")
+        self.active_thread_id = thread_id
+        self._log = self._thread_log(thread_id)
+        sess = str(self.threads[thread_id].get("session") or "")
+        if sess:
+            with contextlib.suppress(OSError):
+                self._session_file.write_text(sess, encoding="utf-8")
+        else:
+            with contextlib.suppress(OSError):
+                self._session_file.unlink()
+        self._load()
+        self._save_threads()
+        return self.list_threads()
+
+    def update_thread(self, thread_id: str, *, title: str | None = None, pinned: bool | None = None) -> dict:
+        if thread_id not in self.threads:
+            raise KeyError(f"unknown conversation: {thread_id}")
+        rec = self.threads[thread_id]
+        if title is not None:
+            clean = title.strip()[:80]
+            if not clean:
+                raise ValueError("title cannot be empty")
+            rec["title"] = clean
+        if pinned is not None:
+            rec["pinned"] = bool(pinned)
+        self._save_threads()
+        return self.list_threads()
+
+    def delete_thread(self, thread_id: str) -> dict:
+        if self.busy and thread_id == self.active_thread_id:
+            raise RuntimeError("stop the running turn before deleting the active conversation")
+        if thread_id not in self.threads:
+            raise KeyError(f"unknown conversation: {thread_id}")
+        self.threads.pop(thread_id, None)
+        with contextlib.suppress(OSError):
+            self._thread_log(thread_id).unlink()
+        if not self.threads:
+            return self.create_thread("New conversation")
+        if self.active_thread_id == thread_id:
+            nxt = sorted(
+                self.threads.values(),
+                key=lambda t: (1 if t.get("pinned") else 0, str(t.get("updated_at") or "")),
+                reverse=True,
+            )[0]["id"]
+            return self.select_thread(nxt)
+        self._save_threads()
+        return self.list_threads()
 
     # -- which model & provider credentials --------------------------------
 
@@ -889,11 +1054,23 @@ class Brain:
 
     def emit(self, event: dict) -> None:
         self.seq += 1
-        event = {"seq": self.seq, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **event}
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        event = {"seq": self.seq, "at": now, **event}
         self.events.append(event)
         del self.events[:-KEEP_EVENTS]
         with contextlib.suppress(OSError), self._log.open("a", encoding="utf-8") as out:
             out.write(json.dumps(event, ensure_ascii=False) + "\n")
+        cur = self.threads.get(self.active_thread_id)
+        if cur is not None:
+            cur["updated_at"] = now
+            if event.get("kind") == "user":
+                cur["message_count"] = int(cur.get("message_count") or 0) + 1
+                if event.get("origin") == "operator" and cur.get("title") in ("New conversation", "Main conversation"):
+                    first_line = str(event.get("text") or "").strip().splitlines()[0] if event.get("text") else ""
+                    if first_line:
+                        cur["title"] = (first_line[:60] + "…") if len(first_line) > 60 else first_line
+            with contextlib.suppress(OSError):
+                self._save_threads()
 
     def _claude_oauth_signed_in(self) -> bool:
         home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
@@ -978,6 +1155,8 @@ class Brain:
             # the finished message arrives as an event and replaces this
             "partial": self.partial,
             "usage": dict(self.usage),
+            "active_thread": self.active_thread_id,
+            "threads": self.list_threads()["threads"],
         }
 
     def _partial(self, line: dict) -> None:
@@ -1011,7 +1190,7 @@ class Brain:
         except (OSError, asyncio.TimeoutError, IndexError) as exc:
             self.problem = f"Claude Code does not start: {exc}"
 
-    def _env(self) -> dict[str, str]:
+    def _env(self, provider_name: str | None = None) -> dict[str, str]:
         # Strip anything that would point the child at a backend, so each turn is
         # shaped only by the chosen provider; a stray ambient key never leaks into it.
         drop = (
@@ -1024,7 +1203,7 @@ class Brain:
         )
         env = {k: v for k, v in os.environ.items() if k not in drop}
         env.setdefault("DISABLE_AUTOUPDATER", "1")
-        provider = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        provider = PROVIDERS.get(provider_name or self.provider, PROVIDERS["anthropic"])
         if provider.name == "anthropic":
             return env
         if provider.third_party and not self.allow_third_party:
@@ -1055,9 +1234,26 @@ class Brain:
             env["ANTHROPIC_AUTH_TOKEN"] = token
         return env
 
-    def _mcp_config_path(self) -> Path:
+    def env_for(self, provider_name: str) -> dict[str, str]:
+        """The environment a run on that provider needs. The brain's own road for its token, for
+        the crows (workers.py): each crow runs on the provider chosen for its role, which may be
+        another than the brain's."""
+        return self._env(provider_name)
+
+    def ready_for(self, provider_name: str) -> tuple[bool, str]:
+        """Whether a provider can run a turn here, and why not."""
+        spec = PROVIDERS.get(provider_name)
+        if spec is None:
+            return False, f"unknown provider: {provider_name}"
+        return self._ready(spec)
+
+    def mcp_config_for(self, name: str = "mcp.runtime.json", *, bearer: str = "") -> Path:
+        """The MCP config a run uses: the workspace's, with the bearer token in a header. The
+        brain's uses the assistant's shared token; a crow's may carry a token of its own (core
+        mints one per crow, bound to its slice), so that core can tell its calls from the brain's.
+        Each config is a file of its own: two runs never share one."""
         base_cfg = self.workspace / ".mcp.json"
-        token = os.environ.get("TH_MCP_TOKEN", "").strip()
+        token = (bearer or "").strip() or os.environ.get("TH_MCP_TOKEN", "").strip()
         if not token:
             return base_cfg
         try:
@@ -1069,13 +1265,16 @@ class Brain:
             headers = dict(server.get("headers") or {})
             headers["Authorization"] = f"Bearer {token}"
             server["headers"] = headers
-        runtime_cfg = self.state_dir / "mcp.runtime.json"
+        runtime_cfg = self.state_dir / name
         tmp = runtime_cfg.with_suffix(".tmp")
         tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
         with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)
         os.replace(tmp, runtime_cfg)
         return runtime_cfg
+
+    def _mcp_config_path(self) -> Path:
+        return self.mcp_config_for()
 
     def command(self) -> list[str]:
         argv = [
@@ -1175,18 +1374,97 @@ class Brain:
         return True
 
     async def reset(self) -> None:
-        """Start a new conversation. The old one stays on disk, set aside."""
+        """Start a new conversation thread while keeping previous threads accessible and archived."""
         await self.stop()
         if self.task:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(self.task), 10)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        with contextlib.suppress(OSError):
-            self._log.rename(self.state_dir / f"transcript-{stamp}.jsonl")
-        with contextlib.suppress(OSError):
-            self._session_file.unlink()
-        self.events = []
+        prev_log = self._log
+        if prev_log.is_file():
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            with contextlib.suppress(OSError):
+                shutil.copy2(prev_log, self.state_dir / f"transcript-{stamp}.jsonl")
+        self.create_thread("New conversation")
         self.emit({"kind": "notice", "text": "New conversation. The harness keeps its state; ask for a resume brief to pick the work up."})
+
+    async def side_question(self, text: str, timeout: float = 90.0) -> dict:
+        """Run a stateless one-shot Q&A turn without touching the active thread or session."""
+        raw_argv = list(self.command())
+        argv: list[str] = []
+        skip_next = False
+        for tok in raw_argv:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--resume":
+                skip_next = True
+                continue
+            if tok == "--include-partial-messages":
+                continue
+            argv.append(tok)
+        proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=self.workspace, env=self._env(), limit=LINE_LIMIT,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin and proc.stdout and proc.stderr
+        proc.stdin.write(text.encode("utf-8"))
+        await proc.stdin.drain()
+        proc.stdin.close()
+
+        texts: list[str] = []
+        tools: list[str] = []
+        done_event: dict | None = None
+        stderr_lines: list[str] = []
+
+        async def drain_err() -> None:
+            async for raw in proc.stderr:
+                stderr_lines.append(raw.decode("utf-8", "replace").rstrip()[:400])
+                del stderr_lines[:-10]
+
+        async def drain_out() -> None:
+            nonlocal done_event
+            async for raw in proc.stdout:
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(line, dict):
+                    continue
+                for ev in reduce(line):
+                    if ev["kind"] == "text":
+                        texts.append(ev["text"])
+                    elif ev["kind"] == "tool":
+                        tools.append(ev["name"])
+                    elif ev["kind"] == "done":
+                        done_event = ev
+                        self._record_usage(ev)
+
+        try:
+            await asyncio.wait_for(asyncio.gather(drain_out(), drain_err(), proc.wait()), timeout=timeout)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.terminate()
+            return {"ok": False, "text": "", "tools": tools, "error": f"side question timed out after {int(timeout)}s"}
+
+        if done_event and not done_event.get("ok"):
+            return {
+                "ok": False,
+                "text": "\n\n".join(texts),
+                "tools": tools,
+                "error": str(done_event.get("error") or "side question failed"),
+                "cost_usd": done_event.get("cost_usd"),
+                "duration_ms": done_event.get("duration_ms"),
+            }
+        if not texts and not done_event:
+            return {"ok": False, "text": "", "tools": tools, "error": " ".join(stderr_lines) or "no response"}
+        return {
+            "ok": True,
+            "text": "\n\n".join(texts),
+            "tools": tools,
+            "error": "",
+            "cost_usd": done_event.get("cost_usd") if done_event else None,
+            "duration_ms": done_event.get("duration_ms") if done_event else None,
+        }
 
 
 async def relay(listen_port: int, target_host: str, target_port: int) -> asyncio.base_events.Server:
@@ -1245,6 +1523,19 @@ class OAuthCodeBody(BaseModel):
     code: str = Field(min_length=1, max_length=500)
 
 
+class ThreadCreateBody(BaseModel):
+    title: str = Field(default="", max_length=80)
+
+
+class ThreadUpdateBody(BaseModel):
+    title: str | None = Field(default=None, max_length=80)
+    pinned: bool | None = None
+
+
+class SideQuestionBody(BaseModel):
+    text: str = Field(min_length=1, max_length=8000)
+
+
 def create_assistant_app(brain: Brain | None = None, core: str | None = None) -> FastAPI:
     env = os.environ
     brain = brain or Brain(
@@ -1256,6 +1547,12 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     core = core if core is not None else env.get("TH_CORE_ADDR", "")
 
     oauth = ClaudeOAuthFlow(brain)
+
+    # The murder (the crows): the engine is workers.py, which imports this module's names, so it
+    # is brought in here rather than at the top of the file.
+    from . import workers
+
+    murder = workers.Murder(brain)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -1269,16 +1566,20 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
         finally:
             await oauth.cancel()
             await brain.stop()
+            await murder.stop()      # no crow outlives the service
             if server:
                 server.close()
 
     app = FastAPI(title="TurboHarness assistant", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.brain = brain
     app.state.oauth = oauth
+    app.state.murder = murder
 
     @app.get("/state")
     async def state(after: int = 0) -> dict:
-        return brain.state(after)
+        return {**brain.state(after), "crows": {"active": murder._running(),
+                                                "queued": sum(1 for c in murder.crows.values()
+                                                              if c.status == workers.QUEUED)}}
 
     @app.post("/turn")
     async def turn(body: TurnBody) -> dict:
@@ -1365,4 +1666,53 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     async def reset_usage() -> dict:
         return {"usage": brain.reset_usage()}
 
+    @app.get("/threads")
+    async def list_threads() -> dict:
+        return brain.list_threads()
+
+    @app.post("/threads")
+    async def create_thread(body: ThreadCreateBody) -> dict:
+        try:
+            return brain.create_thread(body.title)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/threads/{thread_id}/select")
+    async def select_thread(thread_id: str) -> dict:
+        try:
+            return brain.select_thread(thread_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/threads/{thread_id}")
+    async def update_thread(thread_id: str, body: ThreadUpdateBody) -> dict:
+        try:
+            return brain.update_thread(thread_id, title=body.title, pinned=body.pinned)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/threads/{thread_id}/delete")
+    async def delete_thread(thread_id: str) -> dict:
+        try:
+            return brain.delete_thread(thread_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/side")
+    async def side_question(body: SideQuestionBody) -> dict:
+        if brain.problem:
+            raise HTTPException(503, brain.problem)
+        if not brain.signed_in():
+            raise HTTPException(409, "Assistant provider is not signed in or configured yet.")
+        return await brain.side_question(body.text.strip())
+
+    # The murder (the crows): its engine is workers.py, which imports this module's names, so it
+    # is mounted here rather than imported at the top of the file.
+    workers.mount(app, murder)
     return app

@@ -22,6 +22,7 @@ from ..exploration import ExplorationError, build_exploration_graph, record_expl
 from ..findings import FindingError
 from ..intel import IntelError
 from ..mission import mission_report
+from ..murder import bind_crow, unbind_crow
 from ..proposer import Proposer
 from ..mcp_server import build_mcp
 from ..models import Transport
@@ -154,6 +155,25 @@ class AssistantTestBody(BaseModel):
 
 class AssistantOAuthCodeBody(BaseModel):
     code: str
+
+
+class AssistantThreadCreateBody(BaseModel):
+    title: str = ""
+
+
+class AssistantThreadUpdateBody(BaseModel):
+    title: str | None = None
+    pinned: bool | None = None
+
+
+class MurderRoleBody(BaseModel):
+    provider: str = "anthropic"
+    model: str = ""
+    limits: dict | None = None
+
+
+class MurderStopBody(BaseModel):
+    murder_id: str | None = None
 
 
 class EngagementSaveBody(BaseModel):
@@ -638,7 +658,25 @@ class CoerceBody(BaseModel):
 def create_app(settings: Settings | None = None, runner: Runner | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     harness = Harness(settings, runner=runner)
-    mcp = build_mcp(harness)
+
+    async def assistant_call(method: str, path: str, *, timeout: float = 20.0, **kwargs) -> dict:
+        if not settings.assistant_url:
+            raise HTTPException(404, "this instance has no assistant container")
+        try:
+            async with httpx.AsyncClient(base_url=settings.assistant_url, timeout=timeout) as client:
+                reply = await client.request(method, path, **kwargs)
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"assistant container unreachable: {exc}") from exc
+        if reply.status_code >= 400:
+            detail = (
+                reply.json().get("detail")
+                if reply.headers.get("content-type", "").startswith("application/json")
+                else reply.text
+            )
+            raise HTTPException(reply.status_code, str(detail)[:500])
+        return reply.json()
+
+    mcp = build_mcp(harness, assistant_call=assistant_call if settings.assistant_url else None)
     mcp_app = mcp.streamable_http_app()
 
     @contextlib.asynccontextmanager
@@ -660,17 +698,38 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     app.state.harness = harness
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
-    if settings.mcp_token:
-        expected_mcp = settings.mcp_token
+    expected_mcp = settings.mcp_token
 
-        @app.middleware("http")
-        async def mcp_bearer_guard(request: Request, call_next):
-            if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
-                auth = request.headers.get("authorization", "")
-                supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else request.headers.get("x-mcp-token", "").strip()
+    @app.middleware("http")
+    async def mcp_context_and_guard(request: Request, call_next):
+        if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
+            auth = request.headers.get("authorization", "")
+            supplied = (
+                auth[7:].strip()
+                if auth.lower().startswith("bearer ")
+                else request.headers.get("x-mcp-token", "").strip()
+            )
+            lease = harness.crows.lookup(supplied) if supplied else None
+            if lease is not None:
+                tok = bind_crow(lease)
+                try:
+                    return await call_next(request)
+                finally:
+                    unbind_crow(tok)
+            if expected_mcp:
                 if not supplied or not hmac.compare_digest(supplied, expected_mcp):
-                    return Response('{"detail":"MCP bearer token required"}', status_code=401, media_type="application/json")
-            return await call_next(request)
+                    return Response(
+                        '{"detail":"MCP bearer token required"}',
+                        status_code=401,
+                        media_type="application/json",
+                    )
+            elif supplied:
+                return Response(
+                    '{"detail":"invalid or revoked crow MCP token"}',
+                    status_code=401,
+                    media_type="application/json",
+                )
+        return await call_next(request)
 
     def operator(x_operator_token: str = Header(default="")) -> str:
         """Operator-only actions need a session from /api/login."""
@@ -1826,19 +1885,6 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
 
     # -- chat panel: the operator talks to the assistant (Claude Code in its own container) --
 
-    async def assistant_call(method: str, path: str, *, timeout: float = 20.0, **kwargs) -> dict:
-        if not settings.assistant_url:
-            raise HTTPException(404, "this instance has no assistant container")
-        try:
-            async with httpx.AsyncClient(base_url=settings.assistant_url, timeout=timeout) as client:
-                reply = await client.request(method, path, **kwargs)
-        except httpx.HTTPError as exc:
-            raise HTTPException(502, f"assistant container unreachable: {exc}") from exc
-        if reply.status_code >= 400:
-            detail = reply.json().get("detail") if reply.headers.get("content-type", "").startswith("application/json") else reply.text
-            raise HTTPException(reply.status_code, str(detail)[:500])
-        return reply.json()
-
     proposer = Proposer(harness, assistant_call) if settings.assistant_url else None
     app.state.proposer = proposer
 
@@ -1849,6 +1895,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             with contextlib.suppress(HTTPException):
                 st = await assistant_call("GET", "/state", params={"after": 10**9})
                 live_usage = st.get("usage")
+            with contextlib.suppress(HTTPException):
+                murder_state = await assistant_call("GET", "/murder")
+                harness.record_murder_views(murder_state)
         return harness.autonomy.budget_status(live_usage)
 
     @app.post("/api/budget")
@@ -1952,6 +2001,51 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
         harness.evidence.append("assistant_new_conversation", {}, operator=who)
         return result
 
+    @app.get("/api/assistant/threads")
+    async def assistant_threads() -> dict:
+        return await assistant_call("GET", "/threads")
+
+    @app.post("/api/assistant/threads")
+    async def assistant_thread_create(body: AssistantThreadCreateBody, who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/threads", json={"title": body.title})
+        if proposer:
+            proposer.conversation_reset()
+        harness.evidence.append("assistant_thread_created", {"active": res.get("active")}, operator=who)
+        return res
+
+    @app.post("/api/assistant/threads/{thread_id}/select")
+    async def assistant_thread_select(thread_id: str, who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", f"/threads/{thread_id}/select")
+        harness.evidence.append("assistant_thread_selected", {"active": res.get("active")}, operator=who)
+        return res
+
+    @app.post("/api/assistant/threads/{thread_id}")
+    async def assistant_thread_update(
+        thread_id: str, body: AssistantThreadUpdateBody, who: str = Depends(operator)
+    ) -> dict:
+        return await assistant_call("POST", f"/threads/{thread_id}", json=body.model_dump())
+
+    @app.post("/api/assistant/threads/{thread_id}/delete")
+    async def assistant_thread_delete(thread_id: str, who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", f"/threads/{thread_id}/delete")
+        harness.evidence.append("assistant_thread_deleted", {"deleted": thread_id, "active": res.get("active")}, operator=who)
+        return res
+
+    @app.post("/api/assistant/side")
+    async def assistant_side(body: AssistantBody, who: str = Depends(operator)) -> dict:
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(400, "empty question")
+        if harness.store.kill_switch:
+            raise HTTPException(409, "kill switch engaged: release it before talking to the assistant")
+        res = await assistant_call("POST", "/side", json={"text": text}, timeout=100.0)
+        harness.evidence.append(
+            "assistant_side_question",
+            {"length": len(text), "ok": bool(res.get("ok")), "tools": res.get("tools") or []},
+            operator=who,
+        )
+        return res
+
     @app.get("/api/assistant/model")
     async def assistant_model() -> dict:
         return await assistant_call("GET", "/model")
@@ -2024,6 +2118,53 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     async def assistant_oauth_logout(who: str = Depends(operator)) -> dict:
         res = await assistant_call("POST", "/oauth/logout", timeout=25.0)
         harness.evidence.append("assistant_oauth_logged_out", {}, operator=who)
+        return res
+
+    # -- Murder of Crows (parallel scoped workers) --
+
+    @app.get("/api/murder/role")
+    async def murder_role() -> dict:
+        if not settings.assistant_url:
+            return {"configured": False}
+        return await assistant_call("GET", "/murder/role")
+
+    @app.post("/api/murder/role")
+    async def murder_set_role(body: MurderRoleBody, who: str = Depends(operator)) -> dict:
+        payload: dict = {"provider": body.provider, "model": body.model}
+        if body.limits is not None:
+            payload["limits"] = body.limits
+        res = await assistant_call("POST", "/murder/role", json=payload)
+        harness.evidence.append(
+            "crow_role_changed",
+            {
+                "provider": res.get("provider"),
+                "model": res.get("model"),
+                "limits": res.get("limits"),
+                "ready": bool(res.get("ready")),
+            },
+            operator=who,
+        )
+        return res
+
+    @app.get("/api/murder")
+    async def murder_status(murder_id: str = "") -> dict:
+        if not settings.assistant_url:
+            return {"configured": False, "murders": 0, "active": 0, "queued": 0, "ended": 0, "crows": []}
+        params = {"murder_id": murder_id} if murder_id else None
+        res = await assistant_call("GET", "/murder", params=params)
+        harness.record_murder_views(res)
+        return res
+
+    @app.post("/api/murder/stop")
+    async def murder_stop(body: MurderStopBody | None = None, who: str = Depends(operator)) -> dict:
+        mid = body.murder_id if body and body.murder_id else None
+        revoked = harness.crows.revoke_murder(mid) if mid else harness.crows.revoke_all()
+        res = await assistant_call("POST", "/murder/stop", json={"murder_id": mid} if mid else {})
+        harness.evidence.append(
+            "murder_stopped",
+            {"murder": mid, "stopped": int(res.get("stopped") or 0), "revoked": revoked},
+            operator=who,
+        )
         return res
 
     @app.get("/api/intel/status")
@@ -2135,9 +2276,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     async def killswitch(body: KillBody, who: str = Depends(operator)) -> dict:
         if body.engaged:
             await harness.kill(who)
-            if settings.assistant_url:  # a turn in progress ends too
+            if settings.assistant_url:  # a turn or murder in progress ends too
                 with contextlib.suppress(HTTPException):
                     await assistant_call("POST", "/stop")
+                with contextlib.suppress(HTTPException):
+                    await assistant_call("POST", "/murder/stop", json={})
         else:
             harness.playbooks.release(who)
         return {"kill_switch": harness.store.kill_switch}

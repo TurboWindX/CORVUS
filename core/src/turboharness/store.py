@@ -66,6 +66,11 @@ CREATE TABLE IF NOT EXISTS exploration_notes (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_exploration_asset ON exploration_notes(asset, status);
+CREATE TABLE IF NOT EXISTS murders (
+    id TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
 """
 
 
@@ -96,6 +101,7 @@ class Store:
             "last_turn_at": None,
         }
         self.exploration_notes: dict[str, dict[str, Any]] = {}
+        self.murders: dict[str, dict[str, Any]] = {}
 
         path.parent.mkdir(parents=True, exist_ok=True)
         had_db = self.db_path.is_file() and self.db_path.stat().st_size > 0
@@ -148,6 +154,8 @@ class Store:
             self.exploration_notes = {
                 k: v for k, v in data["exploration_notes"].items() if isinstance(v, dict)
             }
+        if isinstance(data.get("murders"), dict):
+            self.murders = {k: v for k, v in data["murders"].items() if isinstance(v, dict)}
 
     def _load_from_db(self) -> None:
         with self._connect() as conn:
@@ -188,6 +196,10 @@ class Store:
             self.exploration_notes = {
                 nid: json.loads(payload)
                 for nid, payload in conn.execute("SELECT id, payload FROM exploration_notes").fetchall()
+            }
+            self.murders = {
+                mid: json.loads(payload)
+                for mid, payload in conn.execute("SELECT id, payload FROM murders").fetchall()
             }
 
     def _save_to_db(self) -> None:
@@ -262,13 +274,21 @@ class Store:
                     for nid, n in self.exploration_notes.items()
                 ],
             )
+            conn.execute("DELETE FROM murders")
+            conn.executemany(
+                "INSERT INTO murders(id, updated_at, payload) VALUES (?, ?, ?)",
+                [
+                    (mid, str(m.get("updated_at") or ""), json.dumps(m))
+                    for mid, m in self.murders.items()
+                ],
+            )
 
     def db_stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
             counts = {
                 table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                for table in ("plans", "hosts", "coverage", "findings", "mandates", "exploration_notes")
+                for table in ("plans", "hosts", "coverage", "findings", "mandates", "exploration_notes", "murders")
             }
         return {"backend": "sqlite", "journal_mode": str(mode).lower(), "path": str(self.db_path), "counts": counts}
 
@@ -286,6 +306,7 @@ class Store:
                 "budget": self.budget,
                 "usage": self.usage,
                 "exploration_notes": self.exploration_notes,
+                "murders": self.murders,
             }
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
@@ -313,6 +334,51 @@ class Store:
                     record["sources"].append(source)
             self.save()
         return new
+
+    def note_smb_hosts(self, found: list[dict], source: str) -> int:
+        """Keep what NetExec said about hosts it connected to over SMB: their names, their domain,
+        whether they require SMB signing, whether they are domain controllers. WITHOUT claiming the
+        host is up (a scan says that) and without dropping anything already known. Returns how many
+        records were changed.
+
+        These are the two facts the first part of the GOAD walkthrough leans on: the domain
+        controllers are the hosts with signing on, and a server without it is where a relay may be
+        pointed. NetExec prints them on every run and the harness used to discard them."""
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        changed = 0
+        with self._lock:
+            for fact in found:
+                address = str((fact or {}).get("address") or "").strip()
+                if not address:
+                    continue
+                record = self.hosts.get(address)
+                if record is None:
+                    record = self.hosts[address] = {
+                        "address": address, "state": "unknown", "mac": "", "hostnames": [],
+                        "ports": {}, "first_seen": now, "sources": [],
+                    }
+                smb = dict(record.get("smb") or {})
+                fresh = {"signing": bool(fact.get("signing"))}
+                for key in ("name", "domain", "os"):
+                    value = str(fact.get(key) or "").strip()
+                    if value:
+                        fresh[key] = value
+                for key in ("smbv1", "dc", "ntlm", "guest", "null_auth"):
+                    if fact.get(key) is not None:
+                        fresh[key] = bool(fact.get(key))
+                fresh["seen"] = now
+                if source and source not in record.setdefault("sources", []):
+                    record["sources"].append(source)
+                if smb.get("signing") != fresh["signing"] or any(
+                        smb.get(k) != fresh.get(k) for k in ("name", "domain", "os", "dc")):
+                    changed += 1
+                record["smb"] = {**smb, **fresh}
+                for value in (fresh.get("name", ""), fresh.get("name", "").split(".")[0]):
+                    if value and value not in record.setdefault("hostnames", []):
+                        record["hostnames"].append(value)
+            if found:
+                self.save()
+        return changed
 
     def upsert_hosts(
         self, hosts: list[HostResult], source: str, step: str = "", check: str = ""

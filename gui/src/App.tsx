@@ -3,6 +3,7 @@ import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, Mission, N
 import { AdvisoriesTab } from "./AdvisoriesTab";
 import { AssistantTab } from "./AssistantTab";
 import { AutonomyTab } from "./AutonomyTab";
+import { ChatTab } from "./ChatTab";
 import { CoverageTab } from "./CoverageTab";
 import { CrackingTab } from "./CrackingTab";
 import { DepotTab } from "./DepotTab";
@@ -22,6 +23,7 @@ import { Workspace } from "./Workspace";
 // Workspace is where the work happens; the others are grouped reference pages behind the rail.
 const TABS = [
   "Workspace",
+  "Chat",
   "Plans",
   "Relay",
   "Left open",
@@ -456,6 +458,13 @@ export function App() {
               indicator={indicators.Workspace}
               onClick={() => setTab("Workspace")}
             />
+            <RailItem
+              name="Chat"
+              active={tab === "Chat"}
+              collapsed={railCollapsed}
+              indicator={indicators.Chat}
+              onClick={() => setTab("Chat")}
+            />
           </div>
 
           <div className="rail-groups">
@@ -501,7 +510,7 @@ export function App() {
             </button>
           </div>
         </nav>
-        <main className={tab === "Workspace" && !auth.data?.setup_required ? "work" : ""}>
+        <main className={(tab === "Workspace" || tab === "Chat") && !auth.data?.setup_required ? "work" : ""}>
           {auth.data?.setup_required ? (
             <SetupForm act={act} done={refreshAuth} />
           ) : (
@@ -522,7 +531,23 @@ export function App() {
                   />
                 </TabBoundary>
               </div>
-              {tab !== "Workspace" && (
+              {tab === "Chat" && (
+                <div className="work-keep" style={{ display: "flex" }}>
+                  <TabBoundary key="Chat">
+                    <ChatTab
+                      act={act}
+                      signedIn={signedIn}
+                      plans={planList}
+                      refreshPlans={() => {
+                        void plans.refresh();
+                        void mission.refresh();
+                      }}
+                      openView={openView}
+                    />
+                  </TabBoundary>
+                </div>
+              )}
+              {tab !== "Workspace" && tab !== "Chat" && (
                 <div className="page-shell">
                   <div className="page-header">
                     <span className="page-header-icon" aria-hidden="true">

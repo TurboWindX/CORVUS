@@ -49,6 +49,12 @@ const ICONS: Record<string, () => ReactElement> = {
       <rect x="13" y="13" width="8" height="8" rx="1.5" />
     </svg>
   ),
+  Chat: () => (
+    <svg {...base}>
+      <path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3 21l1.5-5.6A8.5 8.5 0 1 1 21 12Z" />
+      <path d="M8.5 11.5h7M8.5 14.5h4.5" />
+    </svg>
+  ),
   Plans: () => (
     <svg {...base}>
       <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />

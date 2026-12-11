@@ -1,0 +1,266 @@
+"""Core control plane for Murder of Crows: per-crow bearer leases, slice enforcement, and rollup.
+
+The assistant service runs the short-lived `claude -p` worker processes (`workers.py`).
+`core` owns:
+  - minting and revoking ephemeral per-crow bearer tokens (`CrowTokenRegistry`),
+  - binding each incoming `/mcp` request to its `CrowLease` via a ContextVar,
+  - filtering `tools/list` and refusing disallowed tools or out-of-slice targets,
+  - rolling finished crow spend/usage into the engagement budget (once per crow) and
+    persisting murder records into `corvus.db`.
+"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import re
+import secrets
+import threading
+import uuid
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+
+TERMINAL_CROW_STATUSES = frozenset({"done", "failed", "stopped", "capped"})
+_TARGET_KEYS = frozenset(
+    {
+        "target",
+        "targets",
+        "host",
+        "hosts",
+        "address",
+        "addresses",
+        "dc_ip",
+        "dc",
+        "relay_target",
+        "target_ip",
+        "asset",
+    }
+)
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+class MurderError(ValueError):
+    pass
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _parse_network(raw: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    # Handle asset form like "10.2.10.12:445/tcp"
+    if ":" in text and "/" in text and text.count(":") == 1:
+        text = text.split(":", 1)[0]
+    try:
+        return ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class CrowLease:
+    crow_id: str
+    murder_id: str
+    name: str
+    addresses: tuple[str, ...]
+    tools: frozenset[str]
+    created_at: str
+
+    def allows_tool(self, tool_name: str) -> bool:
+        if not tool_name or tool_name.startswith("murder_"):
+            return False
+        if not self.tools:
+            return True
+        return tool_name in self.tools
+
+    def allows_target(self, raw: str) -> bool:
+        if not self.addresses:
+            return True
+        candidate = _parse_network(raw)
+        if candidate is None:
+            # Non-IP strings (e.g. hostnames) are refused when an IP slice is pinned
+            return False
+        for allowed in self.addresses:
+            net = _parse_network(allowed)
+            if net is not None and candidate.version == net.version and candidate.subnet_of(net):
+                return True
+        return False
+
+    def check_kwargs(self, kwargs: dict[str, Any]) -> str | None:
+        """Return a refusal message if any target/host argument lies outside this crow's slice."""
+        if not self.addresses:
+            return None
+        for key, value in kwargs.items():
+            if key not in _TARGET_KEYS or value is None or value == "":
+                continue
+            values = value if isinstance(value, (list, tuple, set)) else [value]
+            for item in values:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                if not self.allows_target(item):
+                    return (
+                        f"crow {self.crow_id} ({self.name}) refused: target {item!r} "
+                        f"is outside its slice ({', '.join(self.addresses)})"
+                    )
+        return None
+
+
+_CURRENT_CROW: ContextVar[CrowLease | None] = ContextVar("corvus_current_crow", default=None)
+
+
+def current_crow() -> CrowLease | None:
+    return _CURRENT_CROW.get()
+
+
+def bind_crow(lease: CrowLease | None) -> Token[CrowLease | None]:
+    return _CURRENT_CROW.set(lease)
+
+
+def unbind_crow(tok: Token[CrowLease | None]) -> None:
+    _CURRENT_CROW.reset(tok)
+
+
+class CrowTokenRegistry:
+    """Thread-safe ephemeral bearer token store for active and queued crows."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._by_token: dict[str, CrowLease] = {}
+        self._token_by_crow: dict[str, str] = {}
+        self._accounted_crows: set[str] = set()
+
+    def mint_murder(
+        self,
+        tasks: list[dict[str, Any]],
+        valid_tools: set[str],
+        *,
+        murder_id: str = "",
+    ) -> tuple[str, dict[str, str], dict[str, str], list[CrowLease]]:
+        """Validate tasks and mint (murder_id, crow_ids, tokens, leases) before dispatching."""
+        if not tasks or len(tasks) > 32:
+            raise MurderError("tasks must contain between 1 and 32 crow tasks")
+        mid = (murder_id or "").strip() or f"murder-{uuid.uuid4().hex[:8]}"
+        now = _now_iso()
+        seen_names: set[str] = set()
+        crow_ids: dict[str, str] = {}
+        tokens: dict[str, str] = {}
+        leases: list[CrowLease] = []
+
+        for raw in tasks:
+            if not isinstance(raw, dict):
+                raise MurderError("each task must be an object")
+            name = str(raw.get("name") or "").strip().lower()
+            if not _NAME_RE.match(name):
+                raise MurderError(f"invalid crow name {name!r}: use lowercase letters, digits, dashes (max 40 chars)")
+            if name in seen_names:
+                raise MurderError(f"duplicate crow task name {name!r}")
+            seen_names.add(name)
+
+            brief = str(raw.get("brief") or "").strip()
+            if not brief:
+                raise MurderError(f"task {name!r} is missing a brief")
+
+            raw_addrs = raw.get("addresses") or []
+            norm_addrs: list[str] = []
+            for a in raw_addrs:
+                net = _parse_network(str(a))
+                if net is None:
+                    raise MurderError(f"task {name!r} has invalid address/CIDR {a!r}")
+                norm_addrs.append(str(net))
+            norm_addrs = sorted(set(norm_addrs))
+
+            raw_tools = raw.get("tools") or []
+            norm_tools: list[str] = []
+            for t in raw_tools:
+                tname = str(t).strip()
+                if not tname:
+                    continue
+                if tname.startswith("murder_"):
+                    raise MurderError(f"task {name!r} cannot grant recursive tool {tname!r}")
+                if tname not in valid_tools:
+                    raise MurderError(f"task {name!r} references unknown MCP tool {tname!r}")
+                norm_tools.append(tname)
+            norm_tools = sorted(set(norm_tools))
+            if not norm_tools and not norm_addrs:
+                raise MurderError(f"task {name!r} must specify tools or addresses")
+
+            cid = f"crow-{uuid.uuid4().hex[:8]}"
+            tok = secrets.token_urlsafe(32)
+            lease = CrowLease(
+                crow_id=cid,
+                murder_id=mid,
+                name=name,
+                addresses=tuple(norm_addrs),
+                tools=frozenset(norm_tools),
+                created_at=now,
+            )
+            crow_ids[name] = cid
+            tokens[name] = tok
+            leases.append(lease)
+
+        with self._lock:
+            for lease in leases:
+                tok = tokens[lease.name]
+                self._by_token[tok] = lease
+                self._token_by_crow[lease.crow_id] = tok
+        return mid, crow_ids, tokens, leases
+
+    def lookup(self, token: str) -> CrowLease | None:
+        if not token:
+            return None
+        with self._lock:
+            for stored, lease in self._by_token.items():
+                if hmac.compare_digest(stored, token):
+                    return lease
+        return None
+
+    def revoke_crow(self, crow_id: str) -> bool:
+        with self._lock:
+            tok = self._token_by_crow.pop(crow_id, None)
+            if tok is not None:
+                self._by_token.pop(tok, None)
+                return True
+        return False
+
+    def revoke_murder(self, murder_id: str) -> int:
+        with self._lock:
+            cids = [cid for cid, tok in self._token_by_crow.items() if self._by_token.get(tok) and self._by_token[tok].murder_id == murder_id]
+            for cid in cids:
+                tok = self._token_by_crow.pop(cid, None)
+                if tok:
+                    self._by_token.pop(tok, None)
+            return len(cids)
+
+    def revoke_all(self) -> int:
+        with self._lock:
+            n = len(self._token_by_crow)
+            self._by_token.clear()
+            self._token_by_crow.clear()
+            return n
+
+    def active_leases(self) -> list[CrowLease]:
+        with self._lock:
+            return list(self._by_token.values())
+
+    def reconcile_views(self, crow_views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Revoke leases for any finished crow and return crows newly finished (once each)."""
+        newly_finished: list[dict[str, Any]] = []
+        with self._lock:
+            for view in crow_views:
+                if not isinstance(view, dict):
+                    continue
+                cid = str(view.get("id") or "")
+                status = str(view.get("status") or "")
+                if not cid or status not in TERMINAL_CROW_STATUSES:
+                    continue
+                self.revoke_crow(cid)
+                if cid not in self._accounted_crows:
+                    self._accounted_crows.add(cid)
+                    newly_finished.append(view)
+        return newly_finished

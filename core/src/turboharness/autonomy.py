@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from .evidence.log import EvidenceLog
 from .models import Mandate
+from .murder import current_crow
 from .policy.scope import ActionClass, EngagementKind, ScopeEngine, Tier
 from .store import Store
 from .tools.nmap import Profile
@@ -378,6 +379,11 @@ class AutonomyService:
         audit, not a parallel copy per subsystem. profile is optional (relay has no nmap pace);
         its absence skips only the pace ceiling, never the class ceiling or the scope check."""
         waiting = "Waiting for the operator: "
+        # A crow proposes; the operator decides. Nothing a worker asks for runs under an autonomy
+        # level or a mandate, whatever they cover: the worker reads text from the target.
+        lease = current_crow()
+        if lease is not None:
+            return None, waiting + f"a crow's proposal ({lease.name}) never runs on its own."
         if self.store.kill_switch:
             return None, waiting + "kill switch is engaged."
         name, ceiling, _ = LEVELS[self.level]
@@ -476,6 +482,35 @@ class AutonomyService:
         self.evidence.append("budget_updated", dict(self.store.budget), operator=operator)
         return self.budget_status()
 
+    def record_crow_usage(self, *, cost_usd: float = 0.0, usage: dict | None = None) -> dict:
+        """Add one finished crow's actual API spend/usage into engagement totals (separate from brain)."""
+        u = usage if isinstance(usage, dict) else {}
+        self.store.usage["crow_runs"] = int(self.store.usage.get("crow_runs") or 0) + 1
+        self.store.usage["crow_cost_usd"] = round(
+            float(self.store.usage.get("crow_cost_usd") or 0.0) + max(0.0, float(cost_usd or 0.0)),
+            6,
+        )
+        self.store.usage["crow_input_tokens"] = int(self.store.usage.get("crow_input_tokens") or 0) + max(
+            0, int(u.get("input_tokens") or 0)
+        )
+        self.store.usage["crow_output_tokens"] = int(self.store.usage.get("crow_output_tokens") or 0) + max(
+            0, int(u.get("output_tokens") or 0)
+        )
+        cache_read = u.get("cache_read_input_tokens")
+        if cache_read is None:
+            cache_read = u.get("cache_read_tokens")
+        self.store.usage["crow_cache_read_tokens"] = int(self.store.usage.get("crow_cache_read_tokens") or 0) + max(
+            0, int(cache_read or 0)
+        )
+        cache_create = u.get("cache_creation_input_tokens")
+        if cache_create is None:
+            cache_create = u.get("cache_creation_tokens")
+        self.store.usage["crow_cache_creation_tokens"] = int(
+            self.store.usage.get("crow_cache_creation_tokens") or 0
+        ) + max(0, int(cache_create or 0))
+        self.store.save()
+        return self.budget_status()
+
     def reset_usage(self, operator: str) -> dict:
         self.store.usage = {
             "turns": 0,
@@ -485,6 +520,12 @@ class AutonomyService:
             "cache_creation_tokens": 0,
             "cost_usd": 0.0,
             "last_turn_at": None,
+            "crow_runs": 0,
+            "crow_input_tokens": 0,
+            "crow_output_tokens": 0,
+            "crow_cache_read_tokens": 0,
+            "crow_cache_creation_tokens": 0,
+            "crow_cost_usd": 0.0,
         }
         self.store.save()
         self.evidence.append("usage_reset", {}, operator=operator)
@@ -494,13 +535,22 @@ class AutonomyService:
         usage = self.sync_usage(live_usage) if live_usage is not None else dict(self.store.usage)
         budget = dict(self.store.budget)
         turns = int(usage.get("turns") or 0)
-        cost = round(float(usage.get("cost_usd") or 0.0), 4)
-        total_tokens = (
+        brain_cost = float(usage.get("cost_usd") or 0.0)
+        crow_cost = float(usage.get("crow_cost_usd") or 0.0)
+        cost = round(brain_cost + crow_cost, 4)
+        brain_tokens = (
             int(usage.get("input_tokens") or 0)
             + int(usage.get("output_tokens") or 0)
             + int(usage.get("cache_read_tokens") or 0)
             + int(usage.get("cache_creation_tokens") or 0)
         )
+        crow_tokens = (
+            int(usage.get("crow_input_tokens") or 0)
+            + int(usage.get("crow_output_tokens") or 0)
+            + int(usage.get("crow_cache_read_tokens") or 0)
+            + int(usage.get("crow_cache_creation_tokens") or 0)
+        )
+        total_tokens = brain_tokens + crow_tokens
         reasons: list[str] = []
         max_turns = budget.get("max_turns")
         max_cost = budget.get("max_cost_usd")
@@ -513,7 +563,14 @@ class AutonomyService:
             reasons.append(f"tokens {total_tokens:,}/{int(max_tokens):,}")
         return {
             "budget": budget,
-            "usage": {**usage, "total_tokens": total_tokens},
+            "usage": {
+                **usage,
+                "cost_usd": cost,
+                "brain_cost_usd": round(brain_cost, 4),
+                "crow_cost_usd": round(crow_cost, 4),
+                "crow_tokens": crow_tokens,
+                "total_tokens": total_tokens,
+            },
             "exceeded": bool(reasons),
             "reasons": reasons,
         }

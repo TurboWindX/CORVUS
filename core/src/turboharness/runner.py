@@ -427,6 +427,11 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         they are taken out: a host that answers always prints something of its own -- its
         description, or the login's success or refusal."""
         out = await _exec(job, argv, workdir=workdir, stdin_text=stdin_text)
+        if out is not None and len(argv) > 2 and argv[1] == "smb":
+            # what NetExec said about the host before it tried anything: kept on the job whatever
+            # becomes of the run, for the core to keep on the host's record
+            job["host_facts"] = [{**fact, "address": str(argv[2])}
+                                 for fact in netexec.parse_smb_host_line(out)]
         if out is not None and _nxc_mentioned_the_target(out) is False and job["status"] != "cancelled":
             job.update(status="failed", stderr=job.get("stderr") or (
                 "the host did not answer: NetExec said nothing about the target (it reports an "

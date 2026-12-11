@@ -197,6 +197,63 @@ def tool_said(text: str) -> str:
 
 
 
+# -- what NetExec says about the host -------------------------------------------------------------
+# Verified against the installed NetExec 1.5.1 (protocols/smb.py, print_host_info(), read
+# 2026-12-11). Before it tries any login NetExec prints, on its standard `[*]` line (shown by
+# default), one description of the host:
+#   [*] Windows Server 2019 Build 17763 x64 (name:CASTELBLACK) (domain:north.sevenkingdoms.local)
+#       (signing:False) (SMBv1:False)[ (NTLM:False)][ (Guest Auth:True)][ (DC:True)][ (Null Auth:True)]
+# Each parenthesis is emitted only when its fact is set, except the first four. Nothing in the
+# line is the target's own text except the name and the domain, which NetExec read from it; they
+# are kept as host names (bounded, plain characters only), as a scan's are.
+_HOST_LINE = re.compile(
+    r"\(name:(?P<name>[^)]{0,255})\)\s*\(domain:(?P<domain>[^)]{0,255})\)\s*"
+    r"\(signing:(?P<signing>True|False)\)\s*\(SMBv1:(?P<v1>True|False)\)(?P<rest>.{0,200})$")
+_FLAG = {
+    "ntlm": re.compile(r"\(NTLM:(?P<ntlm>True|False)\)"),
+    "guest": re.compile(r"\(Guest Auth:(?P<guest>True|False)\)"),
+    "dc": re.compile(r"\(DC:(?P<dc>True|False)\)"),
+    "null_auth": re.compile(r"\(Null Auth:(?P<null_auth>True|False)\)"),
+}
+_PLAIN = re.compile(r"^[A-Za-z0-9_.\- ]{1,255}$")
+MAX_HOST_FACTS = 64
+
+
+def parse_smb_host_line(text: str) -> list[dict]:
+    """Every host NetExec described over SMB in this output: its names, whether it requires SMB
+    signing, and the other facts of that line. Bounded, and nothing that is not a plain name or a
+    boolean. A line of another shape is skipped."""
+    out, seen = [], set()
+    for raw in _ANSI_CLEAN.sub("", text).splitlines():
+        if "(signing:" not in raw or "(name:" not in raw:
+            continue
+        m = _HOST_LINE.search(raw.strip())
+        if not m:
+            continue
+        name = m.group("name").strip()
+        if not _PLAIN.match(name) or (name, m.group("signing")) in seen:
+            continue
+        seen.add((name, m.group("signing")))
+        fact = {"name": name[:63], "signing": m.group("signing") == "True", "smbv1": m.group("v1") == "True",
+                "os": "", "domain": "", "dc": False}
+        before = raw[:m.start()].rstrip()
+        # the description in front of the name: NetExec's own wording for the system, if it got one
+        described = re.search(r"\[\*\]\s*(?P<os>[A-Za-z][^(){]{3,80}?)\s*$", before)
+        if described:
+            fact["os"] = described.group("os").strip()[:80]
+        domain = m.group("domain").strip()
+        if _PLAIN.match(domain):
+            fact["domain"] = domain[:63] if len(domain) <= 63 else domain[-63:]
+        rest = m.group("rest")
+        for key, pattern in _FLAG.items():
+            if (found := pattern.search(rest)):
+                fact[key] = found.group(key) == "True"
+        out.append(fact)
+        if len(out) >= MAX_HOST_FACTS:
+            break
+    return out
+
+
 def parse_users(text: str) -> list[str]:
     """Pull sAMAccountNames out of a NetExec --users or --rid-brute run. Unique, sorted, capped.
 

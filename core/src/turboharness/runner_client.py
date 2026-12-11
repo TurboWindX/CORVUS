@@ -133,9 +133,39 @@ class HttpRunner:
     def __init__(self, base_url: str, poll_seconds: float = 1.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.poll_seconds = poll_seconds
+        # what NetExec said about the hosts its jobs connected to (read off the output by the
+        # runner); the engine drains it after each plan and keeps it on the host's records
+        self.host_facts: list[dict] = []
+        self._fact_keys: set[str] = set()     # a job is polled many times: the same fact once
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.base_url, timeout=15.0)
+        # one hook on every response: each job view passes through it, whatever method polls
+        return httpx.AsyncClient(base_url=self.base_url, timeout=15.0,
+                                event_hooks={"response": [self._keep_host_facts]})
+
+    async def _keep_host_facts(self, response: httpx.Response) -> None:
+        """What NetExec said about a host (read off the run by the runner, carried on the job
+        view) is collected whatever becomes of the job: it is printed before any login is tried.
+        A job is polled many times, so the same fact is not kept twice."""
+        if response.status_code != 200 or "/jobs/" not in response.request.url.path:
+            return
+        try:
+            facts = response.json().get("host_facts")
+        except (ValueError, RuntimeError):
+            return
+        for fact in facts if isinstance(facts, list) else []:
+            if not isinstance(fact, dict):
+                continue
+            key = json.dumps(fact, sort_keys=True)
+            if key not in self._fact_keys and len(self.host_facts) < 4096:
+                self._fact_keys.add(key)
+                self.host_facts.append(fact)
+
+    def drain_host_facts(self) -> list[dict]:
+        """Take what NetExec said about hosts since the last call, and clear the buffer."""
+        facts, self.host_facts = self.host_facts, []
+        self._fact_keys = set()
+        return facts
 
     async def run_nmap(self, request: NmapRequest, progress: Progress | None = None) -> str:
         try:
