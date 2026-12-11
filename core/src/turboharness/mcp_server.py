@@ -381,14 +381,11 @@ def build_mcp(
     ) -> dict:
         """Create a network scan plan: host discovery, then ports and services on live hosts.
 
-        targets: IP addresses or CIDRs. Parts outside scope are trimmed and reported.
-        profile: fast (T4, the standard pace, default) | normal | careful (T2, quiet).
-        ports: top (the profile's most common ports, default) | all (every TCP port;
-          slow, use it to close "ports_partly_scanned" gaps on chosen hosts).
-        transport: execute (the harness runs it) | render (the operator runs the
-          commands on a box the harness cannot reach and uploads the output).
-        Nothing runs until the operator approves the plan in the GUI, unless an
-        active mandate covers it; the "autonomy" field of the answer says which.
+        targets: IP addresses, CIDRs, or hostnames (resolved at request time; scope-checked).
+        profile: fast (T4, default) | normal | careful (T2, quiet).
+        ports: top (default) | internal (curated AD/DB/mgmt ports incl. 6379, 5985) | all (65535 TCP).
+        transport: execute (harness runs) | render (operator runs externally and uploads XML).
+        Nothing runs until the operator approves in the GUI, unless an active mandate covers it.
         Tell the operator the plan id and what was trimmed, then check plan_status.
         """
         try:

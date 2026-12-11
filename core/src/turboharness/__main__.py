@@ -1,4 +1,4 @@
-"""Entry point: python -m turboharness core | runner | gate | gate-check | assistant"""
+"""Entry point: python -m turboharness core | runner | gate | gate-check | assistant | assistant-gate | assistant-gate-check"""
 
 from __future__ import annotations
 
@@ -11,7 +11,10 @@ from .settings import Settings
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="turboharness")
-    parser.add_argument("role", choices=["core", "runner", "gate", "gate-check", "assistant"])
+    parser.add_argument(
+        "role",
+        choices=["core", "runner", "gate", "gate-check", "assistant", "assistant-gate", "assistant-gate-check"],
+    )
     role = parser.parse_args().role
     settings = Settings.from_env()
 
@@ -34,6 +37,23 @@ def main() -> None:
 
         # reached by the core only, on the network the two share
         uvicorn.run(create_assistant_app(), host=settings.assistant_bind, port=settings.assistant_port, log_level="warning")
+    elif role == "assistant-gate":
+        from .assistant_gate import ASSISTANT_GATE_PORT, create_assistant_gate_app
+
+        # loopback only: the assistant shares this network namespace, nobody else does
+        uvicorn.run(create_assistant_gate_app(), host="127.0.0.1", port=ASSISTANT_GATE_PORT, log_level="warning")
+    elif role == "assistant-gate-check":
+        import json
+        import sys
+        import urllib.request
+        from .assistant_gate import ASSISTANT_GATE_PORT
+
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{ASSISTANT_GATE_PORT}/status", timeout=3) as reply:
+                state = json.load(reply)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"assistant-gate not answering: {exc}")
+        sys.exit(0 if state.get("locked") else f"assistant-gate not locked: {state.get('problem')}")
     elif role == "gate-check":
         import json
         import sys

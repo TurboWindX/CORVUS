@@ -33,11 +33,35 @@ services:
     depends_on: [runner]
     restart: unless-stopped
 
-  # The assistant for the GUI's chat panel: unmodified Claude Code, signed in by the
-  # operator (subscription, no API key), with the harness MCP tools and none of its own.
-  # It never sees the engagement folder, the data volume or the runner. Its home volume
-  # holds the sign-in and the conversation; sign in once with
-  #   docker compose exec assistant claude
+  # Assistant egress firewall: owns the assistant's network namespace and installs an
+  # nftables default-drop ruleset allowing ONLY core:8787 (MCP), DNS/HTTPS (443) to public
+  # LLM endpoints (blocking all private/metadata/target subnets), and optional host local
+  # LLM ports (11434/1234/8000). The assistant container has no NET_ADMIN and cannot alter it.
+  assistant-gate:
+    build: { <<: *build, target: runner }
+    command: ["python", "-m", "turboharness", "assistant-gate"]
+    environment:
+      TH_CORE_ADDR: 10.213.251.2:8787
+      TH_ASSISTANT_ALLOW_HOST_LLM: ${TH_ASSISTANT_ALLOW_HOST_LLM:-1}
+      TH_ASSISTANT_LOCAL_PORTS: ${TH_ASSISTANT_LOCAL_PORTS:-11434,1234,8000}
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      brain: { ipv4_address: 10.213.251.3 }
+      brain-out: {}
+    healthcheck:
+      test: ["CMD", "python", "-m", "turboharness", "assistant-gate-check"]
+      interval: 5s
+      timeout: 4s
+      retries: 3
+      start_period: 8s
+    restart: unless-stopped
+
+  # The assistant for the GUI's chat panel: Claude Code + AUGUR runtime with the harness
+  # MCP tools and none of its own. Shares assistant-gate's firewalled network namespace
+  # with cap_drop: [ALL] and starts only once the egress lock is in place.
   assistant:
     build: { <<: *build, target: assistant }
     environment:
@@ -47,9 +71,9 @@ services:
       - th-assistant:/home/th
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    networks:
-      brain: { ipv4_address: 10.213.251.3 }
-      brain-out: {}
+    network_mode: service:assistant-gate
+    depends_on:
+      assistant-gate: { condition: service_healthy, restart: true }
     restart: unless-stopped
 
   # Egress gate: owns the network namespace the runner lives in, and installs a
@@ -101,17 +125,17 @@ services:
 
   # --- throwaway targets, profile "lab" ------------------------------------
   lab-web:
-    image: nginx:1.27-alpine
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.10 } }
 
   lab-cache:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.11 } }
 
   lab-idle:
-    image: alpine:3.20
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     command: ["sleep", "infinity"]
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.12 } }

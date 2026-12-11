@@ -46,7 +46,6 @@ GRANDFATHERED = {
     "recon_asrep": 1100,
     "relay_coerce": 950,
     "relay_start": 1800,
-    "scan_plan": 800,
     "spider_shares": 1250,
     "spray": 1600,
     "ticketer": 1000,

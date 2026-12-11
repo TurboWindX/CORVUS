@@ -132,8 +132,13 @@ function PlanMini({
           {plan.id} · by {plan.requested_by}
         </span>
         <div className="muted">
-          {plan.requested_targets.join(", ")} · {allowed} address(es) · {plan.port_range === "all" ? "all 65535 ports" : "top ports"} ·{" "}
-          {plan.profile}
+          {plan.requested_targets.join(", ")} · {allowed} address(es) ·{" "}
+          {plan.port_range === "all"
+            ? "all 65535 ports"
+            : plan.port_range === "internal"
+              ? "curated internal ports"
+              : "top ports"}{" "}
+          · {plan.profile}
           {trimmed.length > 0 && (
             <span className="trimmed" title={trimmed.map((piece) => `${piece.network}: ${piece.rule}`).join("\n")}>
               {" "}

@@ -20,9 +20,9 @@ tradecraft:
     - "The operator's approval in the GUI, or a mandate that covers the plan (`autonomy_status`)."
   selection:
     - "`profile` is the pace, and with it how much is probed. `careful` is the slowest and quietest and scans the 100 most common ports: the pace to propose unless the operator asks for more. `normal` scans the 1000 most common ports at a moderate pace. `fast` is the tool's default: the quickest pace over the same 1000 ports, with the most thorough version detection."
-    - "`ports` `top` (the default) scans the profile's common ports only. `ports` `all` scans every TCP port: slow, for closing ports_partly_scanned gaps on the hosts that matter, a few at a time."
+    - "`ports` `top` (the default) scans the profile's common ports only. `ports` `internal` scans a curated enterprise/AD/DB/mgmt port list (including Redis 6379, WinRM 5985/5986/47001, ADWS 9389, K8s 6443, Elasticsearch 9200, Memcached 11211) without the cost of a full scan. `ports` `all` scans every TCP port: slow, for closing ports_partly_scanned gaps on the hosts that matter, a few at a time."
     - "`transport` `execute` has the harness run the scan. `render` gives the operator the commands to run on a box the harness cannot reach and upload the output from; the plan then waits in waiting_output."
-    - "`targets` takes up to 1024 addresses or CIDRs, IPv4 or IPv6 but not both in one plan. A single address scans one host."
+    - "`targets` takes up to 1024 addresses, CIDRs, or hostnames (resolved at request time from known hosts/directory or DNS, with both the hostname and every resolved IP checked against scope), IPv4 or IPv6 but not both in one plan. A single address scans one host."
     - "Nothing else can be set through this tool: there is no UDP scan, no script run and no port list of our own."
   chain:
     - "Tell the operator the plan id and what was trimmed, then `plan_status` until the plan is done, failed or waiting_output."

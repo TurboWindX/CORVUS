@@ -37,8 +37,32 @@ class NmapMode(str, Enum):
 
 
 class PortRange(str, Enum):
-    top = "top"  # the profile's most common ports
-    all = "all"  # every TCP port; slow, but nothing is missed
+    top = "top"            # the profile's most common ports (--top-ports)
+    internal = "internal"  # curated enterprise/AD/DB/mgmt/web TCP port list (incl. 6379, 5985/5986, 88, 389/636, 9389, 1433, 5432, 6443, 9200, 11211, 27017)
+    all = "all"            # every TCP port; slow, but nothing is missed
+
+
+# Curated internal assessment TCP port set: fast like `top`, without missing high-signal internal
+# services that nmap's internet-biased top-1000 skips (Redis 6379, WinRM 5985/5986/47001, ADWS
+# 9389, K8s 6443/10250, Docker 2375/2376, Elasticsearch 9200/9300, Memcached 11211, etc.).
+INTERNAL_PORTS: tuple[int, ...] = tuple(
+    sorted(
+        {
+            # Core / remote / file / mail
+            21, 22, 23, 25, 53, 69, 110, 111, 143, 161, 443, 512, 513, 514, 587,
+            873, 993, 995, 2049, 3128, 5900, 5901, 5902,
+            # Active Directory / Windows / SMB / RPC / WinRM
+            88, 135, 139, 389, 445, 464, 593, 636, 3268, 3269, 3389, 5985, 5986, 9389, 47001,
+            # Databases & caches
+            1433, 1434, 1521, 3306, 5432, 5984, 6379, 6380, 9042, 9200, 9300, 11211, 27017, 27018, 28015,
+            # Web / app / CI-CD / containers / orchestration / mgmt
+            80, 81, 444, 500, 1080, 1099, 2181, 2375, 2376, 3000, 4443, 4505, 4506,
+            4848, 5000, 5001, 5601, 5672, 6443, 7001, 7002, 7474, 8000, 8008, 8080,
+            8081, 8088, 8090, 8161, 8200, 8443, 8500, 8888, 9000, 9001, 9090, 9443,
+            10000, 10250, 15672, 50000,
+        }
+    )
+)
 
 
 class Profile(str, Enum):
@@ -92,8 +116,12 @@ class NmapRequest(BaseModel):
             raise ValueError("host_discovery takes no ports")
         if self.mode is NmapMode.service_detection and not self.ports:
             raise ValueError("service_detection needs the ports to probe")
-        if self.port_range is PortRange.all and (self.mode is not NmapMode.port_scan or self.ports):
-            raise ValueError("port_range 'all' applies to port_scan without an explicit port list")
+        if self.port_range in (PortRange.all, PortRange.internal) and (
+            self.mode is not NmapMode.port_scan or self.ports
+        ):
+            raise ValueError(
+                f"port_range '{self.port_range.value}' applies to port_scan without an explicit port list"
+            )
         return self
 
     def port_label(self) -> str:
@@ -104,6 +132,8 @@ class NmapRequest(BaseModel):
             return ""
         if self.port_range is PortRange.all:
             return "all"
+        if self.port_range is PortRange.internal:
+            return "internal"
         return f"top-{PROFILES[self.profile].top_ports}"
 
 
@@ -121,6 +151,8 @@ def build_argv(req: NmapRequest, output: str = "-") -> list[str]:
             argv += ["-p", ports]
         elif req.port_range is PortRange.all:
             argv += ["-p-"]
+        elif req.port_range is PortRange.internal:
+            argv += ["-p", ",".join(str(p) for p in INTERNAL_PORTS)]
         else:
             argv += ["--top-ports", str(spec.top_ports)]
     else:

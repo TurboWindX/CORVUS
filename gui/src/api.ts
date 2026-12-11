@@ -23,9 +23,8 @@ import type {
   NmapRequest,
   Partition,
   Piece,
-  Plan,
+  Plan as CorePlan,
   PlanStatus,
-  PortRange,
   Profile,
   ReconSpec,
   RelaySession as CoreRelaySession,
@@ -66,9 +65,7 @@ export type {
   NmapRequest,
   Partition,
   Piece,
-  Plan,
   PlanStatus,
-  PortRange,
   Profile,
   ReconSpec,
   RelayStartSpec,
@@ -86,6 +83,10 @@ export type {
   WorksOn,
 };
 
+export type PortRange = "top" | "internal" | "all";
+export interface Plan extends Omit<CorePlan, "port_range"> {
+  port_range: PortRange;
+}
 export type Step = StepState;
 
 export interface GraphNode {

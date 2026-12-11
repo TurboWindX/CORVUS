@@ -162,7 +162,8 @@ With **"proposes on its own"** ticked (the default), the harness asks the assist
 | Component | Role |
 |---|---|
 | `core` | API and MCP server, scope policy, plan state machine, engagement state, evidence log. Serves the GUI. |
-| `assistant` | Isolated container that runs the model. MCP tools only: no shell, no file or web tools. |
+| `assistant-gate` | Dedicated `nftables` default-drop egress firewall owning `assistant`'s network namespace: allows only `core:8787` (MCP), DNS/HTTPS (443) to public endpoints (blocking private/metadata/target subnets), and optional host local LLM ports. |
+| `assistant` | Isolated container running Claude Code + AUGUR runtime inside `assistant-gate`'s namespace (`cap_drop: [ALL]`, no `NET_ADMIN`). MCP tools only: no shell, no file or web tools. |
 | `gate` | Owns the network namespace, the `nftables` default-drop ruleset, and the WireGuard/OpenVPN chain. |
 | `runner` | Executes typed tool jobs inside `gate`'s namespace. No `NET_ADMIN`; verifies the route around every job. |
 | `gui` | React + TypeScript console: graph, plans, approvals, scope, advisories, findings, evidence. |
@@ -257,11 +258,11 @@ This is the newest part of CORVUS; treat it as experimental.
 | Nothing runs without operator approval (or signed mandate) | plan state machine; approval & mandates exist only in the operator-authenticated GUI API |
 | Out-of-scope and excluded targets never run | `core` trims at plan creation, re-checks per step, `runner` checks independently |
 | No shell, no free-form flags | typed Pydantic request models on both `core` and `runner` |
-| Assistant isolated to MCP tools only | `assistant.py` launches Claude Code with `--tools ""`, `--allowedTools mcp__turboharness`, `--permission-mode dontAsk` |
+| Assistant isolated to MCP tools + dedicated egress firewall | `assistant.py` / `augur` (zero shell/web tools) inside `assistant-gate`'s `nftables` default-drop namespace (allows only `core:8787`, public DNS/HTTPS 443, and opt-in host LLM ports; drops private/metadata/target CIDRs) |
 | Parallel workers stay inside their slice | per-worker bearer lease bound to addresses and a tool subset; tool-call, token, and time caps counted by the harness |
 | Tool traffic leaves via the locked adapter / VPN chain only | `nftables` default-drop installed by `gate`; `runner` lacks `NET_ADMIN` and verifies route before/after every job; fails closed |
 | Targets cannot reach `runner` or `core` | `runner` listens on the internal control network only |
-| Least-privilege containers | `assistant`, `gate`, and `runner` drop all capabilities; `gate` adds back only `NET_ADMIN`, `runner` only `NET_RAW` |
+| Least-privilege containers | `assistant`, `assistant-gate`, `gate`, and `runner` drop all capabilities; `gate` and `assistant-gate` add back only `NET_ADMIN`, `runner` only `NET_RAW` |
 | GUI and API are not exposed to the network | `compose.yaml` publishes `core` on `127.0.0.1:8787` only |
 | Kill switch | denies all policy evaluations, tears down live relay listeners, revokes mandates & worker leases, cancels plans, and stops running tools, murders, and assistant turns |
 | No invented findings | asset must be discovered; evidence quotes verified verbatim against raw tool output; operator confirms |
@@ -271,13 +272,10 @@ This is the newest part of CORVUS; treat it as experimental.
 
 ## Known gaps
 
-- **Hostname targets for scans:** scans currently accept IPs and CIDRs (resolve-at-request-time hostname scans are planned).
 - **VPN edge cases:** OpenVPN is proven against lab servers (`lab/vpn/selftest.sh`) and WireGuard against Ludus (`lab/goad/`), while multi-hop WireGuard chains, SAML/browser VPNs, vendor clients (AnyConnect / GlobalProtect / Check Point), and in-tunnel DNS resolution are not built yet. `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM; its egress fence is not finished, so it is lab-only (see its README).
 - **Pivoting:** reaching internal segments through a Windows jump host or vendor VPN VM is not built yet.
 - **Web application surface:** no recording HTTP proxy or browser automation; internal web apps are visible only as service banners.
-- **Assistant egress firewall:** the assistant container relies on `--tools ""` (no shell/web tools) rather than a dedicated container egress firewall.
-- **Image pinning:** most base images are pinned by tag rather than digest.
-- **Curated internal port list:** `top` uses nmap's default top 1000 ports (missing some internal ports like `6379`); `ports: all` covers them more slowly.
+- **Build reproducibility:** every base and lab image is pinned by digest, but what is installed on top is not fully locked: `apt` packages float with the distribution, Claude Code is installed from its `stable` channel, and `core`'s own Python dependencies use version ranges (no lock file).
 - **No independent audit:** the enforcement described above is tested in this repository but has not been reviewed by a third party.
 
 ## Development

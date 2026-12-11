@@ -14,6 +14,7 @@ import importlib
 import ipaddress
 import json
 import logging
+import socket
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -29,7 +30,7 @@ from .. import crowfence
 from ..depot import REVEAL_MAX
 from ..evidence.log import EvidenceLog
 from ..models import CoverageEntry, Plan, PlanStatus, StepState, StepStatus, Transport
-from ..policy.scope import _SEVERITY, ActionClass, ScopeEngine, Verdict
+from ..policy.scope import _SEVERITY, ActionClass, Partition, Piece, ScopeEngine, Verdict, parse_target
 from ..egress import egress_problem
 from ..runner_client import Runner, RunnerError
 from ..store import Store
@@ -186,6 +187,7 @@ class PlaybookEngine:
         self.autonomy = None  # set by the harness; decides what may run without the operator
         self.depot = None  # set by the harness; reveals the collection credential at run time
         self.directory = None  # set by the harness; a finished collection is ingested into it
+        self._dns_resolver: Callable[[str], list[str]] | None = None  # injectable for tests
         self._tasks: dict[str, asyncio.Task] = {}
         # The plan queue has one door: a plan a crow proposes outside its slice is refused there.
         crowfence.install(store, evidence)
@@ -194,6 +196,63 @@ class PlaybookEngine:
         self.activity: dict[str, dict] = {}
 
     # -- planning ------------------------------------------------------------
+
+    def resolve_hostname(self, hostname: str) -> list[str]:
+        """Resolve a hostname at request time from known engagement state, falling back to DNS.
+
+        Lookup order:
+        1. Already discovered hosts in `store.hosts` (matches FQDN or short hostname).
+        2. Collected Active Directory computer objects in `directory` (when loaded).
+        3. System DNS (`socket.getaddrinfo`) or injected `_dns_resolver`.
+        """
+        needle = hostname.strip().lower().rstrip(".")
+        if not needle:
+            return []
+        short = needle.split(".", 1)[0]
+        found: list[str] = []
+
+        def _add(raw_ip: str) -> None:
+            with contextlib.suppress(ValueError):
+                norm = str(ipaddress.ip_address(raw_ip.strip()))
+                if norm not in found:
+                    found.append(norm)
+
+        # 1. Known scanned hosts
+        for addr, host in self.store.hosts.items():
+            names = {str(h).strip().lower().rstrip(".") for h in (host.get("hostnames") or []) if h}
+            names |= {n.split(".", 1)[0] for n in list(names) if "." in n}
+            if needle in names or ("." not in needle and short in names):
+                _add(addr)
+
+        # 2. Collected AD computer objects
+        ad = self.directory
+        if ad is not None and getattr(ad, "loaded", False):
+            for item in (ad.data.get("objects") or {}).values():
+                if item.get("t") != "computer" or not item.get("address"):
+                    continue
+                cname = str(item.get("name") or "").strip().lower().rstrip(".")
+                if not cname:
+                    continue
+                if cname == needle or ("." not in needle and cname.split(".", 1)[0] == short):
+                    _add(str(item["address"]))
+
+        if found:
+            return found
+
+        # 3. System DNS (or test override)
+        if self._dns_resolver is not None:
+            for ip in self._dns_resolver(needle):
+                _add(ip)
+            return found
+        try:
+            infos = socket.getaddrinfo(needle, None, type=socket.SOCK_STREAM)
+        except OSError:
+            return []
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr:
+                _add(str(sockaddr[0]))
+        return found
 
     def create_plan(
         self,
@@ -212,13 +271,49 @@ class PlaybookEngine:
 
         engine = self._scope()
         partitions, allowed = [], []
+        resolved_hostnames: dict[str, list[str]] = {}
         for target in targets:
             try:
-                part = engine.partition(target, definition.action_class)
+                parsed = parse_target(target)
             except ValueError as exc:
                 raise PlaybookError(str(exc)) from exc
-            partitions.append(part)
-            allowed += [ipaddress.ip_network(n) for n in part.networks(Verdict.allow)]
+            if isinstance(parsed, str):
+                # Enforce hostname-level scope BEFORE touching DNS (never resolve an excluded name).
+                decision = engine.evaluate(parsed, definition.action_class)
+                if decision.verdict is Verdict.deny:
+                    partitions.append(
+                        Partition(
+                            target=parsed,
+                            action=definition.action_class,
+                            pieces=[
+                                Piece(
+                                    network=parsed,
+                                    tier=decision.tier,
+                                    verdict=Verdict.deny,
+                                    rule=decision.rule,
+                                )
+                            ],
+                        )
+                    )
+                    continue
+                ips = self.resolve_hostname(parsed)
+                if not ips:
+                    raise PlaybookError(
+                        f"hostname {parsed!r} could not be resolved to an IP address; "
+                        "run dns_resolve or pass its IP address directly"
+                    )
+                resolved_hostnames[parsed] = ips
+                for ip in ips:
+                    part = engine.partition(ip, definition.action_class)
+                    partitions.append(part)
+                    allowed += [ipaddress.ip_network(n) for n in part.networks(Verdict.allow)]
+            else:
+                try:
+                    part = engine.partition(target, definition.action_class)
+                except ValueError as exc:
+                    raise PlaybookError(str(exc)) from exc
+                partitions.append(part)
+                allowed += [ipaddress.ip_network(n) for n in part.networks(Verdict.allow)]
         if len({n.version for n in allowed}) > 1:
             raise PlaybookError("IPv4 and IPv6 targets need separate plans")
         allowed = list(ipaddress.collapse_addresses(allowed))
@@ -231,7 +326,12 @@ class PlaybookEngine:
             status = PlanStatus.blocked
             note = f"Range larger than {self.max_addresses} addresses; split the request."
         elif len(allowed) > nmap.MAX_TARGETS:
-            status, note = PlanStatus.blocked, "Too many separate ranges; split the request."
+            status = PlanStatus.blocked
+            note = "Too many separate ranges; split the request."
+        if resolved_hostnames:
+            summary = ", ".join(f"{h} -> {', '.join(ips)}" for h, ips in resolved_hostnames.items())
+            res_note = f"Resolved at request time: {summary}."
+            note = f"{note} {res_note}".strip() if note else res_note
 
         plan = Plan(
             id=f"plan-{uuid.uuid4().hex[:8]}",
@@ -270,6 +370,7 @@ class PlaybookEngine:
                 "ports": port_range.value,
                 "status": status.value,
                 "scope": [p.model_dump(mode="json") for p in partitions],
+                **({"resolved_hostnames": resolved_hostnames} if resolved_hostnames else {}),
             },
             operator=requested_by,
         )

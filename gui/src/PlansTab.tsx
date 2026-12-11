@@ -220,7 +220,7 @@ export function PlansTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
             void create();
           }}
         >
-        <input placeholder="10.213.77.0/24" value={targets} onChange={(event) => setTargets(event.target.value)} />
+        <input placeholder="10.213.77.0/24 or dc01.corp.local" value={targets} onChange={(event) => setTargets(event.target.value)} />
         <select value={profile} onChange={(event) => setProfile(event.target.value)}>
           <option>careful</option>
           <option>normal</option>
@@ -228,6 +228,7 @@ export function PlansTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
         </select>
         <select value={ports} onChange={(event) => setPorts(event.target.value)}>
           <option value="top">top ports</option>
+          <option value="internal">internal (curated AD/DB/mgmt)</option>
           <option value="all">all ports (slow)</option>
         </select>
         <select value={transport} onChange={(event) => setTransport(event.target.value)}>
