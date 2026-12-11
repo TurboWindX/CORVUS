@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/corvus.png" alt="CORVUS" width="520" />
+</p>
+
 # CORVUS
 
 **Autonomous internal pentesting — built to break networks, engineered never to break scope.**

@@ -19,17 +19,14 @@ const base = {
 
 export function BrandMark() {
   return (
-    <svg width={20} height={20} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="brand-mark">
-      <path
-        d="M3.5 18.5 9.2 6.8 14.4 4.5 21 6.2 16.4 8.6 15.2 13.4 9.5 18.5H3.5Z"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinejoin="round"
-        fill="rgba(77, 163, 255, 0.15)"
-      />
-      <path d="M9.2 6.8 15.2 13.4M6.8 14.5h6.2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-      <circle cx="14.6" cy="7.1" r="1" fill="currentColor" stroke="none" />
-    </svg>
+    <img
+      src="/corvus-mark.png"
+      alt=""
+      width={26}
+      height={26}
+      aria-hidden="true"
+      className="brand-mark-img"
+    />
   );
 }
 
