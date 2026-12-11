@@ -18,6 +18,7 @@ from ..auth import AuthError
 from ..autonomy import AutonomyError, MandateRequest
 from ..depot import DepotError
 from ..engagements import EngagementError
+from ..exploration import ExplorationError, build_exploration_graph, record_exploration_note
 from ..findings import FindingError
 from ..intel import IntelError
 from ..mission import mission_report
@@ -175,6 +176,15 @@ class BudgetBody(BaseModel):
     max_turns: int | None = None
     max_cost_usd: float | None = None
     max_tokens: int | None = None
+
+
+class ExplorationNoteBody(BaseModel):
+    asset: str = "engagement"
+    kind: str = "hypothesis"
+    status: str = "open"
+    title: str
+    reason: str = ""
+    plan_id: str = ""
 
 
 class EngagementImportBody(BaseModel):
@@ -2088,6 +2098,34 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
     def intel_catalog(q: str = "", kev_only: bool = False, min_epss: float = 0.0, limit: int = 100) -> dict:
         items = harness.intel_cache.search(q, kev_only=kev_only, min_epss=min_epss, limit=limit)
         return {"items": items, "total": len(items)}
+
+    @app.get("/api/exploration")
+    def get_exploration(host: str = "") -> dict:
+        graph = build_exploration_graph(harness.store, host_filter=host)
+        graph["storage"] = harness.store.db_stats()
+        return graph
+
+    @app.post("/api/exploration/note")
+    def add_exploration_note(body: ExplorationNoteBody, who: str = Depends(operator)) -> dict:
+        try:
+            rec = record_exploration_note(
+                harness.store,
+                asset=body.asset,
+                kind=body.kind,
+                status=body.status,
+                title=body.title,
+                reason=body.reason,
+                plan_id=body.plan_id,
+                author=who,
+            )
+        except ExplorationError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        harness.evidence.append(
+            "exploration_note",
+            {"id": rec["id"], "asset": rec["asset"], "status": rec["status"]},
+            operator=who,
+        )
+        return rec
 
     @app.get("/api/network")
     async def network() -> dict:

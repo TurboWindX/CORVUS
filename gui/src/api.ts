@@ -700,6 +700,75 @@ export interface IntelCatalogItem {
   references: string[];
 }
 
+export interface ExplorationAttempt {
+  id: string;
+  plan_id: string;
+  kind: string;
+  mode: string;
+  title: string;
+  targets: string[];
+  status: string;
+  outcome: "progress" | "confirmed" | "ruled_out" | "empty" | "failed" | "blocked" | "in_progress";
+  summary: string;
+  requested_by: string;
+  at: string;
+  is_dead_end: boolean;
+}
+
+export interface ExplorationDeadEnd {
+  id: string;
+  asset: string;
+  kind: string;
+  mode: string;
+  outcome: string;
+  reason: string;
+  plan_id: string;
+  at: string;
+  source: "auto" | "note";
+}
+
+export interface ExplorationNote {
+  id: string;
+  asset: string;
+  kind: string;
+  status: "open" | "confirmed" | "ruled_out" | "blocked";
+  title: string;
+  reason: string;
+  plan_id: string;
+  author: string;
+  updated_at: string;
+}
+
+export interface ExplorationHostBucket {
+  host: string;
+  attempts: ExplorationAttempt[];
+  dead_ends: ExplorationDeadEnd[];
+  notes: ExplorationNote[];
+  findings: number;
+}
+
+export interface ExplorationPayload {
+  counts: {
+    attempts: number;
+    progress: number;
+    confirmed: number;
+    empty: number;
+    ruled_out: number;
+    failed: number;
+    dead_ends: number;
+    notes: number;
+  };
+  dead_ends: ExplorationDeadEnd[];
+  attempts: ExplorationAttempt[];
+  notes: ExplorationNote[];
+  by_host: ExplorationHostBucket[];
+  storage?: {
+    backend: string;
+    journal_mode: string;
+    counts: Record<string, number>;
+  };
+}
+
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method: body === undefined ? "GET" : "POST",

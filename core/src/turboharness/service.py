@@ -14,6 +14,7 @@ from .directory import Directory
 from .egress import egress_problem
 from .engagements import EngagementError, EngagementManager, seed_engagements_dir
 from .evidence.log import EvidenceLog
+from .exploration import build_exploration_graph, exploration_digest
 from .findings import FindingService
 from .intel import IntelCache, IntelService
 from .knowledge import default_pack
@@ -236,6 +237,8 @@ class Harness:
             "objective": self.objective(),
             # where the work stands in the assessment loop, and whether single-vulnerability checks are due
             "campaign": self.campaign(),
+            # dead ends and open hypotheses from stored state so fresh sessions never repeat closed paths
+            "exploration": exploration_digest(self.store),
             "next_gaps": report["gaps"][:20],
             "unfinished_plans": [
                 {"plan_id": p.id, "title": p.title, "status": p.status.value, "waiting_for": waiting_for[p.status.value]}

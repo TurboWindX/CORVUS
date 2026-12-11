@@ -12,6 +12,7 @@ import secrets
 from mcp.server.mcpserver import MCPServer
 
 from .depot import DepotError
+from .exploration import build_exploration_graph
 from .findings import FindingError
 from .knowledge import KnowledgeError
 from .models import Plan, Transport
@@ -1793,6 +1794,21 @@ def build_mcp(harness: Harness) -> MCPServer:
             limit=max(1, min(limit, 50)),
         )
         return {"total": len(items), "items": items}
+
+    @tool
+    async def exploration_summary(host: str = "", limit: int = 30) -> dict:
+        """Read-only Exploration & Dead-End ledger: what was tried, what failed, and what is ruled out.
+
+        Check before repeating a check on a host so closed paths and patched CVEs are never retried.
+        """
+        graph = build_exploration_graph(harness.store, host_filter=host)
+        cap = max(1, min(limit, 100))
+        return {
+            "counts": graph["counts"],
+            "dead_ends": graph["dead_ends"][:cap],
+            "attempts": graph["attempts"][:cap],
+            "notes": graph["notes"][:cap],
+        }
 
     @tool
     async def network_status() -> dict:

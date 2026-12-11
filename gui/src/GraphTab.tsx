@@ -2,6 +2,7 @@ import { Background, Controls, Edge, Node, Position, ReactFlow, ReactFlowInstanc
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, GraphData, GraphNode } from "./api";
 import { DirectoryBar, useDirectoryFeed } from "./DirectoryBits";
+import { ExplorationView } from "./ExplorationView";
 import {
   EphemeralBucket,
   GraphViewMode,
@@ -366,6 +367,7 @@ export function LiveGraph({
   const moved = useRef(new Map<string, { x: number; y: number }>()); // nodes the operator dragged
   const flowRef = useRef<ReactFlowInstance | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; address: string } | null>(null);
+  const [surface, setSurface] = useState<"assets" | "exploration">("assets");
   const [viewMode, setViewMode] = useState<GraphViewMode>(() => loadGraphViewMode());
   const [expandedHosts, setExpandedHosts] = useState<Set<string>>(() => new Set());
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
@@ -460,83 +462,112 @@ export function LiveGraph({
       <ActivityStrip items={activity} stop={stop} canStop={signedIn} />
       <DirectoryBar info={data?.directory} feed={directory.feed} state={directory.state} />
       <div className="graph-canvas" ref={canvas}>
-        {hosts === 0 && (
+        {surface === "assets" && hosts === 0 && (
           <div className="empty">
             {activity.length ? "Looking for live hosts…" : "No hosts yet. Start with the first step in the Mission panel, or ask the assistant below."}
           </div>
         )}
         <div className="graph-toolbar">
-          <div className="seg-group graph-view-seg" role="group" aria-label="Port detail level">
+          <div className="seg-group graph-view-seg" role="group" aria-label="Graph surface">
             <button
               type="button"
-              className={viewMode === "compact" ? "active" : ""}
-              title="Compact: show key services as pills on each host; click a host's ports chip to expand"
-              onClick={() => changeViewMode("compact")}
+              className={surface === "assets" ? "active" : ""}
+              title="Asset topology graph (hosts, services, findings)"
+              onClick={() => setSurface("assets")}
             >
-              Compact
+              Assets
             </button>
             <button
               type="button"
-              className={viewMode === "key" ? "active" : ""}
-              title="Key: show notable services and fold dynamic RPC/ephemeral ports (49152+) per host"
-              onClick={() => changeViewMode("key")}
+              className={surface === "exploration" ? "active" : ""}
+              title="Exploration & dead-end ledger (what was tried, what failed, what is ruled out)"
+              onClick={() => setSurface("exploration")}
             >
-              Key
-            </button>
-            <button
-              type="button"
-              className={viewMode === "all" ? "active" : ""}
-              title="All: show every open port as its own node"
-              onClick={() => changeViewMode("all")}
-            >
-              All
+              Exploration
             </button>
           </div>
-          <span className="graph-toolbar-sep" aria-hidden="true" />
-          <button
-            type="button"
-            title="Center and fit graph"
-            onClick={() => void flowRef.current?.fitView(FIT)}
-          >
-            Fit
-          </button>
-          <button type="button" title="Refresh graph data" onClick={refresh}>
-            Refresh
-          </button>
+          {surface === "assets" && (
+            <>
+              <span className="graph-toolbar-sep" aria-hidden="true" />
+              <div className="seg-group graph-view-seg" role="group" aria-label="Port detail level">
+                <button
+                  type="button"
+                  className={viewMode === "compact" ? "active" : ""}
+                  title="Compact: show key services as pills on each host; click a host's ports chip to expand"
+                  onClick={() => changeViewMode("compact")}
+                >
+                  Compact
+                </button>
+                <button
+                  type="button"
+                  className={viewMode === "key" ? "active" : ""}
+                  title="Key: show notable services and fold dynamic RPC/ephemeral ports (49152+) per host"
+                  onClick={() => changeViewMode("key")}
+                >
+                  Key
+                </button>
+                <button
+                  type="button"
+                  className={viewMode === "all" ? "active" : ""}
+                  title="All: show every open port as its own node"
+                  onClick={() => changeViewMode("all")}
+                >
+                  All
+                </button>
+              </div>
+              <span className="graph-toolbar-sep" aria-hidden="true" />
+              <button
+                type="button"
+                title="Center and fit graph"
+                onClick={() => void flowRef.current?.fitView(FIT)}
+              >
+                Fit
+              </button>
+              <button type="button" title="Refresh graph data" onClick={refresh}>
+                Refresh
+              </button>
+            </>
+          )}
         </div>
-        {hosts > 0 && (
-          <div className="graph-hint">Click a host for details · right-click to act · drag to arrange</div>
+        {surface === "exploration" ? (
+          <ExplorationView signedIn={signedIn} onSelectHost={select} />
+        ) : (
+          <>
+            {hosts > 0 && (
+              <div className="graph-hint">Click a host for details · right-click to act · drag to arrange</div>
+            )}
+            <ReactFlow
+              nodes={nodes}
+              edges={flow.edges}
+              onNodesChange={onNodesChange}
+              onInit={(instance) => {
+                flowRef.current = instance;
+              }}
+              fitView
+              fitViewOptions={{ padding: 0.24, maxZoom: 1.0 }}
+              colorMode="dark"
+              proOptions={{ hideAttribution: false }}
+              onNodeClick={(_, clicked) => {
+                if (clicked.id.startsWith("ephemeral:")) {
+                  toggleHost(clicked.id.slice("ephemeral:".length));
+                  return;
+                }
+                select(clicked.id);
+              }}
+              onNodeDrag={(_, dragged) => moved.current.set(dragged.id, dragged.position)}
+              onNodeDragStop={(_, dragged) => moved.current.set(dragged.id, dragged.position)}
+              onNodeContextMenu={(event, clicked) => {
+                if (!clicked.id.startsWith("host:")) return;
+                event.preventDefault();
+                setMenu({ x: event.clientX, y: event.clientY, address: clicked.id.slice(5) });
+              }}
+              onPaneClick={() => select(null)}
+            >
+              <Background color="#25303e" gap={22} size={1.25} />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          </>
         )}
-        <ReactFlow
-          nodes={nodes}
-          edges={flow.edges}
-          onNodesChange={onNodesChange}
-          onInit={(instance) => {
-            flowRef.current = instance;
-          }}
-          fitView
-          fitViewOptions={{ padding: 0.24, maxZoom: 1.0 }}
-          colorMode="dark"
-          proOptions={{ hideAttribution: false }}
-          onNodeClick={(_, clicked) => {
-            if (clicked.id.startsWith("ephemeral:")) {
-              toggleHost(clicked.id.slice("ephemeral:".length));
-              return;
-            }
-            select(clicked.id);
-          }}
-          onNodeDrag={(_, dragged) => moved.current.set(dragged.id, dragged.position)}
-          onNodeDragStop={(_, dragged) => moved.current.set(dragged.id, dragged.position)}
-          onNodeContextMenu={(event, clicked) => {
-            if (!clicked.id.startsWith("host:")) return;
-            event.preventDefault();
-            setMenu({ x: event.clientX, y: event.clientY, address: clicked.id.slice(5) });
-          }}
-          onPaneClick={() => select(null)}
-        >
-          <Background color="#25303e" gap={22} size={1.25} />
-          <Controls showInteractive={false} />
-        </ReactFlow>
       </div>
       {menu && (
         <div className="node-menu" style={{ left: menu.x, top: menu.y }}>
