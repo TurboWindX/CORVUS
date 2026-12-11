@@ -73,18 +73,62 @@ Stop the stack: `docker compose --profile lab down` (add `-v` to wipe volumes).
 
 ## Architecture
 
+### Governed Execution Loop
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as Operator / Proposer
+    participant AI as Assistant (MCP-only)
+    participant CORE as Core (Policy + MCP)
+    participant GR as Gate + Runner (VPN / nftables)
+    participant DB as SQLite WAL + Evidence Log
+
+    OP-->>AI: Prompt or fixed-wording nudge (blocked if kill switch or budget cap hit)
+    AI->>CORE: Read state (resume_brief, coverage, exploration_summary, procedure, intel_matches)
+    CORE-->>DB: Log assistant_tool trace (tool name + allowlisted registry key)
+    AI->>CORE: Propose typed MCP plan (zero shell, Pydantic allowlist)
+    Note over CORE: Scope split (allow / ask / deny) + Operator approval or signed L2/L3 mandate
+    CORE->>GR: Dispatch typed job over internal control network (runtime-only credentials)
+    Note over GR: Gate holds nftables default-drop + WireGuard/OpenVPN chain; Runner has no NET_ADMIN
+    GR-->>CORE: Raw tool artifact + structured result (verified route before & after)
+    CORE->>DB: Persist hosts, plans & dead ends in corvus.db (WAL) + hash-chained evidence.jsonl
+    DB-->>OP: Plan finished - re-evaluate campaign phase, budget & KEV/EPSS advisories
+    OP-->>AI: Closed-loop nudge with nonce-framed summaries (stops on objective or budget cap)
 ```
- Assistant container (Claude Code CLI: subscription / API / Bedrock / GLM / Gemini / Ollama)
-      |  MCP only (--tools "", no shell/file/web tools). Proposes plans, reads results.
-      v
- core  ------------------------------------  React GUI (:8787)
-  scope policy, playbooks, intel cache,       approve / reject, scope & VPN,
-  evidence log, encrypted depot, API          advisory triage, kill switch
-      |  typed jobs only (control network)
-      v
- gate + runner  (shared network namespace: gate owns nftables + WireGuard/OpenVPN;
-      |          runner holds tools and has no NET_ADMIN capability)
-   targets       egress strictly via the adapter / VPN chain in scope.yaml
+
+### Dual-Graph & Verifiable Evidence Model
+
+```mermaid
+flowchart LR
+    subgraph EXP["Exploration Graph (corvus.db · attempt & dead-end memory)"]
+        direction LR
+        SCOPE["Scope & Mandate"] --> ATT["Plan / Attempt"]
+        ATT -->|"yields"| FACT["Verified Fact / Artifact"]
+        ATT -->|"patched / empty / 2x fail"| DEAD["Dead End (ruled out)"]
+        FACT -->|"verbatim quote check"| FIND["Finding (evidence-bound)"]
+    end
+
+    subgraph ASSET["Asset & Directory Graph (live source of truth)"]
+        direction LR
+        VANT["Vantage (locked adapter)"] --> HOST["Host (IP / OS / roles)"]
+        HOST --> SVC["Service (port / product / CPE)"]
+        DIR["AD Principal (SharpHound)"] -.->|"admin / session"| HOST
+        ADV["CISA KEV + EPSS Advisory"] -.->|"exact_version / product_only"| SVC
+    end
+
+    subgraph VAULT["Audit Trail & Secret Vault"]
+        direction TB
+        EVID["evidence.jsonl (SHA-256 hash chain)"]
+        RAW["Raw Tool Output (/raw)"]
+        DEPOT["Encrypted Depot (AES-256-GCM)"]
+    end
+
+    ATT -.->|"anchor"| HOST
+    DEAD -.->|"blocks retry"| HOST
+    FIND -.->|"anchor"| SVC
+    FIND -.->|"verbatim quote"| RAW
+    FACT -.->|"hashed entry"| EVID
 ```
 
 - **Egress lock & VPN chain** (`core/src/turboharness/egress.py`): `egress.adapter` or `egress.chain` in `scope.yaml` defines the sole exit path for tool traffic. `gate` installs an `nftables` default-drop ruleset in the runner's namespace so only that adapter (or the configured OpenVPN / WireGuard hop chain) and replies to `core` can pass. Missing/down adapter fails closed. Before every job, `runner` verifies routing through the locked adapter and drops results if the adapter changes mid-run.
@@ -93,6 +137,8 @@ Stop the stack: `docker compose --profile lab down` (add `-v` to wipe volumes).
 - **Playbooks & typed tools** (`core/src/turboharness/playbooks/defs/`, `tools/`): fixed, typed request schemas act as the allowlist—no shell execution and no invented flags. Supports both `execute` (runner executes) and `render` (operator runs externally and uploads output).
 - **Coverage & Mission** (`core/src/turboharness/coverage.py`, `mission.py`): counts every completed check against scope and surfaces untested ranges, unscanned hosts, partially scanned ports, and unidentified services.
 - **Vulnerability intelligence (`Advisories`)** (`core/src/turboharness/intel.py`): local cache under `/data/intel/catalog.json` syncing **CISA KEV** and **FIRST EPSS** (plus offline JSON bundle import). Matches discovered banners/CPEs against advisories with `exact_version` vs. `product_only` confidence and stores per-engagement triage (`unreviewed`, `needs_verification`, `verified`, `patched`, `not_applicable`) in `intel_triage.json`. Never ingests or executes third-party PoC code.
+- **Dual-graph state & SQLite WAL** (`core/src/turboharness/store.py`, `exploration.py`): engagement state persists in SQLite WAL mode (`/data/<engagement>/corvus.db`) across indexed tables alongside the append-only `evidence.jsonl` hash chain. Every finished plan feeds the **Exploration & Dead-End ledger** (surfaced in the GUI's **Assets | Exploration** toggle, `resume_brief`, and `exploration_summary`) so fresh sessions never retry patched checks or repeated failures.
+- **MCP procedures & spend governors** (`core/src/turboharness/procedures.py`, `autonomy.py`, `assistant.py`): cross-tool workflows (`coverage-review`, `advisory-triage`, `finding-reporting`) are served via `procedure(id)` and logged in `evidence.jsonl` (`assistant_tool` trace). Token, turn, and USD spend caps pause unattended nudges automatically once reached.
 - **Autonomy levels & mandates** (`core/src/turboharness/autonomy.py`): L0–L3 ceilings. At L2/L3 an operator can sign time-, target-, playbook-, and budget-bounded mandates. The kill switch revokes all mandates immediately.
 - **Evidence-bound findings** (`core/src/turboharness/findings.py`): findings can only target discovered assets and must quote verbatim text verified against a completed step's raw output, validated against the embedded ATT&CK / OWASP WSTG / CWE taxonomy pack (`knowledge/`).
 - **Directory data & escalation paths** (`core/src/turboharness/directory.py`): ingests SharpHound zips (uploaded via the graph or collected via a governed collection plan), matches computer objects to scanned hosts, and computes read-only shortest paths on the **Paths** tab.
@@ -120,9 +166,8 @@ Stop the stack: `docker compose --profile lab down` (add `-v` to wipe volumes).
 - **Hostname targets for scans:** scans currently accept IPs and CIDRs (resolve-at-request-time hostname scans are planned).
 - **VPN edge cases:** OpenVPN is proven against lab servers (`lab/vpn/selftest.sh`) and WireGuard against Ludus (`lab/goad/`), while multi-hop WireGuard chains, SAML/browser VPNs, vendor clients (AnyConnect / GlobalProtect / Check Point), and in-tunnel DNS resolution are not built yet.
 - **Pivoting:** reaching internal segments through a Windows jump host or vendor VPN VM is not built yet.
-- **MCP-served cross-tool procedures:** cross-tool workflows (`procedure(name)` in `core`) and a read-only `intel_matches` MCP tool are planned next.
-- **Assistant egress firewall:** the assistant container currently relies on `--tools ""` (no shell/web tools) rather than a dedicated container egress firewall.
-- **MCP endpoint auth:** `/mcp` relies on internal Docker network isolation rather than a per-client bearer token.
+- **Parallel scoped workers (`MURDER` mode):** running bounded parallel worker turns over `corvus.db` under shared mandate budgets is planned for Phase 3.
+- **Assistant egress firewall:** the assistant container relies on `--tools ""` (no shell/web tools) rather than a dedicated container egress firewall.
 - **Image pinning:** base images are pinned by tag rather than digest.
 - **Curated internal port list:** `top` uses nmap's default top 1000 ports (missing some internal ports like `6379`); `ports: all` covers them more slowly.
 
