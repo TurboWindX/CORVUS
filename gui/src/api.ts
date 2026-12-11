@@ -524,6 +524,8 @@ export interface CrowRole {
   limits: CrowLimits;
   ready: boolean;
   why?: string;
+  runtime?: "claude_cli" | "augur_openai";
+  cost_known?: boolean;
   active: number;
   queued: number;
 }
@@ -617,6 +619,8 @@ export interface ProviderInfo {
   needs_token?: boolean;
   needs_model?: boolean;
   use_bedrock?: boolean;
+  runtime?: "claude_cli" | "augur_openai";
+  cost_known?: boolean;
   note?: string;
 }
 

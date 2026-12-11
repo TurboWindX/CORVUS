@@ -312,6 +312,7 @@ class Provider:
     use_api_key: bool = False  # send token as ANTHROPIC_API_KEY (for direct Anthropic API mode)
     use_bedrock: bool = False  # set CLAUDE_CODE_USE_BEDROCK=1; auth via AWS env or saved bearer/keys
     needs_model: bool = True  # whether an explicit model id is required
+    runtime: Literal["claude_cli", "augur_openai"] = "claude_cli"
     note: str = ""  # short operator-facing guidance shown in the Assistant tab
 
 
@@ -413,6 +414,44 @@ PROVIDERS: dict[str, Provider] = {
         base_url_env="TH_ASSISTANT_CUSTOM_BASE_URL",
         token_env="TH_ASSISTANT_CUSTOM_TOKEN",
         note="Any self-hosted or gateway endpoint speaking the Anthropic Messages API (LiteLLM, vLLM, corporate proxy).",
+    ),
+    "openai": Provider(
+        "openai",
+        "OpenAI API (AUGUR)",
+        third_party=True,
+        category="api",
+        suggested=("gpt-4.1-mini", "gpt-4.1", "o4-mini"),
+        base_url_env="TH_ASSISTANT_OPENAI_BASE_URL",
+        token_env="TH_ASSISTANT_OPENAI_API_KEY",
+        default_base_url="https://api.openai.com/v1",
+        runtime="augur_openai",
+        note="Direct OpenAI Chat Completions via AUGUR (zero bridge). Phase 1: available for Murder of Crows workers.",
+    ),
+    "gemini_api": Provider(
+        "gemini_api",
+        "Google Gemini Direct (AUGUR)",
+        third_party=True,
+        category="api",
+        suggested=("gemini-2.5-flash", "gemini-2.5-pro"),
+        base_url_env="TH_ASSISTANT_GEMINI_API_BASE_URL",
+        token_env="TH_ASSISTANT_GEMINI_API_KEY",
+        default_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        runtime="augur_openai",
+        note="Direct Google Gemini API via Google's OpenAI-compatible endpoint (zero bridge). Phase 1: available for Murder of Crows workers.",
+    ),
+    "custom_openai": Provider(
+        "custom_openai",
+        "Custom OpenAI-Compatible (AUGUR)",
+        third_party=False,
+        category="local",
+        local=True,
+        suggested=("qwen2.5-coder:32b", "llama3.3", "deepseek-r1:32b"),
+        base_url_env="TH_ASSISTANT_CUSTOM_OPENAI_BASE_URL",
+        token_env="TH_ASSISTANT_CUSTOM_OPENAI_TOKEN",
+        default_base_url="http://host.docker.internal:8000/v1",
+        default_token="local",
+        runtime="augur_openai",
+        note="Any local or self-hosted OpenAI-compatible server (vLLM, llama.cpp, Ollama /v1, LM Studio /v1) via AUGUR. Phase 1: Murder of Crows workers.",
     ),
 }
 
@@ -822,6 +861,8 @@ class Brain:
             return False, f"save an Anthropic API key or set {provider.token_env} in the assistant container"
         missing: list[str] = []
         url, _ = self._resolved_base_url(provider)
+        if not url and provider.runtime == "augur_openai" and provider.default_base_url and not provider.local:
+            url = provider.default_base_url
         if provider.base_url_env and not url:
             missing.append(provider.base_url_env)
         tok, _ = self._resolved_token(provider)
@@ -860,6 +901,8 @@ class Brain:
             "needs_token": bool(provider.token_env) and not provider.default_token,
             "needs_model": provider.needs_model,
             "use_bedrock": provider.use_bedrock,
+            "runtime": provider.runtime,
+            "cost_known": True if (provider.runtime == "claude_cli" or provider.local) else False,
             "note": provider.note,
         }
 
@@ -970,6 +1013,11 @@ class Brain:
         spec = PROVIDERS.get(provider)
         if spec is None:
             raise ModelError(f"unknown provider: {provider}")
+        if spec.runtime != "claude_cli":
+            raise ModelError(
+                f"{spec.label} runs on AUGUR (Murder of Crows worker role only in Phase 1); "
+                "save its credentials here and select it under Murder of Crows"
+            )
         if spec.third_party and not self.allow_third_party:
             raise ModelError(
                 f"{spec.label} would send engagement data outside Anthropic; "
@@ -988,6 +1036,32 @@ class Brain:
                 json.dumps({"provider": provider, "model": model}), encoding="utf-8"
             )
         return {"provider": self.provider, "model": self.model}
+
+    def augur_spec_for(self, provider_name: str, model: str):
+        """Build an AUGUR `ProviderSpec` for an explicit API/local provider (never reads Claude OAuth)."""
+        from .augur import AugurError, ProviderSpec
+
+        spec = PROVIDERS.get((provider_name or "").strip())
+        if spec is None:
+            raise AugurError(f"unknown provider: {provider_name}")
+        if spec.name == "anthropic":
+            raise AugurError("AUGUR never uses Claude Code OAuth credentials; subscription sign-in is CLI-only")
+        if spec.third_party and not self.allow_third_party:
+            raise AugurError(f"{spec.label} requires third-party providers opt-in")
+        url, _ = self._resolved_base_url(spec)
+        if not url and spec.default_base_url:
+            url = spec.default_base_url
+        if not url:
+            raise AugurError(f"{spec.label} has no base_url configured")
+        tok, _ = self._resolved_token(spec)
+        return ProviderSpec(
+            name=spec.name,
+            wire="openai",
+            base_url=url,
+            model=(model or "").strip(),
+            api_key=tok,
+            local=spec.local,
+        )
 
     async def test_connection(self, provider_name: str | None = None) -> dict:
         """Safe, lightweight readiness / reachability probe for a provider (never leaks secrets)."""

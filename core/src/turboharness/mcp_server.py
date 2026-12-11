@@ -1865,6 +1865,23 @@ def build_mcp(
         if budget["exceeded"]:
             return {"error": f"engagement budget exceeded ({', '.join(budget['reasons'])})"}
 
+        # If a USD cap is active, refuse remote AUGUR workers whose wire cannot measure USD spend
+        # instead of silently counting $0.00 (local models have real marginal cost $0.00 -> cost_known=True).
+        if harness.store.budget.get("max_cost_usd") is not None:
+            try:
+                role = await assistant_call("GET", "/murder/role", timeout=10.0)
+            except Exception:
+                role = None
+            if isinstance(role, dict) and role.get("cost_known") is False:
+                pname = role.get("label") or role.get("provider") or "worker"
+                return {
+                    "error": (
+                        f"USD spend cap (${harness.store.budget['max_cost_usd']}) is active, but worker role "
+                        f"{pname!r} runs on AUGUR and cannot measure USD cost; set a token cap (max_tokens) "
+                        "or clear max_cost_usd before dispatching"
+                    )
+                }
+
         try:
             mid, crow_ids, tokens, leases = harness.crows.mint_murder(
                 tasks, registered_tools, murder_id=murder_id

@@ -176,6 +176,11 @@ class MurderStopBody(BaseModel):
     murder_id: str | None = None
 
 
+class CrowLocalRejectBody(BaseModel):
+    tool: str
+    reason: str
+
+
 class EngagementSaveBody(BaseModel):
     config: dict
     create: bool = False
@@ -2166,6 +2171,37 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None) -
             operator=who,
         )
         return res
+
+    @app.post("/api/murder/local_reject")
+    async def murder_local_reject(
+        body: CrowLocalRejectBody,
+        authorization: str = Header(default=""),
+    ) -> dict:
+        """Record an AUGUR local rejection (unknown tool name or malformed JSON) into evidence.jsonl.
+
+        Authenticated strictly by the active crow's bearer lease so identity is derived from core
+        and metadata only (no tool arguments, no secrets) reaches the audit trail.
+        """
+        tok = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+        lease = harness.crows.lookup(tok) if tok else None
+        if lease is None:
+            raise HTTPException(401, "active crow bearer lease required")
+        reason = body.reason.strip()
+        if reason not in ("unknown_tool", "invalid_json"):
+            raise HTTPException(422, "reason must be unknown_tool or invalid_json")
+        tool_clipped = (body.tool or "").strip()[:80]
+        harness.evidence.append(
+            "crow_local_reject",
+            {
+                "murder": lease.murder_id,
+                "crow": lease.crow_id,
+                "name": lease.name,
+                "tool": tool_clipped,
+                "reason": reason,
+            },
+            operator=f"crow:{lease.name}",
+        )
+        return {"ok": True}
 
     @app.get("/api/intel/status")
     def intel_status() -> dict:

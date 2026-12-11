@@ -1,0 +1,366 @@
+"""OpenAI Chat Completions (`/v1/chat/completions`) SSE wire driver for AUGUR.
+
+Covers: OpenAI, Google Gemini's official OpenAI-compatible endpoint, Ollama (`/v1`),
+LM Studio (`/v1`), vLLM, Groq, DeepSeek, OpenRouter, and Z.ai GLM.
+
+Key guarantees (from DISCUSSION_AUGUR.md):
+- Every request passes through `netguard.check_and_pin_url` with `follow_redirects=False`
+  so DNS rebinding or HTTP 3xx redirects cannot exfiltrate API keys or hit internal/in-scope IPs.
+- Requests `stream_options: {"include_usage": True}` and remembers per `(base_url, model)` if a
+  server rejects `stream_options` with 400 (retrying once, still counted as one model call).
+- When a stream ends with NO usage object (whether via 400 fallback or a silent server), computes
+  a conservative over-counting fallback `bytes // 3` over the ENTIRE UTF-8 request body (system
+  prompt + schemas + history) plus raw response bytes and marks `usage.estimated = True`.
+- Defensively accumulates `delta.tool_calls` across quirky OpenAI-compatible servers (missing
+  `index`, empty `id` on continuation chunks, multiple concurrent tool calls).
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Callable
+from typing import Any
+
+import httpx
+
+from .netguard import Resolver, check_and_pin_url
+from .types import (
+    AugurError,
+    NetGuardConfig,
+    ProviderSpec,
+    ToolCallRequest,
+    TurnUsage,
+    WireResponse,
+)
+
+# Per-(base_url, model) cache of endpoints known to reject `stream_options`.
+_NO_STREAM_OPTIONS_LOCK = threading.Lock()
+_NO_STREAM_OPTIONS: set[tuple[str, str]] = set()
+
+
+def reset_wire_cache() -> None:
+    """Clear memoized endpoint capabilities (primarily for tests)."""
+    with _NO_STREAM_OPTIONS_LOCK:
+        _NO_STREAM_OPTIONS.clear()
+
+
+def _completions_url(base_url: str) -> str:
+    clean = (base_url or "").strip().rstrip("/")
+    if not clean:
+        raise AugurError("provider base_url is empty")
+    if clean.endswith("/chat/completions"):
+        return clean
+    if clean.endswith("/v1") or clean.endswith("/openai"):
+        return f"{clean}/chat/completions"
+    return f"{clean}/v1/chat/completions"
+
+
+def _parse_usage(raw_usage: Any) -> TurnUsage | None:
+    if not isinstance(raw_usage, dict):
+        return None
+    prompt = raw_usage.get("prompt_tokens")
+    completion = raw_usage.get("completion_tokens")
+    if prompt is None and completion is None:
+        return None
+    prompt_i = max(0, int(prompt or 0))
+    completion_i = max(0, int(completion or 0))
+    details = raw_usage.get("prompt_tokens_details")
+    cached = 0
+    if isinstance(details, dict):
+        cached = max(0, int(details.get("cached_tokens") or 0))
+    # On OpenAI wire `prompt_tokens` includes cached tokens; split so `total_read` matches Anthropic.
+    uncached = max(0, prompt_i - cached)
+    return TurnUsage(
+        input_tokens=uncached,
+        output_tokens=completion_i,
+        cache_read_input_tokens=cached,
+        cache_creation_input_tokens=0,
+        estimated=False,
+    )
+
+
+def _extract_cost(raw_usage: Any, provider: ProviderSpec) -> tuple[float | None, bool]:
+    if provider.local:
+        return 0.0, True
+    if isinstance(raw_usage, dict):
+        for key in ("cost", "total_cost_usd"):
+            val = raw_usage.get(key)
+            if isinstance(val, (int, float)):
+                return max(0.0, float(val)), True
+    return None, False
+
+
+def _estimate_usage(request_bytes: int, response_bytes: int) -> TurnUsage:
+    """Conservative over-counting fallback (`bytes // 3`) for JSON/hex/code-heavy payloads."""
+    return TurnUsage(
+        input_tokens=max(1, (request_bytes + 2) // 3),
+        output_tokens=max(1, (response_bytes + 2) // 3) if response_bytes > 0 else 0,
+        estimated=True,
+    )
+
+
+class _ToolCallAccumulator:
+    """Defensively assembles OpenAI streamed `delta.tool_calls` chunks."""
+
+    def __init__(self) -> None:
+        self._slots: dict[int, dict[str, str]] = {}
+        self._order: list[int] = []
+        self._last_index: int | None = None
+
+    def feed(self, raw_calls: Any) -> None:
+        if not isinstance(raw_calls, list):
+            return
+        for pos, item in enumerate(raw_calls):
+            if not isinstance(item, dict):
+                continue
+            raw_idx = item.get("index")
+            if isinstance(raw_idx, int) and raw_idx >= 0:
+                idx = raw_idx
+            elif item.get("id"):
+                # New tool call without an explicit index -> allocate next slot
+                idx = (max(self._slots) + 1) if self._slots else pos
+            elif self._last_index is not None:
+                # Continuation chunk missing both index and id -> append to last active slot
+                idx = self._last_index
+            else:
+                idx = pos
+
+            if idx not in self._slots:
+                self._slots[idx] = {"id": "", "name": "", "arguments": ""}
+                self._order.append(idx)
+            slot = self._slots[idx]
+            self._last_index = idx
+
+            if item.get("id"):
+                slot["id"] = str(item["id"])
+            fn = item.get("function")
+            if isinstance(fn, dict):
+                if fn.get("name"):
+                    # Some servers repeat full name; most stream it once. Only concatenate if empty
+                    # or if not already identical.
+                    chunk_name = str(fn["name"])
+                    if not slot["name"]:
+                        slot["name"] = chunk_name
+                    elif chunk_name != slot["name"]:
+                        slot["name"] += chunk_name
+                if fn.get("arguments") is not None:
+                    slot["arguments"] += str(fn["arguments"])
+
+    def build(self) -> list[ToolCallRequest]:
+        out: list[ToolCallRequest] = []
+        for seq, idx in enumerate(sorted(self._order), start=1):
+            slot = self._slots[idx]
+            if not slot["name"] and not slot["arguments"]:
+                continue
+            call_id = slot["id"] or f"call_{seq}"
+            out.append(
+                ToolCallRequest(
+                    id=call_id,
+                    name=slot["name"],
+                    raw_arguments=slot["arguments"] or "{}",
+                )
+            )
+        return out
+
+
+class OpenAIWire:
+    """Stateless streaming HTTP client for OpenAI Chat Completions compatible servers."""
+
+    def __init__(
+        self,
+        *,
+        netguard_config: NetGuardConfig | None = None,
+        resolver: Resolver | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._netguard_config = netguard_config or NetGuardConfig()
+        self._resolver = resolver
+        self._transport = transport
+
+    async def complete(
+        self,
+        provider: ProviderSpec,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        *,
+        timeout_s: float = 120.0,
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> WireResponse:
+        target_url = _completions_url(provider.base_url)
+        effective_cfg = NetGuardConfig(
+            denied_cidrs=self._netguard_config.denied_cidrs,
+            allow_local=self._netguard_config.allow_local or provider.local,
+        )
+        pinned = check_and_pin_url(target_url, effective_cfg, resolver=self._resolver)
+
+        endpoint_key = (provider.base_url.rstrip("/"), provider.model)
+        with _NO_STREAM_OPTIONS_LOCK:
+            use_stream_options = endpoint_key not in _NO_STREAM_OPTIONS
+
+        headers: dict[str, str] = {
+            "Host": pinned.host_header,
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            **provider.extra_headers,
+        }
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+
+        extensions: dict[str, Any] = {}
+        if pinned.sni_hostname:
+            extensions["sni_hostname"] = pinned.sni_hostname
+
+        async with httpx.AsyncClient(
+            transport=self._transport,
+            follow_redirects=False,
+            timeout=httpx.Timeout(connect=20.0, read=timeout_s, write=30.0, pool=10.0),
+        ) as client:
+            for attempt in range(2):
+                payload: dict[str, Any] = {
+                    "model": provider.model,
+                    "messages": messages,
+                    "stream": True,
+                }
+                if tools:
+                    payload["tools"] = tools
+                    payload["tool_choice"] = "auto"
+                if use_stream_options:
+                    payload["stream_options"] = {"include_usage": True}
+
+                body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                req = client.build_request(
+                    "POST",
+                    pinned.pinned_url,
+                    headers=headers,
+                    content=body_bytes,
+                    extensions=extensions,
+                )
+                async with client.stream(
+                    req.method,
+                    req.url,
+                    headers=req.headers,
+                    content=body_bytes,
+                    extensions=extensions,
+                ) as resp:
+                    if 300 <= resp.status_code < 400:
+                        raise AugurError(
+                            f"provider redirected ({resp.status_code}); redirects are disabled for API key safety"
+                        )
+                    if resp.status_code == 400 and use_stream_options and attempt == 0:
+                        err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                        if "stream_options" in err_body.lower() or "include_usage" in err_body.lower() or "unknown" in err_body.lower():
+                            with _NO_STREAM_OPTIONS_LOCK:
+                                _NO_STREAM_OPTIONS.add(endpoint_key)
+                            use_stream_options = False
+                            continue
+                        raise AugurError(f"provider HTTP 400: {err_body[:400]}")
+                    if resp.status_code >= 400:
+                        err_body = (await resp.aread()).decode("utf-8", errors="replace")
+                        raise AugurError(f"provider HTTP {resp.status_code}: {err_body[:400]}")
+
+                    return await self._consume_stream(
+                        resp,
+                        provider=provider,
+                        request_bytes=len(body_bytes),
+                        on_text_delta=on_text_delta,
+                    )
+
+        raise AugurError("provider request failed after stream_options retry")
+
+    async def _consume_stream(
+        self,
+        resp: httpx.Response,
+        *,
+        provider: ProviderSpec,
+        request_bytes: int,
+        on_text_delta: Callable[[str], None] | None,
+    ) -> WireResponse:
+        content_type = (resp.headers.get("content-type") or "").lower()
+        text_parts: list[str] = []
+        acc = _ToolCallAccumulator()
+        usage: TurnUsage | None = None
+        raw_usage: Any = None
+        finish_reason = ""
+        response_bytes = 0
+
+        # Non-streaming JSON fallback (some OpenAI-compat servers ignore `stream: true`)
+        if "application/json" in content_type:
+            raw = await resp.aread()
+            response_bytes = len(raw)
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            text = str(msg.get("content") or "")
+            if text and on_text_delta:
+                on_text_delta(text)
+            if isinstance(msg.get("tool_calls"), list):
+                acc.feed(msg["tool_calls"])
+            finish_reason = str(choice.get("finish_reason") or "")
+            raw_usage = data.get("usage")
+            usage = _parse_usage(raw_usage)
+            if usage is None:
+                usage = _estimate_usage(request_bytes, response_bytes)
+            cost_usd, cost_known = _extract_cost(raw_usage, provider)
+            return WireResponse(
+                text=text,
+                tool_calls=acc.build(),
+                usage=usage,
+                cost_usd=cost_usd,
+                cost_known=cost_known,
+                finish_reason=finish_reason,
+            )
+
+        async for line in resp.aiter_lines():
+            response_bytes += len(line.encode("utf-8", errors="replace")) + 1
+            stripped = line.strip()
+            if not stripped or stripped.startswith(":"):
+                continue
+            if not stripped.startswith("data:"):
+                continue
+            payload_str = stripped[5:].strip()
+            if payload_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload_str)
+            except ValueError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+
+            if chunk.get("usage") is not None:
+                parsed_u = _parse_usage(chunk["usage"])
+                if parsed_u is not None:
+                    usage = parsed_u
+                    raw_usage = chunk["usage"]
+
+            choices = chunk.get("choices")
+            if not isinstance(choices, list) or not choices:
+                continue
+            choice = choices[0]
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("finish_reason"):
+                finish_reason = str(choice["finish_reason"])
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                text_parts.append(piece)
+                if on_text_delta:
+                    on_text_delta(piece)
+            if "tool_calls" in delta and delta["tool_calls"]:
+                acc.feed(delta["tool_calls"])
+
+        if usage is None:
+            usage = _estimate_usage(request_bytes, response_bytes)
+        cost_usd, cost_known = _extract_cost(raw_usage, provider)
+        return WireResponse(
+            text="".join(text_parts),
+            tool_calls=acc.build(),
+            usage=usage,
+            cost_usd=cost_usd,
+            cost_known=cost_known,
+            finish_reason=finish_reason,
+        )

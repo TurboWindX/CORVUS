@@ -312,6 +312,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
               <div className="assistant-summary-title">
                 <strong>{crowRole.label ?? crowRole.provider}</strong>
                 <span className="badge kind">{crowRole.model || "default model"}</span>
+                <span className="badge kind" title="Execution runtime used for Murder of Crows workers">
+                  {crowRole.runtime === "augur_openai" || crowProviderEntry?.runtime === "augur_openai"
+                    ? "AUGUR · OpenAI wire"
+                    : "Claude CLI"}
+                </span>
                 <span className={`badge ${crowRole.ready ? "allow" : "ask"}`}>
                   {crowRole.ready ? "ready" : "setup needed"}
                 </span>
@@ -526,6 +531,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                         </div>
                         <div className="provider-card-meta">
                           <span className={`badge ${boundary.cls}`}>{boundary.label}</span>
+                          {p.runtime === "augur_openai" && <span className="badge kind">AUGUR</span>}
                           {p.has_token && <span className="muted">key {p.token_source === "env" ? "from env" : "saved"}</span>}
                           {p.name === "anthropic" && (
                             <span className="muted">{info.oauth_signed_in ? "OAuth signed in" : "OAuth sign-in needed"}</span>
@@ -545,6 +551,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           <div className="card-head">
             <h3>{selected.label}</h3>
             <span className={`badge ${boundaryBadge(selected).cls}`}>{boundaryBadge(selected).label}</span>
+            {selected.runtime === "augur_openai" && <span className="badge kind">AUGUR · Workers</span>}
             {selected.name === activeName && <span className="badge allow">Active</span>}
           </div>
           {selected.note && <p className="muted config-note">{selected.note}</p>}
@@ -787,26 +794,33 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           </div>
 
           <div className="config-actions">
-            <button
-              type="button"
-              className="send-btn"
-              disabled={!signedIn || saving || thirdPartyBlocked || (selected.needs_model && !modelDraft.trim())}
-              title={
-                !signedIn
-                  ? "Log in first (top right)"
-                  : thirdPartyBlocked
-                    ? "Enable third-party providers above first"
-                    : selected.needs_model && !modelDraft.trim()
-                      ? "Enter a model id first"
-                      : ""
-              }
-              onClick={() => void saveProvider(true)}
-            >
-              {saving ? "Saving…" : selected.name === activeName ? "Save & Update" : "Save & Activate"}
-            </button>
+            {selected.runtime !== "augur_openai" && (
+              <button
+                type="button"
+                className="send-btn"
+                disabled={!signedIn || saving || thirdPartyBlocked || (selected.needs_model && !modelDraft.trim())}
+                title={
+                  !signedIn
+                    ? "Log in first (top right)"
+                    : thirdPartyBlocked
+                      ? "Enable third-party providers above first"
+                      : selected.needs_model && !modelDraft.trim()
+                        ? "Enter a model id first"
+                        : ""
+                }
+                onClick={() => void saveProvider(true)}
+              >
+                {saving ? "Saving…" : selected.name === activeName ? "Save & Update" : "Save & Activate"}
+              </button>
+            )}
             {selected.name !== "anthropic" && (
-              <button type="button" className="ghost-btn" disabled={!signedIn || saving} onClick={() => void saveProvider(false)}>
-                Save only
+              <button
+                type="button"
+                className={selected.runtime === "augur_openai" ? "send-btn" : "ghost-btn"}
+                disabled={!signedIn || saving}
+                onClick={() => void saveProvider(false)}
+              >
+                {selected.runtime === "augur_openai" ? "Save for Murder workers" : "Save only"}
               </button>
             )}
             <button type="button" className="ghost-btn" disabled={!signedIn || testing} onClick={() => void runTest(selected.name)}>
