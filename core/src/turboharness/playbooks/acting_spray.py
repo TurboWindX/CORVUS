@@ -33,20 +33,32 @@ def _spray_ingest(engine, plan, step, valid_accounts) -> IngestResult:
     """The only place a spray result is handled. Each account that authenticated gets a depot
     credential: the candidate (the credential_id named on the plan) is now a working login for
     that account too. The candidate value is re-revealed from the depot and used only for the
-    depot writes; it never enters the IngestResult, which carries counts and names only."""
+    depot writes; it never enters the IngestResult, which carries counts and names only.
+
+    What a spray proves is recorded on each item: status `valid`, and that it worked on the host
+    that answered, over the protocol sprayed. Until it was, such items stayed `untested` with
+    nothing in `works_on`, so the directory saw no held account and a campaign did not count a
+    login it had won."""
     cid = step.acting["credential_id"]
     revealed = engine.depot.reveal([cid], f"spray-ingest:{plan.id}")[0]
     kind = revealed.get("kind", "")
     value = revealed.get("value", "")
     hash_type = revealed.get("hash_type", "") if kind == "hash" else ""
     realm = step.acting.get("domain", "")
-    found_on = plan.targets[0] if plan.targets else step.acting.get("domain_controller", "")
+    # the host that authenticated the accounts: the domain controller, else the plan's target
+    host = str(step.acting.get("domain_controller", "") or (plan.targets[0] if plan.targets else ""))
+    service = str(getattr(step.acting.get("protocol", "smb"), "value", None) or step.acting.get("protocol", "smb"))
 
     stored: list[str] = []
     for account in valid_accounts:
-        engine.depot.add_manual(
-            kind, value, account=account, realm=realm, hash_type=hash_type,
-            origin=f"spray:{plan.id}", tool="netexec", found_on=found_on,
+        engine.depot.add_records(
+            [{
+                "kind": kind, "value": value, "account": account, "realm": realm, "hash_type": hash_type,
+                "found_on": [host] if host else [],
+                "works_on": [{"asset": host, "service": service}] if host else [],
+                "valid": True,  # the spray itself showed that it works
+            }],
+            origin=f"spray:{plan.id}", tool="netexec", found_on=host,
         )
         stored.append(account)
 

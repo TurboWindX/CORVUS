@@ -127,6 +127,19 @@ class DepotError(ValueError):
         self.status = status
 
 
+# Where a password is a candidate rather than a login: read as text out of a file on a share
+# (read_files: a line that looks like `user = password`), or noticed in a step's output. The
+# pattern that found it cannot tell a real password from an example, a placeholder or a comment.
+# It is worth a spray; until something logs in with it, no route starts from it.
+TEXT_FIND_TOOLS = {"smbclient.py", "evidence"}
+
+
+def is_text_find(item: LootItem) -> bool:
+    """Whether everything known about an item comes from text that was read, not from a tool
+    that recovered the secret itself."""
+    return bool(item.sources) and all(source.tool in TEXT_FIND_TOOLS for source in item.sources)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -411,8 +424,11 @@ class Depot:
                 "imports": [i.model_dump(mode="json") for i in sorted(self.imports.values(), key=lambda i: i.at)][-20:],
             }
 
-    def reveal(self, ids: list[str], who: str) -> list[dict]:
-        """The secret values themselves. Every read is recorded, without the values."""
+    def reveal(self, ids: list[str], who: str, kinds: tuple[str, ...] | None = None) -> list[dict]:
+        """The secret values themselves. Every read is recorded, without the values.
+
+        kinds: when given, only items of these kinds may be read; anything else is refused and
+        nothing is read (the narrow read a worker is given: a file's text, never a password)."""
         with self._lock:
             self._need_key()
             if not 1 <= len(ids) <= REVEAL_MAX:
@@ -422,6 +438,8 @@ class Depot:
                 item = self.items.get(loot_id)
                 if item is None:
                     raise DepotError(f"unknown loot item: {loot_id}", status=404)
+                if kinds is not None and item.kind.value not in kinds:
+                    raise DepotError(f"item {loot_id} is a {item.kind.value}, not one of: {', '.join(kinds)}", status=403)
                 out.append({**self.view(item), **self._open(item)})
             self.evidence.append("loot_read", {"items": ids}, operator=who)
             return out
@@ -497,6 +515,7 @@ class Depot:
         found_on: str = "",
         note: str = "",
         operator: str = "runner",
+        with_ids: bool = False,
     ) -> dict:
         """Store what a tool recovered in a job, parsed where the tool ran: each entry is a
         loot_parsers.Parsed as a dict. It is the path an import takes -- the kind, the hash type,
@@ -507,12 +526,14 @@ class Depot:
             self._need_key()
             now, added, merged, accounts = _now(), 0, 0, []
             source = LootSource(origin=origin, tool=tool, at=now, by=operator)
+            ids: list[str] = []
             for record in records:
                 parsed = Parsed(**{key: value for key, value in record.items()
                                   if key in Parsed.__dataclass_fields__})
                 if found_on.strip() and not parsed.found_on and not parsed.works_on:
                     parsed.found_on = [found_on.strip()]
                 item, created = self._add(parsed, source)
+                ids.append(item.id)
                 if note.strip():
                     item.note = (item.note + "\n" + note.strip()).strip()[:4000]
                 added, merged = added + created, merged + (not created)
@@ -523,8 +544,11 @@ class Depot:
                 {"records": len(records), "added": added, "merged": merged, "origin": origin},
                 operator=operator,
             )
-            return {"records": len(records), "added": added, "merged": merged,
-                    "accounts": sorted({name for name in accounts if name})}
+            out = {"records": len(records), "added": added, "merged": merged,
+                   "accounts": sorted({name for name in accounts if name})}
+            if with_ids:
+                out["ids"] = ids  # one per record, in the order given: to name the item from a plan
+            return out
 
     def add_manual(
         self,

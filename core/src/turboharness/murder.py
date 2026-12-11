@@ -19,6 +19,7 @@ import threading
 import uuid
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from typing import ClassVar
 from datetime import datetime, timezone
 from typing import Any
 
@@ -71,9 +72,19 @@ class CrowLease:
     addresses: tuple[str, ...]
     tools: frozenset[str]
     created_at: str
+    # Whether the worker role runs on the engagement's own, verified local model. Only then may
+    # this crow read the text of a share (snaffle_triage_read): on any other model that text
+    # would leave the engagement, so the crow works from metadata alone.
+    local_verified: bool = False
+
+    # Tools no crow is ever given, whatever a task says, with the reason: {name: reason}. Filled
+    # in by the module that keeps the list (workers.CROW_NEVER), so that this door knows it too.
+    never_tools: ClassVar[dict[str, str]] = {}
 
     def allows_tool(self, tool_name: str) -> bool:
-        if not tool_name or tool_name.startswith("murder_") or tool_name in ("pivot_propose", "pivot_stop"):
+        if not tool_name or tool_name.startswith("murder_") or tool_name in NEVER_BUILT_IN:
+            return False
+        if tool_name in CrowLease.never_tools:
             return False
         if not self.tools:
             return True
@@ -111,6 +122,11 @@ class CrowLease:
         return None
 
 
+# Refused by the lease itself, whoever fills never_tools: a worker starts no murder of its own and
+# moves no network boundary.
+NEVER_BUILT_IN = ("murder_", "pivot_propose", "pivot_stop")
+
+
 _CURRENT_CROW: ContextVar[CrowLease | None] = ContextVar("corvus_current_crow", default=None)
 
 
@@ -141,8 +157,14 @@ class CrowTokenRegistry:
         valid_tools: set[str],
         *,
         murder_id: str = "",
+        local_verified: bool = False,
+        never: dict[str, str] | None = None,
     ) -> tuple[str, dict[str, str], dict[str, str], list[CrowLease]]:
-        """Validate tasks and mint (murder_id, crow_ids, tokens, leases) before dispatching."""
+        """Validate tasks and mint (murder_id, crow_ids, tokens, leases) before dispatching.
+
+        never: the tools no crow is ever given ({name: reason}, workers.CROW_NEVER). A task that
+        names one is refused here, before any token exists: the assistant service refuses it too,
+        but a lease minted for it would already be a token that could call the tool."""
         if not tasks or len(tasks) > 32:
             raise MurderError("tasks must contain between 1 and 32 crow tasks")
         mid = (murder_id or "").strip() or f"murder-{uuid.uuid4().hex[:8]}"
@@ -183,6 +205,8 @@ class CrowTokenRegistry:
                     continue
                 if tname.startswith("murder_"):
                     raise MurderError(f"task {name!r} cannot grant recursive tool {tname!r}")
+                if never and tname in never:
+                    raise MurderError(f"task {name!r}: a crow is never given {tname!r}: {never[tname]}")
                 if tname not in valid_tools:
                     raise MurderError(f"task {name!r} references unknown MCP tool {tname!r}")
                 norm_tools.append(tname)
@@ -199,6 +223,7 @@ class CrowTokenRegistry:
                 addresses=tuple(norm_addrs),
                 tools=frozenset(norm_tools),
                 created_at=now,
+                local_verified=bool(local_verified),
             )
             crow_ids[name] = cid
             tokens[name] = tok

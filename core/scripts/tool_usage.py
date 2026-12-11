@@ -44,7 +44,7 @@ CERTIPY_SUBCOMMANDS = ["find", "req", "auth", "account", "ca", "template", "forg
 REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "ticketer.py", "raiseChild.py",
             "findDelegation.py", "rbcd.py", "getST.py", "getTGT.py", "dacledit.py", "owneredit.py",
             "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py",
-            "Responder.py"]
+            "Responder.py", "pysnaffler"]
 # argparse renders an option as "-x" or "--long", in the usage line and in the option list.
 OPTION = re.compile(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?![\w-])")
 # `nxc <proto> -L` prints each module as "[*] name   description" under category headings
@@ -118,7 +118,9 @@ def main() -> int:
                        ("nmap", ["nmap", "--help"]), ("hashcat", ["hashcat", "--help"]),
                        # Responder: optparse answers --help and exits before it reads its configuration
                        # or touches its directory, so asking it here writes nothing under /opt/responder
-                       ("Responder.py", ["/opt/responder-venv/bin/python", "/opt/responder/Responder.py", "--help"])):
+                       ("Responder.py", ["/opt/responder-venv/bin/python", "/opt/responder/Responder.py", "--help"]),
+                       # pysnaffler, in its own venv: argparse prints the help and exits 0
+                       ("pysnaffler", ["/opt/pysnaffler/bin/pysnaffler", "--help"])):
         # hashcat ends its --help with the status -1, like everything it does; the help is on the
         # standard output either way.
         code, text = run(argv)
@@ -130,6 +132,9 @@ def main() -> int:
                      "import re, pathlib; print(re.search(r\"__version__ = 'Responder ([^']+)'\", "
                      "pathlib.Path('/opt/responder/settings.py').read_text()).group(1))"])
     found["responder"] = out.strip().splitlines()[-1] if code == 0 else "unreadable"
+    # pysnaffler sits in its own venv (core/Dockerfile): its version is read there
+    code, out = run(["/opt/pysnaffler/bin/python", "-c", "import importlib.metadata; print(importlib.metadata.version('pysnaffler'))"])
+    found["pysnaffler"] = out.strip().splitlines()[-1] if code == 0 else "unreadable"
     manifest = {"versions": found, "commands": commands, "module_options": module_options}
     print(json.dumps(manifest, indent=1, sort_keys=True))
     unreadable = [c for c in REQUIRED if not commands.get(c, {}).get("ok")]

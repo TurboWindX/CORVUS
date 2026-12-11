@@ -375,6 +375,15 @@ def test_api_and_assistant_surface(settings, runner):
         listed = call(c, session, "loot_list", {"kind": "password", "search": "svc_sql"})
         assert listed["summary"]["total"] > 15 and "value" not in listed["items"][0]
         assert listed["items"][0]["account"].startswith("<<data:") and listed["items"][0]["loot_id"] == loot_id
+        # a long list is read in pages: each call says where the next page starts (None: this was the last)
+        page = call(c, session, "loot_list", {"limit": 5})
+        assert len(page["items"]) == 5 and page["offset"] == 0 and page["next_offset"] == 5
+        seen = {i["loot_id"] for i in page["items"]}
+        while page["next_offset"] is not None:
+            page = call(c, session, "loot_list", {"limit": 5, "offset": page["next_offset"]})
+            assert not seen & {i["loot_id"] for i in page["items"]}  # no item twice
+            seen |= {i["loot_id"] for i in page["items"]}
+        assert len(seen) == page["matching"] > 15 and page["next_offset"] is None
         got = call(c, session, "loot_get", {"loot_ids": [loot_id]})["items"][0]
         assert "Sup3r:Secret!" in got["value"] and got["value"].startswith("<<data:")
         assert call(c, session, "loot_get", {"loot_ids": ["loot-nope"]})["error"].startswith("unknown loot item")

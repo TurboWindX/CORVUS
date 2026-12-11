@@ -97,6 +97,7 @@ class FakeRunner:
         self.cracks: list = []
         self.resolves: list = []
         self.filereads: list = []
+        self.snaffles: list = []
         self.crack_seen: list = []     # every state handed to a crack plan's live hook, in order
         self.crack_finds = True        # False: the wordlist runs out with nothing found
         self.relay_specs: dict = {}   # runner_sid -> the RelayStartSpec it was started with
@@ -482,6 +483,25 @@ class FakeRunner:
     # credential in each file whose path says it is a script or a list (the real parser reads the
     # text: tests/test_fileread.py gives it the real files).
     FAKE_READ_PASSWORD = "Read-From-Share-5566"
+
+    # -- snaffle: the fake answers like a run that classified two files on each host asked
+    async def run_snaffle(self, request) -> dict:
+        self.snaffles.append(request)
+        hits, records = [], []
+        for host in request.hosts:
+            for triage, rule, share, path, context in (
+                ("Red", "PasswordInScript", "SYSVOL", "scripts\\reset.ps1", '$pass = "Sn@ffled-Pass-99"'),
+                ("Black", "KeePassFile", "Users", "admin\\vault.kdbx", ""),
+            ):
+                unc = f"\\\\{host}\\{share}\\{path}"
+                hits.append({"host": host, "share": share, "path": path, "triage": triage, "rule": rule, "size": "120",
+                             "last_write": "2025-01-01T00:00:00", "manual_pull": not context})
+                records.append({"kind": "file" if context else "share", "value": context, "label": unc, "found_on": [host],
+                                "tags": [f"triage:{triage.lower()}", "snaffle"], "meta": {"triage": triage, "rule": rule},
+                                "valid": False})
+        return {"hosts": list(request.hosts), "hits": hits, "records": records,
+                "counts": {"Red": len(request.hosts), "Black": len(request.hosts)}, "total": len(hits),
+                "eligible": len(hits), "truncated": False, "stats": "Total files downloaded: 1 Totaling 1 KB"}
 
     async def run_fileread(self, request) -> dict:
         self.filereads.append(request)

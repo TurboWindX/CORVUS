@@ -47,6 +47,40 @@ def test_a_held_credential_reaches_domain_admin_through_a_session(settings, runn
     assert best["steps"][0]["to_supply"][0].startswith("host:") and best["automated"] is True
 
 
+def test_a_password_only_read_out_of_a_file_is_a_candidate_not_a_login(settings, runner):
+    """A line like `pwd = Summer2026!` in a script on a share is worth a spray. It is not a login:
+    until something authenticated with it, no attack path starts from it and no held account shows."""
+    h = loaded(settings, runner)
+    h.loot.add_records(
+        [{"kind": "password", "value": "Summer2026!", "account": "alice", "realm": "CORP",
+          "found_on": ["10.0.0.5"], "meta": {"how": "key = value"}}],
+        origin="read_files:p1", tool="smbclient.py", found_on="10.0.0.5",
+    )
+    (read,) = [i for i in h.loot.items.values() if i.account == "alice"]
+    assert read.status.value == "untested"
+    assert h.directory.held(h.loot.items.values()) == {}
+    assert h.directory.candidates(h.loot.items.values()) == {sid(1104): [read.id]}
+    assert h.escalation_paths()["paths"] == [] and "No usable credential" in h.escalation_paths()["reason"]
+    summary = h.directory_summary()
+    assert summary["held_accounts"] == []
+    assert [(c["name"], c["loot"]) for c in summary["candidate_accounts"]] == [("ALICE@CORP.LOCAL", [read.id])]
+
+    # a password the harness recovered itself, or the operator brought, is a login as before
+    h.loot.add_manual("password", "Sup3r:Secret!", account="bob", realm="CORP")
+    assert set(h.directory.held(h.loot.items.values())) == {sid(1105)}
+
+    # ... and the candidate becomes one the moment a spray shows that it works
+    h.loot.add_records(
+        [{"kind": "password", "value": "Summer2026!", "account": "alice", "realm": "CORP",
+          "found_on": ["10.0.0.5"], "works_on": [{"asset": "10.0.0.5", "service": "smb"}], "valid": True}],
+        origin="spray:p2", tool="netexec", found_on="10.0.0.5",
+    )
+    assert set(h.directory.held(h.loot.items.values())) == {sid(1104), sid(1105)}
+    assert h.directory.candidates(h.loot.items.values()) == {}
+    (alice,) = [p for p in h.escalation_paths()["paths"] if p["from"] == "ALICE@CORP.LOCAL"]
+    assert [s["type"] for s in alice["steps"]] == ["admin_to", "session"]
+
+
 def test_rights_are_read_from_the_collection(tmp_path):
     """The ACL method's output, as bloodhound-ce-python writes it: an Aces list on every object
     (PrincipalSID, PrincipalType, RightName, IsInherited), the same names as enumeration/acls.py."""

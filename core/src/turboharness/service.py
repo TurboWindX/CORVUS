@@ -589,6 +589,12 @@ class Harness:
             }
             for sid, ids in sorted(held.items(), key=lambda kv: ad.name(kv[0]))
         ]
+        # passwords read out of share files or output for accounts nothing can log in as yet:
+        # candidates for a spray, kept apart from the held accounts above
+        summary["candidate_accounts"] = [
+            {"name": ad.name(sid), "sid": sid, "loot": ids}
+            for sid, ids in sorted(ad.candidates(self.loot.items.values()).items(), key=lambda kv: ad.name(kv[0]))
+        ][:200]
         # certificates the depot holds for accounts nothing can log in as yet: one cert_auth each
         with_login = {item.account.strip().lower() for item in self.loot.items.values()
                       if ad.held([item])}

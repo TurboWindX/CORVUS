@@ -159,6 +159,10 @@ def test_spray_is_intrusive_stores_validated_accounts(settings, runner):
     items = [i for i in c.harness.loot.items.values() if i.account.lower() == "svc_web"]
     assert len(items) == 1 and items[0].kind.value == "password"
     assert c.harness.loot.reveal([items[0].id], "test")[0]["value"] == "Spr@y-Candidate!"
+    # what the spray proved is on the item: it is a working login, and it worked on the DC over SMB.
+    # (Before it was, the item stayed "untested" with no works_on: no held account, no login counted.)
+    assert items[0].status.value == "valid"
+    assert [(w.asset, w.service) for w in items[0].works_on] == [("10.213.77.10", "smb")]
 
 
 def test_spray_never_writes_the_candidate_to_evidence(settings, runner):

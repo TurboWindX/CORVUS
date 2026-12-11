@@ -55,6 +55,7 @@ from ..playbooks.acting_zerologon import create_zerologon
 from ..playbooks.acting_secretsdump import create_secretsdump
 from ..playbooks.acting_crack import create_crack
 from ..playbooks.acting_fileread import create_read_files
+from ..playbooks.acting_snaffle import create_snaffle
 from ..playbooks.acting_resolve import create_resolve
 from ..playbooks import pivot_session, relay_session
 from ..playbooks.engine import PlaybookError
@@ -573,6 +574,14 @@ class ReadFilesBody(BaseModel):
     files: list[ShareFileBody] | None = None  # left out: what the spider found on the host that is worth reading
     dc_ip: str | None = None
     hostname: str | None = None
+
+
+class SnaffleBody(BaseModel):
+    hosts: list[str]              # the hosts whose shares are classified (addresses): the policy targets
+    username: str
+    credential_id: str            # a depot login that can read the shares: a password or an NT hash
+    domain: str | None = None
+    min_triage: str = "yellow"    # the lowest triage kept: black | red | yellow | green
 
 
 class ResolveBody(BaseModel):
@@ -1632,6 +1641,20 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 for row in (depot(harness.loot.summary).get("hashes") or [])
             },
         }
+
+    @app.post("/api/snaffle")
+    async def new_snaffle(body: SnaffleBody, who: str = Depends(operator)) -> dict:
+        """Propose a run of Snaffler's classifiers over the shares of the hosts (auth_traverse,
+        read-only). The hits' metadata lands on the plan; the text around each match goes to the
+        depot, sealed. The login credential stays in the depot."""
+        try:
+            created = create_snaffle(
+                harness.playbooks, body.hosts, body.username, body.credential_id,
+                domain=body.domain, min_triage=body.min_triage, requested_by=who,
+            )
+        except (PlaybookError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return created.model_dump(mode="json")
 
     @app.post("/api/spider")
     async def new_spider(body: SpiderBody, who: str = Depends(operator)) -> dict:

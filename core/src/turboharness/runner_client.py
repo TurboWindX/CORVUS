@@ -12,6 +12,7 @@ import httpx
 
 from .tools.cracker import CrackRequest
 from .tools.fileread import FileReadRequest
+from .tools.snaffle import SnaffleRequest
 from .tools.nmap import NmapRequest
 from .tools.certipy import CertipyAdWriteRequest, CertipyFindRequest, CertipyReqRequest
 from .tools.kerberoast import KerberoastRequest
@@ -114,6 +115,8 @@ class Runner(Protocol):
     async def run_crack(self, request: CrackRequest,
                         live: Callable[[dict], None] | None = None) -> dict: ...
     async def run_resolve(self, request: ResolveRequest) -> dict: ...
+    async def run_snaffle(self, request: SnaffleRequest) -> dict: ...
+
     async def run_fileread(self, request: FileReadRequest) -> dict: ...
 
     async def relay_start(self, request: RelayStartSpec) -> dict: ...
@@ -471,6 +474,11 @@ class HttpRunner:
         """Post a resolution job: the names asked of the nameserver, the addresses back. Nothing in
         it is a secret."""
         return await self._job("/resolve", request.model_dump(mode="json"), "resolve", "resolve")
+
+    async def run_snaffle(self, request: SnaffleRequest) -> dict:
+        """Post a job that runs Snaffler's classifiers over the shares of the hosts. Returns the
+        hits (metadata) and the records for the depot: the text around each match, sealed there."""
+        return await self._job("/snaffle", request.model_dump(mode="json"), "snaffle", "snaffle")
 
     async def run_fileread(self, request: FileReadRequest) -> dict:
         """Post a job that reads chosen files off a host's shares. Returns what the job found: the

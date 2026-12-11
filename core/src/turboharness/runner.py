@@ -19,6 +19,7 @@ import signal
 import tempfile
 import time
 import uuid
+from urllib.parse import quote
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,7 +35,7 @@ from .settings import Settings
 from .tools import (
     addcomputer, adaccount, certipy, certlogin, dnsrecords, esc5, gettgt, gpoabuse, cracker, dacl, dcsync, delegation, dpapi, fileread, gpp, kerberoast, ldap_enum, lsass, nmap,
     mssql, netexec, nxc_reads, tickets,
-    nopac, relay, remote_exec, resolver, responder, secretsdump, sharphound, shadowcred, spider, spray,
+    nopac, relay, remote_exec, resolver, responder, secretsdump, sharphound, shadowcred, snaffle, spider, spray,
     ticketer, trust_abuse,
     zerologon,
 )
@@ -1287,6 +1288,61 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             _shred(workdir)
             job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+    async def run_snaffle(job: dict, workdir: Path, req: snaffle.SnaffleRequest, lock: dict) -> None:
+        """Run Snaffler's classifiers over the shares of the hosts, and split what it wrote in
+        two, HERE, in the job: the hit's metadata (host, share, path, triage, rule, size) for the
+        plan and the log, and the text around a match for the depot, sealed. Nothing is written to
+        the hosts. What the tool downloaded to look at is deleted by the tool or dies with the
+        workspace; only the records above leave the job."""
+        result = job["snaffle"]
+        try:
+            out_dir, base = workdir / "out", workdir / "dl"
+            out = await _exec(job, snaffle.build_argv(req, out_dir=str(out_dir), base=str(base)), workdir=workdir)
+            if out is None:
+                return
+            lines, errors = snaffle.read_results(out_dir)
+            found = snaffle.collect(lines, hosts={host.lower() for host in req.hosts},
+                                   min_triage=req.min_triage, max_hits=req.max_hits)
+            result.update(hits=found["hits"], records=found["records"], counts=found["counts"],
+                          total=found["total"], eligible=found["eligible"], truncated=found["truncated"])
+            result["stats"] = (out or "").strip().splitlines()[-1][:200] if (out or "").strip() else ""
+            if job["returncode"] not in (0, None) and not lines:
+                # the tool died and said why in its error output; the URL carries the login
+                job["stderr"] = _star(job.get("stderr", ""), _logins(req))
+                job.update(status="failed", snaffle={}, stderr=job.get("stderr") or "pysnaffler did not run")
+                return
+            if not lines and errors:
+                # it ran and wrote no result: a login that was refused says so in the error file
+                why = snaffle._clean("; ".join(errors)[:300], 300)
+                job.update(status="failed", snaffle={}, stderr=_star(why, _logins(req)) or "pysnaffler found nothing and said nothing")
+                return
+            if job["status"] != "cancelled":
+                job["status"] = "done"
+            after = await gate()
+            if job["status"] == "done" and (broke := _egress_broke(lock, after)):
+                job.update(status="failed", snaffle={}, stderr=broke + "Result discarded; run it again.")
+        except Exception as exc:
+            job.update(status="failed", stderr=job.get("stderr") or f"snaffle failed: {exc}")
+        finally:
+            procs.pop(job["id"], None)
+            _shred(workdir)
+            job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def _logins(req: snaffle.SnaffleRequest) -> set[str]:
+        """Every way the login may be spelled in what the tool prints: as it is, in any letter
+        case, and percent-encoded as the connection string carries it."""
+        forms = set()
+        for value in (req.password, req.nt_hash):
+            if value:
+                forms |= {value, value.lower(), value.upper(), quote(value, safe=""), quote(value.lower(), safe="")}
+        return forms
+
+    def _star(text: str, secrets: set[str]) -> str:
+        for secret in secrets:
+            if secret:
+                text = text.replace(secret, snaffle.STARS)
+        return text
+
     async def run_secretsdump(job: dict, workdir: Path, req: secretsdump.SecretsDumpRequest,
                               lock: dict) -> None:
         """Dump the SAM and LSA secrets of a host. Authenticated with a login that is administrator
@@ -2317,6 +2373,10 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             targets.append(_address(req.dc_ip, "read_files with a Kerberos login needs the domain controller"))
         return targets
 
+    def _snaffle_targets(req: snaffle.SnaffleRequest) -> list[str]:
+        """Only the hosts: the tool talks to their SMB and to nothing else."""
+        return [_address(host, "snaffle needs the hosts") for host in req.hosts]
+
     def _secretsdump_targets(req: secretsdump.SecretsDumpRequest) -> list[str]:
         """The host, and for a Kerberos login the domain controller too: the job talks to the KDC."""
         targets = [_address(req.host, "secretsdump needs the host")]
@@ -2661,6 +2721,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                       initial={"host": request.host, "files": [], "records": [], "counts": {}, "credentials": 0,
                                "guest": False},
                       ticket=request.ccache_b64)
+
+    @app.post("/snaffle")
+    async def create_snaffle(request: snaffle.SnaffleRequest) -> dict:
+        # An authenticated read (auth_traverse): the scope policy must allow it outright.
+        egress = await _gate(_snaffle_targets(request), snaffle.ACTION_CLASS, read=True)
+        return _start("snaffle", snaffle.render_command(request),
+                      lambda job, wd: run_snaffle(job, wd, request, egress),
+                      initial={"hosts": request.hosts, "hits": [], "counts": {}, "total": 0, "eligible": 0,
+                               "truncated": False, "stats": ""})
 
     @app.post("/secretsdump")
     async def create_secretsdump(request: secretsdump.SecretsDumpRequest) -> dict:

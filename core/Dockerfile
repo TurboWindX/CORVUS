@@ -295,6 +295,23 @@ RUN mkdir -p /tmp/ligolo-extract \
     && rm -rf /tmp/ligolo-extract /tmp/ligolo-proxy.tar.gz \
     && /usr/local/bin/ligolo-proxy -version
 
+# pysnaffler (skelsec/pysnaffler): Snaffler's share and file enumeration and its classifiers, in
+# Python (tools/snaffle.py, playbooks/acting_snaffle.py). PyPI holds only 0.0.1 (2023); the archive
+# of one commit is installed here, by digest, into a venv of its own, with its direct dependencies
+# pinned to what that commit was tried with on Python 3.13. The build-time checks import its
+# modules and print its help from another directory: nothing is run against anything.
+# The upstream repository carries no licence file: see the credits in the README before this is
+# distributed with the image.
+RUN python3 -m venv /opt/pysnaffler \
+    && /opt/pysnaffler/bin/pip install --no-cache-dir aiosmb==0.4.14 anfs==0.1.0 asyauth==0.0.26 asysocks==0.2.19 minikerberos==0.4.13 winacl==0.1.9 toml==0.10.2
+ADD --checksum=sha256:5a8d86ed603ebef7eb3ae7fdbacee84ea694a37a9424fdeccf47e0601ecf125f \
+    https://codeload.github.com/skelsec/pysnaffler/tar.gz/05703581672670732d89023055b5d22366f6094d /tmp/pysnaffler.tar.gz
+RUN /opt/pysnaffler/bin/pip install --no-cache-dir --no-deps /tmp/pysnaffler.tar.gz \
+    && rm /tmp/pysnaffler.tar.gz \
+    && cd /tmp \
+    && /opt/pysnaffler/bin/python -c "import pysnaffler.ruleset, pysnaffler.scanner, aiosmb, asyauth, anfs" \
+    && /opt/pysnaffler/bin/pysnaffler --help >/dev/null
+
 # Runner: the only image that carries tools and sits on a target network. The egress gate is built
 # from this same target (compose.yaml).
 FROM tools AS runner

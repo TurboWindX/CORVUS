@@ -114,6 +114,13 @@ READ = (
     "account (spray reads the lockout policy first). A candidate with no account is a lead for the operator: "
     "name it, and do not try it on accounts you guessed. "
 )
+SNAFFLED = (
+    "snaffle kept {kept} hit{s} from the shares of {hosts} ({black} black, {red} red){cut}. They are in the depot "
+    "as file items: loot_list with kind=file, Black and Red first. Triage them per host -- with read-only "
+    "workers when the worker role is the engagement's local model (procedure snaffle-triage), otherwise by "
+    "reading loot_list's metadata yourself -- into real leads, false positives and files for the operator to "
+    "pull by hand. Only a lead that names an account and a password is worth a spray, with that one account. "
+)
 KNOWN_USERS = (
     "The domain controller knows {known} of the {asked} names it was asked about; they are on the plan "
     "(known_users). Where no anonymous listing works, this is the user list: propose spray for those "
@@ -216,6 +223,13 @@ def _is_scan(plan) -> bool:
     return plan.playbook in SCANS or plan.kind in SCANS
 TERMINAL = (PlanStatus.done, PlanStatus.failed)
 MAX_PER_HOUR = 20
+
+
+def _kept_hits(result: dict) -> int:
+    try:
+        return int(result.get("hits") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 class Proposer:
@@ -429,6 +443,17 @@ class Proposer:
                     sentences.append(
                         "Nothing that opens an account was in the files it read: say so. Name what else the spider "
                         "found that is text, and do not read the same files again. ")
+            elif plan.kind == "snaffle":
+                def _count(key: str) -> int:
+                    try:
+                        return int((result.get("counts") or {}).get(key) or 0)
+                    except (AttributeError, TypeError, ValueError):
+                        return 0
+                kept = _kept_hits(result)
+                cut = f"; {int(result.get('eligible') or 0) - kept} more were cut off (run it per host, or with min_triage=red)" if result.get("truncated") else ""
+                sentences.append(SNAFFLED.format(
+                    kept=kept, s="" if kept == 1 else "s", hosts=", ".join(result.get("hosts") or []),
+                    black=_count("Black"), red=_count("Red"), cut=cut))
             elif plan.kind == "dns_records":
                 if result.get("count"):
                     sentences.append(

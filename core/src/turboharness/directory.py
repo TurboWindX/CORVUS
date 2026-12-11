@@ -31,6 +31,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .depot import is_text_find
 from .evidence.log import EvidenceLog
 
 MAX_ARCHIVE = 512 * 1024 * 1024  # bytes of zip accepted
@@ -488,21 +489,39 @@ class Directory:
     def held(self, items) -> dict[str, list[str]]:
         """Directory accounts the depot holds a usable secret for: {sid: [loot ids]}.
 
-        Usable means a password, key, ticket or certificate, an NT hash, or a
-        hash that was cracked. A Kerberos or NetNTLM hash that is not cracked
-        does not let anyone log in, so it does not count.
+        Usable means a password that is known to work, a key, a ticket, an NT hash, or a
+        hash that was cracked. A Kerberos or NetNTLM hash that is not cracked does not let
+        anyone log in, so it does not count. Neither does a password that was only READ
+        somewhere: one picked out of a share file or a line of output is a candidate (see
+        candidates()), not a login, until a spray or a login shows that it works.
         """
-        out: dict[str, list[str]] = defaultdict(list)
+        return {sid: opens for sid, (opens, _) in self._by_account(items).items() if opens}
+
+    def candidates(self, items) -> dict[str, list[str]]:
+        """Directory accounts the depot holds only a candidate password for: {sid: [loot ids]}.
+
+        Passwords read as text (depot.is_text_find) that nothing has logged in with yet. They
+        are what a spray is for; they are kept apart from held() so that a false positive in a
+        share file does not become the first step of an attack path."""
+        return {sid: found for sid, (_, found) in self._by_account(items).items() if found}
+
+    def _by_account(self, items) -> dict[str, tuple[list[str], list[str]]]:
+        """{sid: ([loot ids that open the account], [candidate password ids])}."""
+        out: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
         for item in items:
             status = getattr(item.status, "value", item.status)
             kind = getattr(item.kind, "value", item.kind)
             if not item.account or status in ("invalid", "expired", "locked_out"):
                 continue
-            if not (kind in USABLE_SECRETS or (kind == "hash" and (item.hash_type == "nt" or item.cracked_as))):
+            if kind == "password" and status != "valid" and is_text_find(item):
+                candidate = True
+            elif kind in USABLE_SECRETS or (kind == "hash" and (item.hash_type == "nt" or item.cracked_as)):
+                candidate = False
+            else:
                 continue
             sid = self._account(item.account, item.realm)
             if sid:
-                out[sid].append(item.id)
+                out[sid][1 if candidate else 0].append(item.id)
         return dict(out)
 
     def _account(self, account: str, realm: str) -> str | None:
