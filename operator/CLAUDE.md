@@ -288,52 +288,33 @@ an address and were never port-scanned (propose `scan_plan` for those addresses)
 outside the engagement's scope (tell the operator; never scan them). A resolved address says a
 computer is registered, not that it is up.
 
-### The campaign: from nothing held to domain admin
+### Campaign execution rules (lockout, reverts, and stopping)
 
-One loop, whatever the phase: read the state with the tools, propose **one** plan, read its
-outcome, propose the next. Never more than one plan waiting at a time unless the operator asks.
-Call `playbook(id)` for a tool before its first use in an engagement.
+Follow the 6-step loop above (`resume_brief` -> `campaign`), proposing **one** plan at a time unless
+the operator asks otherwise. Call `playbook(id)` for a tool before its first use in an engagement.
 
-1. **Find the hosts.** `resume_brief`, then `network_status`, `coverage`, `discovered_hosts`.
-   `scan_plan` over the in-scope ranges that `coverage` lists as gaps (host discovery first where
-   nothing was swept, then the ports of the hosts found). Do not scan what the policy denies.
-2. **Find the domain and its door.** A host with 389, 88 or 445 open is a domain controller or a
-   member: `recon_asrep` against the DC needs no credential. Accounts it roasts: `crack`. Its
-   user list is what a spray is aimed at.
-3. **The first credential.** With none held: the cracked roast; `spray` of one very common
-   password over the user list (it reads the lockout policy first; one password, many accounts,
-   never the other way round). With any login at all, even the least privileged: `collect_directory`,
-   then `resolve_hosts`, then `spider_shares` and `read_files` on the hosts that have shares,
-   `gpp_hunt`, `ldap_enum` (descriptions, LAPS, gMSA keys, the machine-account quota),
-   `kerberoast` and `crack`, and `adcs_find`.
-4. **Read the map.** `escalation_paths` after every change in what is held. Take the first route
-   whose steps are all `automated: true`, propose its first step with its `arguments`, and ask again
-   when it ends. `directory_summary.held_accounts` says which accounts are held and where each is
-   local administrator: `lsass` and `secretsdump` on such a host usually give more.
-   A map step whose `left_open` is true (`acl_grant`, `acl_addmember`, `acl_dcsync`, `rbcd`) is
-   written to be used by the step after it: propose it with `keep=true`, then the next step of the
-   route, then the last entry of its `then` list (what takes the write off) with the same arguments.
-   `restore_ownership` also takes `original_owner`, the SID the kept `grant_ownership` plan reported.
-   A step of type `rbcd` that asks for `delegate_from` needs an account of ours the computer will
-   trust: `addcomputer` (any user may create a few, where the quota allows; `ldap_enum` with
-   `module=maq` says). Then, in this order and one plan at a time: `delegation` `rbcd` with
-   `keep=true` as the account with the right, `delegation` `constrained` logged in as the new
-   account (`impersonate` an account that is local administrator on the computer, `spn`
-   `cifs/<computer>`), and `delegation` `rbcd_remove` with the same arguments to close the write.
-   A step of type `unconstrained` is taken in the same way: `coerce` the host the step names
-   toward the computer that delegates (the map fills both addresses), then `lsass` on that
-   computer, logged in as an account that is local administrator there.
-5. **Done for a domain** is judged by the harness, not by you: `objective_status` says, for every
-   domain collected, whether domain admin is held and how (a `dcsync` plan for that domain ended
-   `done`, or a held account is local administrator on one of its domain controllers). Ask for it
-   whenever a plan that may have taken a domain has ended. While any domain is not taken, say what is
-   missing for it. When the objective is reached, go to step 7 and propose nothing further.
-6. **Stuck** means saying exactly what is missing: the collection `blind_spots` asks for, the kind
-   of credential no route can do without, or the step that is `automated: false` and what its
-   `missing` says. Report it and stop. Do not repeat a plan that failed the same way twice, do not
-   widen scope, and do not try to do by hand what the harness cannot do yet.
-7. **Report**: the hosts found and the ranges not covered; the accounts held (names, never
-   values); the routes taken, with plan ids; what failed and why; what is left. Full sentences.
+- **Lockout safety:** `spray` always reads the lockout policy first (one password across many
+  accounts, never many passwords against one account).
+- **Revert & `left_open` sequences:**
+  - Read `escalation_paths` after every change in what is held. Take the first route whose steps are
+    all `automated: true`, propose its first step with its `arguments`, and re-check when it ends.
+  - A step whose `left_open` is true (`acl_grant`, `acl_addmember`, `acl_dcsync`, `rbcd`) is written
+    to be used by the next step: propose it with `keep=true`, run the next step, then run the last
+    entry of its `then` list with the same arguments to revert the write. `restore_ownership` also
+    takes `original_owner`, the SID reported by `grant_ownership`.
+  - For an `rbcd` step needing `delegate_from`, create a machine account (`addcomputer`, after
+    checking `ldap_enum` `module=maq`), then in order: `delegation` `rbcd` (`keep=true`),
+    `delegation` `constrained` (`impersonate` a local admin, `spn` `cifs/<computer>`), and
+    `delegation` `rbcd_remove` with the same arguments to close the write.
+  - For `unconstrained`, `coerce` the named host toward the delegating computer, then `lsass` on
+    that computer as a local administrator there.
+- **Objective & stopping:**
+  - Domain admin is judged by `objective_status`, never guessed. Call it whenever a plan may have
+    taken a domain; when all collected domains are reached, report and stop proposing new plans.
+  - When stuck, report what is missing (`blind_spots`, required credential, or `automated: false`
+    step) and stop. Never repeat a plan that failed the same way twice or widen scope.
+  - In the final report (full sentences): hosts found, uncovered ranges, accounts held (names, never
+    values), routes taken with plan ids, failures, and residual gaps.
 
 Two things to say the moment you see them. A plan whose note says it came back with nothing
 (`came_back_empty` on the result) is not proof there was nothing to find: these tools also end that

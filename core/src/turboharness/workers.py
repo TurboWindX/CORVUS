@@ -313,6 +313,24 @@ class CrowRun:
         }
 
 
+_TOOLS_SECTION_RE = re.compile(r"^##\s+Useful\s+tools\b", re.IGNORECASE | re.MULTILINE)
+
+
+def extract_workspace_rules(markdown: str) -> str:
+    """Keep only the governance/rules header of `operator/CLAUDE.md` for AUGUR crows.
+
+    A crow only sees its leased subset of tools via MCP schemas and does not run the full
+    Raven campaign loop, so sending the ~20 KB tool manual on every step wastes context.
+    """
+    text = (markdown or "").strip()
+    if not text:
+        return ""
+    match = _TOOLS_SECTION_RE.search(text)
+    if match is None:
+        return text
+    return text[: match.start()].rstrip()
+
+
 class Murder:
     """The murder: the crows of this assistant, their caps and their records."""
 
@@ -543,12 +561,14 @@ class Murder:
         return tuple(dict.fromkeys(denied))
 
     def _augur_system_prompt(self) -> str:
-        """Host-owned tight system prompt for AUGUR crows (operator workspace rules + CROW_RULES)."""
+        """Host-owned tight system prompt for AUGUR crows (governance rules only + CROW_RULES)."""
         parts: list[str] = []
         claude_md = self.brain.workspace / "CLAUDE.md"
         with contextlib.suppress(OSError):
             if claude_md.is_file():
-                parts.append(claude_md.read_text(encoding="utf-8").strip())
+                rules = extract_workspace_rules(claude_md.read_text(encoding="utf-8"))
+                if rules:
+                    parts.append(rules)
         parts.append(CROW_RULES.strip())
         return "\n\n".join(p for p in parts if p)
 

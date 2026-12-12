@@ -524,3 +524,27 @@ def test_crow_thinking_switch_persists_and_applies_to_local_augur_only(tmp_path)
         res2 = c.post("/murder/role", json={"provider": "custom_openai", "model": "qwen3:4b", "thinking": False})
         assert res2.status_code == 200
         assert res2.json()["thinking"] is False
+
+
+def test_augur_crow_system_prompt_strips_tool_manual_and_keeps_rules(tmp_path):
+    repo_claude_md = Path(__file__).resolve().parents[2] / "operator" / "CLAUDE.md"
+    full_text = repo_claude_md.read_text(encoding="utf-8")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "CLAUDE.md").write_text(full_text, encoding="utf-8")
+
+    murder = Murder(Brain(workspace=workspace, state_dir=tmp_path / "state", claude="claude"))
+    prompt = murder._augur_system_prompt()
+
+    # Governance rules and crow rules stay; the ~20 KB Raven tool manual is stripped.
+    assert "## How work happens here" in prompt
+    assert "<<data:ID>>" in prompt
+    assert "You are a crow:" in prompt
+    assert "## Useful tools" not in prompt
+    assert "### Active Directory tools" not in prompt
+    assert "### Campaign execution rules" not in prompt
+    assert len(prompt) < len(full_text) * 0.5
+
+    # A workspace CLAUDE.md without a `## Useful tools` heading is preserved whole.
+    assert workers.extract_workspace_rules("# Custom\n\nRule 1.\n") == "# Custom\n\nRule 1."
