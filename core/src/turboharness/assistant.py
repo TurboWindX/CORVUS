@@ -760,6 +760,30 @@ class Brain:
         self._save_threads()
         return self.list_threads()
 
+    def read_thread(self, thread_id: str) -> dict:
+        """Read any saved conversation's events without changing the active thread (works while busy)."""
+        if thread_id not in self.threads:
+            raise KeyError(f"unknown conversation: {thread_id}")
+        meta = dict(self.threads[thread_id])
+        if thread_id == self.active_thread_id:
+            events = list(self.events)
+        else:
+            events = []
+            log_path = self._thread_log(thread_id)
+            with contextlib.suppress(OSError):
+                for line in log_path.read_text(encoding="utf-8").splitlines():
+                    with contextlib.suppress(ValueError):
+                        item = json.loads(line)
+                        if isinstance(item, dict):
+                            events.append(item)
+            events = events[-2000:]
+        return {
+            "thread": meta,
+            "events": events,
+            "active_thread": self.active_thread_id,
+            "busy": self.busy,
+        }
+
     def select_thread(self, thread_id: str) -> dict:
         if self.busy:
             raise RuntimeError("assistant is busy; stop or wait before switching conversations")
@@ -2284,6 +2308,13 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             return brain.create_thread(body.title)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/threads/{thread_id}/events")
+    async def read_thread_events(thread_id: str) -> dict:
+        try:
+            return brain.read_thread(thread_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @app.post("/threads/{thread_id}/select")
     async def select_thread(thread_id: str) -> dict:

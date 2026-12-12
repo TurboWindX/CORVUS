@@ -89,6 +89,8 @@ export function ChatTab({
 }) {
   const [state, setState] = useState<AssistantState | null>(null);
   const [events, setEvents] = useState<AssistantEvent[]>([]);
+  const [previewThreadId, setPreviewThreadId] = useState<string | null>(null);
+  const [previewEvents, setPreviewEvents] = useState<AssistantEvent[]>([]);
   const lastSeq = useRef(0);
   const lastThreadRef = useRef<string>("");
   const streamRef = useRef<HTMLDivElement>(null);
@@ -265,6 +267,8 @@ export function ChatTab({
     setThreadError(null);
     try {
       await api("/assistant/threads", { title: "" });
+      setPreviewThreadId(null);
+      setPreviewEvents([]);
       lastSeq.current = 0;
       setEvents([]);
       await refresh(true);
@@ -274,10 +278,28 @@ export function ChatTab({
   };
 
   const selectThread = async (tid: string) => {
-    if (tid === state?.active_thread) return;
     setThreadError(null);
+    if (tid === state?.active_thread) {
+      setPreviewThreadId(null);
+      setPreviewEvents([]);
+      return;
+    }
+    if (state?.busy) {
+      try {
+        const res = await api<{ events: AssistantEvent[] }>(
+          `/assistant/threads/${encodeURIComponent(tid)}/events`,
+        );
+        setPreviewThreadId(tid);
+        setPreviewEvents(res.events ?? []);
+      } catch (err) {
+        setThreadError((err as Error).message);
+      }
+      return;
+    }
     try {
       await api(`/assistant/threads/${encodeURIComponent(tid)}/select`, {});
+      setPreviewThreadId(null);
+      setPreviewEvents([]);
       lastThreadRef.current = tid;
       lastSeq.current = 0;
       setEvents([]);
@@ -345,9 +367,12 @@ export function ChatTab({
     return true;
   });
   const activeThread = threads.find((t) => t.id === state?.active_thread);
+  const isPreview = !!previewThreadId && previewThreadId !== state?.active_thread;
+  const displayThread = isPreview ? threads.find((t) => t.id === previewThreadId) : activeThread;
+  const displayEvents = isPreview ? previewEvents : events;
 
   const resultsById = new Map<string, AssistantEvent>();
-  for (const ev of events) {
+  for (const ev of displayEvents) {
     if (ev.kind === "tool_result" && ev.id) resultsById.set(ev.id, ev);
   }
 
@@ -390,7 +415,7 @@ export function ChatTab({
           {filteredThreads.map((t) => (
             <div
               key={t.id}
-              className={`chat-thread-item${t.active ? " active" : ""}`}
+              className={`chat-thread-item${(isPreview ? t.id === previewThreadId : t.active) ? " active" : ""}`}
               onClick={() => void selectThread(t.id)}
               role="button"
               tabIndex={0}
@@ -414,6 +439,9 @@ export function ChatTab({
                 <>
                   <div className="chat-thread-top">
                     <span className="chat-thread-title">
+                      {t.active && busy && isPreview && (
+                        <span className="chip-dot deny pulse" title="Running in background" style={{ marginRight: 5 }} />
+                      )}
                       {t.pinned && <span className="pin-dot" title="Pinned">★</span>} {t.title}
                     </span>
                     <div className="chat-thread-actions" onClick={(e) => e.stopPropagation()}>
@@ -460,9 +488,11 @@ export function ChatTab({
       <section className="chat-stage">
         <div className="chat-stage-head">
           <div className="chat-stage-title">
-            <strong>{activeThread?.title ?? "Main conversation"}</strong>
+            <strong>{displayThread?.title ?? "Main conversation"}</strong>
             <span className="muted">
-              CORVUS Raven · MCP-only governed session{busy ? " · running…" : ""}
+              {isPreview
+                ? `Read-only preview${busy ? ` · "${activeThread?.title ?? "active thread"}" is running` : ""}`
+                : `CORVUS Raven · MCP-only governed session${busy ? " · running…" : ""}`}
             </span>
           </div>
           <div className="chat-stage-actions">
@@ -515,6 +545,34 @@ export function ChatTab({
           </div>
         </div>
 
+        {isPreview && (
+          <div
+            className="banner warn static"
+            style={{ margin: "0 0 8px", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
+          >
+            <span>
+              Viewing <strong>{displayThread?.title ?? "conversation"}</strong> (read-only
+              {busy ? ` while "${activeThread?.title ?? "active chat"}" is running` : ""}).
+            </span>
+            <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+              {!busy && signedIn && previewThreadId && (
+                <button type="button" className="primary" onClick={() => void selectThread(previewThreadId)}>
+                  Switch here to reply
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewThreadId(null);
+                  setPreviewEvents([]);
+                }}
+              >
+                Back to {busy ? "live chat" : "active chat"}
+              </button>
+            </span>
+          </div>
+        )}
+
         {sideOpen && (
           <div className="side-question-drawer">
             <div className="side-q-head">
@@ -563,8 +621,8 @@ export function ChatTab({
         {(() => {
           const crowNames = Array.from(
             new Set([
-              ...events.filter((e) => e.kind === "crow" && (e.name || e.crow)).map((e) => e.name || e.crow || ""),
-              ...(murderPoll.data?.crows ?? []).map((c) => c.name),
+              ...displayEvents.filter((e) => e.kind === "crow" && (e.name || e.crow)).map((e) => e.name || e.crow || ""),
+              ...(isPreview ? [] : (murderPoll.data?.crows ?? []).map((c) => c.name)),
             ].filter(Boolean)),
           );
           if (crowNames.length === 0) return null;
@@ -610,15 +668,17 @@ export function ChatTab({
         })()}
 
         <div className="chat-stream" ref={streamRef}>
-          {events.length === 0 && !state?.partial && (
+          {displayEvents.length === 0 && (isPreview || !state?.partial) && (
             <div className="empty">
-              {configured
-                ? "Start a conversation with CORVUS. Type @ to reference hosts, plans, advisories, or findings."
-                : "Assistant container is not configured."}
+              {isPreview
+                ? "No messages in this conversation yet."
+                : configured
+                  ? "Start a conversation with CORVUS. Type @ to reference hosts, plans, advisories, or findings."
+                  : "Assistant container is not configured."}
             </div>
           )}
 
-          {events
+          {displayEvents
             .filter((ev) => {
               if (agentFilter === "all") return true;
               if (agentFilter === "brain") return ev.kind !== "crow";
@@ -677,7 +737,7 @@ export function ChatTab({
             return null;
           })}
 
-          {state?.partial && (
+          {!isPreview && state?.partial && (
             <div className="chat-bubble-row assistant">
               <div className="chat-bubble assistant streaming">
                 <Markdown text={state.partial} />
@@ -759,19 +819,21 @@ export function ChatTab({
               ref={inputRef}
               rows={2}
               placeholder={
-                signedIn
-                  ? "Type a message, @ to reference hosts / plans / CVEs / findings, Enter to send…"
-                  : "Log in above to talk to CORVUS"
+                isPreview
+                  ? 'Read-only preview — click "Back to live chat" or switch here once idle to reply'
+                  : signedIn
+                    ? "Type a message, @ to reference hosts / plans / CVEs / findings, Enter to send…"
+                    : "Log in above to talk to CORVUS"
               }
               value={draft}
-              disabled={!signedIn || !configured}
+              disabled={!signedIn || !configured || isPreview}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleComposerKey}
             />
             <button
               type="button"
               className="chat-send-btn"
-              disabled={!signedIn || !configured || !draft.trim()}
+              disabled={!signedIn || !configured || isPreview || !draft.trim()}
               onClick={() => void sendMessage()}
             >
               ↑

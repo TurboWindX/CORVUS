@@ -2299,6 +2299,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         harness.evidence.append("assistant_thread_created", {"active": res.get("active")}, operator=who)
         return res
 
+    @app.get("/api/assistant/threads/{thread_id}/events")
+    async def assistant_thread_events(thread_id: str) -> dict:
+        return await assistant_call("GET", f"/threads/{thread_id}/events")
+
     @app.post("/api/assistant/threads/{thread_id}/select")
     async def assistant_thread_select(thread_id: str, who: str = Depends(operator)) -> dict:
         res = await assistant_call("POST", f"/threads/{thread_id}/select")

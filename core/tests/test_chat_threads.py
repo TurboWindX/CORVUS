@@ -72,3 +72,32 @@ def test_side_question_does_not_mutate_active_thread(tmp_path: Path) -> None:
     assert brain.session == "main-session-123"
     assert brain.events == before_events
     assert brain.usage["turns"] >= 1
+
+
+def test_read_thread_works_while_assistant_is_busy(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from turboharness.assistant import create_assistant_app
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    brain = Brain(workspace=ws, state_dir=tmp_path / "st")
+    t1 = brain.active_thread_id
+    brain.emit({"kind": "user", "origin": "operator", "text": "Old thread note"})
+
+    t2 = brain.create_thread("Live run")["active"]
+    brain.emit({"kind": "user", "origin": "operator", "text": "Active run prompt"})
+    brain.busy = True  # simulate an in-flight turn on t2
+
+    # Switching active write target is still blocked while busy,
+    # but read-only inspection of t1 succeeds without mutating active_thread_id.
+    app = create_assistant_app(brain=brain, core="")
+    with TestClient(app) as client:
+        assert client.post(f"/threads/{t1}/select").status_code == 409
+        res = client.get(f"/threads/{t1}/events")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["active_thread"] == t2
+        assert body["busy"] is True
+        assert body["thread"]["id"] == t1
+        assert [e["text"] for e in body["events"]] == ["Old thread note"]
+        assert brain.active_thread_id == t2
