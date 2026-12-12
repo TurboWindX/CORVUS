@@ -1504,26 +1504,41 @@ def test_the_watcher_reads_a_log_line_the_proxy_wrote_across_two_reads():
             _time.sleep(0.05)
         return False
 
+    def until(what) -> bool:  # the watcher runs in its own thread: wait for what it did, not for a state
+        deadline = _time.monotonic() + 5
+        while _time.monotonic() < deadline:
+            if what():
+                return True
+            _time.sleep(0.05)
+        return False
+
     proxy, out = watcher()
-    os.write(out, b'time="2026-12-12T00:00:00Z" level=info msg="Agent joined." id=abc name=wi')
+    os.write(out, b'INFO[0000] Agent joined.                                id=abc name=wi')
     os.write(out, b'n-1 remote="10.213.77.20:5000"\r\n\x1b[2K\x1b[1F')
-    assert settled(proxy, "waiting_agent") and proxy._attached and proxy.agent_info["agent_id"] == "abc"
-    os.write(out, b'level=info msg="Starting tunnel to win-1 (10.213.77.20)"\r')
+    assert until(lambda: proxy._attached) and proxy.agent_info == {
+        "agent_id": "abc", "agent_name": "win-1", "remote": "10.213.77.20:5000", "connected_at": proxy.agent_info["connected_at"]}
+    os.write(out, b'INFO[0002] Starting tunnel to win-1 (10.213.77.20)\r')
     os.write(out, b'\n')
     assert settled(proxy, "active"), proxy.log
-    os.write(out, b'level=warning msg="Lost tunnel connection with age')
+    os.write(out, b'WARN[0010] Lost tunnel connection with age')
     os.write(out, b'nt (win-1)"\r\n')
-    assert settled(proxy, "lost") and "agent disconnected" in " ".join(proxy.log), proxy.log
+    assert settled(proxy, "lost") and until(lambda: "agent disconnected" in " ".join(proxy.log)), proxy.log
     proxy._stop_event.set()
     os.close(out)
 
     # one agent is admitted per pivot: a second one joining, from the address that was admitted,
     # ends the pivot instead of leaving it to say which of the two answers the tools
     proxy, out = watcher()
-    os.write(out, b'level=info msg="Agent joined." id=abc name=win-1 remote="10.213.77.20:5000"\r\n')
-    assert settled(proxy, "waiting_agent") and proxy._attached
-    os.write(out, b'level=info msg="Agent joined." id=def name=other remote="10.213.77.20:5001"\r\n')
-    assert settled(proxy, "lost") and any("a second agent joined" in line for line in proxy.log), proxy.log
+    os.write(out, b'INFO[0000] Agent joined. id=abc name=win-1 remote="10.213.77.20:5000"\r\n')
+    assert until(lambda: proxy._attached)
+    os.write(out, b'INFO[0003] Agent joined. id=def name=other remote="10.213.77.20:5001"\r\n')
+    assert settled(proxy, "lost") and until(lambda: any("a second agent joined" in line for line in proxy.log)), proxy.log
+    proxy._stop_event.set()
+    os.close(out)
+    # the same logger without a terminal quotes the message: taken the same way
+    proxy, out = watcher()
+    os.write(out, b'time="2026-12-12T00:00:00Z" level=info msg="Agent connected." id=9f name=later remote="10.220.2.5:443"\r\n')
+    assert until(lambda: proxy._attached) and proxy.agent_info["agent_id"] == "9f"
     proxy._stop_event.set()
     os.close(out)
 

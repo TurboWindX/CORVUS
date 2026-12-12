@@ -68,7 +68,9 @@ _SAYS_SOMETHING = re.compile(
     r"\b(?:ERRO|WARN|INFO|DEBU|FATA|TRAC)\b\[|^\d{4}/\d\d/\d\d |Agent (?:joined|connected)|tunnel|^error: ", re.I)
 # What the proxy prints (v0.9.3) with an agent's name and address: "Agent joined." when one
 # called in, "Agent connected." when the proxy called one (connect_agent: a hop past the first).
-_AGENT_JOIN_RE = re.compile(r'Agent (?:joined|connected)\.\s+id=(\S+)\s+name=(\S+)\s+remote="([^"]+)"')
+# On the terminal the gate gives it, the message is bare (INFO[0000] Agent joined.  id=...); without
+# one, the same logger quotes it (msg="Agent joined." id=...). Both are taken.
+_AGENT_JOIN_RE = re.compile(r'Agent (?:joined|connected)\.?"?\s+id=(\S+)\s+name=(\S+)\s+remote="([^"]+)"')
 # What the proxy prints (v0.9.3) when an agent's connection ends, in either direction.
 _AGENT_GONE = ("Agent dropped", "Lost tunnel connection with agent")
 # What connect_agent prints (v0.9.3) when the agent it called is not the one the operator pinned.
