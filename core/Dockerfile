@@ -8,11 +8,18 @@ COPY gui/ ./
 RUN npm run build
 
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS base
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:$PATH" \
+    UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
-COPY core/pyproject.toml ./
+# Python dependencies come from uv.lock, not a fresh resolution of pyproject.toml: the same
+# versions in every build. uv itself is pinned so the lock cannot be re-resolved by a newer
+# resolver, and the dependency layer sits above the source copy so a code edit reuses it.
+RUN pip install --no-cache-dir uv==0.13.15
+COPY core/pyproject.toml core/uv.lock ./
+RUN uv sync --frozen --no-dev --no-cache --no-install-project
 COPY core/src ./src
-RUN pip install --no-cache-dir .
+RUN uv sync --frozen --no-dev --no-cache
 
 # Core: policy, playbooks, evidence, API, MCP endpoint, GUI. Never touches targets.
 FROM base AS core
@@ -24,11 +31,17 @@ CMD ["python", "-m", "turboharness", "core"]
 
 # Assistant: unmodified Claude Code plus the small service that runs it for the chat panel.
 # Claude Code is installed outside the home directory, which is a volume (sign-in, sessions).
-FROM base AS assistant
+# The base Python image is used directly, NOT the harness base stage: the slower installs below
+# (apt, Claude Code, Codex, caveman) must sit above the source copy, or every Python edit busts
+# them. The harness's own venv is copied in at the end, after they are built.
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS assistant-base
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates nodejs \
     && rm -rf /var/lib/apt/lists/*
-RUN HOME=/opt/claude bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' \
+# Pinned Claude Code CLI version (not the floating `stable` channel), checked at build time.
+RUN HOME=/opt/claude bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s 2.1.332' \
     && ln -s /opt/claude/.local/bin/claude /usr/local/bin/claude \
     && chmod -R a+rX /opt/claude \
     && claude --version
@@ -68,6 +81,12 @@ RUN mkdir -p /opt/th-plugins/caveman \
 COPY core/assistant-plugins/seed.py core/assistant-plugins/entrypoint.sh /opt/th-plugins/
 RUN chmod 755 /opt/th-plugins/entrypoint.sh /opt/th-plugins/seed.py \
     && node --version
+
+# The harness venv (and source) arrives here, after every slow install above: a Python edit
+# re-copies /app (cheap) without reinstalling apt, Claude Code, Codex or caveman.
+FROM assistant-base AS assistant
+COPY --from=base /app /app
+ENV PATH="/app/.venv/bin:$PATH"
 COPY operator/ /workspace/
 RUN useradd --system --uid 10002 --create-home --home-dir /home/th th \
     && ln -sf /workspace/CLAUDE.md /workspace/AGENTS.md \
@@ -315,9 +334,15 @@ RUN ssh -V
 # Runner: the only image that carries tools and sits on a target network. The egress gate is built
 # from this same target (compose.yaml).
 FROM tools AS runner
-COPY core/pyproject.toml ./
+# The same pinned uv and the same lock as the core image: the runner's harness deps are
+# reproducible too. uv is copied from base (it is not installed into the tools stage's python).
+COPY --from=base /usr/local/bin/uv /usr/local/bin/uv
+ENV PATH="/app/.venv/bin:$PATH" \
+    UV_PYTHON_DOWNLOADS=never
+COPY core/pyproject.toml core/uv.lock ./
+RUN uv sync --frozen --no-dev --no-cache --no-install-project
 COPY core/src ./src
-RUN pip install --no-cache-dir .
+RUN uv sync --frozen --no-dev --no-cache
 # CORVUS's own share classifier (core/src/turboharness/shareclass.py) is what the snaffle plan runs
 # (tools/snaffle.py names /opt/impacket/bin/python and this copy of the package's source): the
 # standard library and impacket, reading Snaffler's default rule set from the package
