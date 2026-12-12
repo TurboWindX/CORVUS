@@ -27,6 +27,9 @@
 # SYSVOL and a share that is not there. Run 4: a Kerberos login where there is no KDC (ganesha is
 # not one, nor is the Samba server). Run 5: the same tree over NFS, against the same golden file,
 # when NFSTARGET names the lab's NFS server (lab/snaffle/ganesha.sh); without it the check says so
+# and ends with exit 2. Run 6: the files a rule hit are kept (-m, -l 49152, --keep-count 20) and an
+# account's name is looked for (--users, --user-min-len 6): the golden file's 31 lines and one more
+# (KeepDomainUserNames), 17 files kept and the disk image over the limit, in a third file.
 # and ends with exit 2.
 TARGET="${TARGET:-127.0.0.1}"
 PASSWORD="${PASSWORD:-P@ss-w0rd-7}"
@@ -166,6 +169,50 @@ else
   echo "   NOT SHOWN in this run: NFSTARGET was not given (the lab's NFS server, lab/snaffle/ganesha.sh)"
 fi
 
+echo "== 6. keeping the files a rule hit (Snaffler's -m), and an account name looked for (its -u)"
+# The command line the harness builds when a plan asks to keep files (tools/snaffle.py: -m, -l
+# 49152, --keep-count) and names an account (--users, --user-min-len 6). The hit lines are the
+# golden file's plus one: the lab's reset.ps1 names CORVUS\svc_web, and svc_web is the account
+# looked for (adm is too short). The kept-files file has a row per file a rule hit: 17 kept, all
+# but the disk image, which is over 48 KiB and says so. Each kept file is what the server holds:
+# the row's digest is checked against the digest of the same file read again over SMB.
+mkdir -p /ws/keep/k
+printf 'svc_web\nadm\n' > /ws/users.txt
+timeout 300 $OURS $FLAGS -b /ws/dl -o /ws/keep --shares "$LIST" -m /ws/keep/k -l 49152 --keep-count 20 \
+  --users /ws/users.txt --user-min-len 6 "$URL" "$TARGET"; echo "exit $?"
+keep=0
+echo "-- the one hit line that is not the golden file's (the account-name rule), and then the rest against it:"
+grep "KeepDomainUserNames" /ws/keep/Snaffler_2*[0-9].tsv | sed 's/\t/<TAB>/g' | cut -c1-200
+grep -v "KeepDomainUserNames" /ws/keep/Snaffler_2*[0-9].tsv > /ws/keep/the-rest.tsv
+python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/keep/the-rest.tsv || keep=1
+[ "$(grep -c "KeepDomainUserNames" /ws/keep/Snaffler_2*[0-9].tsv)" = "1" ] || { echo "   one hit line was expected from the account name"; keep=1; }
+echo "-- the kept-files file: what became of each file a rule hit"
+sed 's/\t/<TAB>/g' /ws/keep/Snaffler_files_*.tsv | cut -c1-170
+[ "$(grep -c "^KEPT" /ws/keep/Snaffler_files_*.tsv)" = "17" ] || { echo "   17 files were expected to be kept"; keep=1; }
+[ "$(grep -c "^TOO BIG" /ws/keep/Snaffler_files_*.tsv)" = "1" ] || { echo "   one file was expected to be over the limit"; keep=1; }
+# (the file's lines end the Windows way, CRLF, as Snaffler's own files do; and dash does not
+# expand a pattern in a redirection, so the file goes through cat)
+cat /ws/keep/Snaffler_files_*.tsv | tr -d '\r' | awk -F'\t' '$1 == "TOO BIG" && $2 ~ /big\.vmdk$/ && $3 == "10485761" && $4 == "49152" && $5 == "KeepVMDisksByExtension" && $8 == "over the size limit: 10.0MiB, the limit is 48.0KiB" { found = 1 } END { exit !found }' \
+  || { echo "   the row over the limit was expected to be the disk image's, with its size and the limit"; keep=1; }
+[ "$(find /ws/keep/k -type f | wc -l)" = "17" ] || { echo "   17 files were expected under the keeping directory"; keep=1; }
+# a kept file is the server's own: the row's digest, against the digest of the same file read
+# again over SMB (impacket, the classifier's own session; the password as the URL carries it)
+ROW="$(grep "scripts/web.config" /ws/keep/Snaffler_files_*.tsv)"
+KEPT="$(printf '%s' "$ROW" | cut -f6 | tr -d '\r')"
+DIGEST="$(printf '%s' "$ROW" | cut -f7 | tr -d '\r')"
+AGAIN="$(/opt/impacket/bin/python -c 'import hashlib, sys
+from urllib.parse import unquote
+from impacket.smbconnection import SMBConnection
+login = unquote(sys.argv[2])
+conn = SMBConnection(sys.argv[1], sys.argv[1], sess_port=445, timeout=30)
+conn.login("jdoe", login, "")
+held = bytearray()
+conn.getFile("scripts", "web.config", held.extend, shareAccessMode=7)
+print(hashlib.sha256(held).hexdigest())' "$TARGET" "$SECRET")"
+echo "-- the kept web.config: kept under $KEPT; the row's digest $DIGEST; read again over SMB: $AGAIN"
+[ "$DIGEST" = "$AGAIN" ] || { echo "   the kept file's digest was expected to be the server's own"; keep=1; }
+echo "exit $keep"
+
 echo "== through the runner's own job (lab/snaffle/plan.py)"
 cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD" "${NFSTARGET:-}"
 plan=$?
@@ -173,7 +220,7 @@ echo "plan exit $plan"
 # exit 0: every case shown and every line right. 1: a line differs, is missing or is extra, or a
 # job did not end as it should. 2: all of that is right, but a case could not be shown (the Samba
 # share list would not wake; the NFS server was not given).
-[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$plan" = 0 ] || exit 1
+[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$plan" = 0 ] || exit 1
 [ "$unshown" = 0 ] || { echo "== exit 2: right, but the listing case is NOT SHOWN in this run (run it again)"; exit 2; }
 [ -n "${NFSTARGET:-}" ] || { echo "== exit 2: right, but NFS is NOT SHOWN in this run (give NFSTARGET)"; exit 2; }
 echo "== exit 0: every case shown"

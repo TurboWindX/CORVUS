@@ -86,6 +86,11 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
                              name takes its place, any other is added in front; the plan passes
                              nothing here yet
   <url> <host>...            the login, then the hosts; the URL's own host is not a target
+  -m DIR                     keep every file a rule hit, under DIR, up to -l bytes each
+  -l BYTES                   the largest file kept (Snaffler's -l: 10 MB; the plan passes 48 KiB)
+  --keep-count N             the most files kept in one run (20); beyond it each row says LIMIT
+  --users FILE               account names to look for in files' text, one a line (Snaffler's -u)
+  --user-min-len N           a name shorter than this is not looked for (Snaffler's 6)
   --dc IP                    the domain controller's address, for a Kerberos login
   --hostnames A=N,B=N        each host's DNS name, for a Kerberos login
 The login is NTLM (smb2+ntlm-password://DOMAIN\\user:password@host or
@@ -144,6 +149,30 @@ ones that are there and refused are named in the error file, which is worth read
 that exists says the host is up and its SMB answers, whoever the login is. --no-known-shares
 turns that off.
 
+KEEPING FILES (Snaffler's -m and -l). A file that a rule hit is copied out under the directory
+given, when it can be read and is no larger than -l; a file with several hit lines is copied once.
+With -m a third file is written beside the other two, Snaffler_files_<time>.tsv, one row per file
+a rule hit, tab-separated: KEPT or TOO BIG or UNREADABLE or LIMIT, the path as the hit line has
+it, the size, the limit, the rules that hit it (joined with ;), where it was put under the
+directory (or nothing), its SHA-256 (or nothing), and why it was not kept (or nothing). The hit
+line itself is never changed: its text column is the client's, and it is what the plan seals, so
+the reason a file was not kept is read from the row, not from the line. The count and the limit
+are the plan's to set: a kept file becomes an item in CORVUS's depot, whose value may be 64 KiB,
+so the plan keeps 48 KiB a file and 20 files a run -- Snaffler.exe itself keeps up to 10 MB, and
+that is the one place this is less than it.
+
+ACCOUNT NAMES (Snaffler's -u). Snaffler collects the accounts worth a look from the directory
+(those with adminCount, a password that does not expire, no Kerberos pre-authentication, or
+trusted for delegation, and any whose name contains sql, svc, service, backup, ccm, scom, opsmgr,
+adm, adc, MSOL, adsync, thycotic, secretserver, cyberark or configmgr) and adds each, of at least
+six characters, as a regular expression to a rule named KeepConfigRegexRed. This engine reads no
+directory: the plan passes the names in a file (--users), picked by the same tests from the
+directory the engagement has collected. Snaffler's pattern is a case-insensitive "contains" (its
+two groups can both be empty), and is used as it is. KeepConfigRegexRed is not in Snaffler's
+default rule set at commit 50ed783, so with those rules Snaffler's own -u adds nothing; here the
+names go into that rule if a rule set has it and into a rule of this engine's own otherwise,
+KeepDomainUserNames (Red), which runs on every file whose text is read.
+
 AN SCCM CONTENT LIBRARY. A share, or a directory, called SCCMContentLib or SCCMContentLib$ is
 walked as Snaffler walks it (TreeWalker.WalkSccmTree): not its own files but DataLib, a tree of
 small .INI pointers. A pointer that begins with "[File]" and gives Hash=<hex> names the stored
@@ -167,9 +196,10 @@ front of a UTF-16 file's text rode into the line. In three of the four the walk'
 had answered to the wrong call: the stand-ins now have impacket's signatures, and the lab is what
 decides.
 
-STILL NOT WHAT SNAFFLER.EXE DOES: it finds its targets in the directory and follows DFS; it can
-copy the matched files out (-m) and match domain user names (-u); it reads a config file (-z)
-and writes JSON (-t). Each of those is a group of work in its own right.
+STILL NOT WHAT SNAFFLER.EXE DOES: it finds its targets in the directory and follows DFS; it
+keeps a matched file up to 10 MB (-l), where this keeps 48 KiB (KEEPING FILES); it collects the
+account names itself (-u), where the plan passes them (ACCOUNT NAMES); it reads a config file
+(-z) and writes JSON (-t).
 """
 
 from __future__ import annotations
@@ -178,6 +208,7 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime
+import hashlib
 import ipaddress
 import os
 import pathlib
@@ -260,9 +291,40 @@ class Rule:
         return "\r\n".join(found)
 
 
+# Snaffler's -u (domain users): the names it collects are added, each as one regular expression,
+# to the rule its options name by default, KeepConfigRegexRed -- which is not in Snaffler's default
+# rule set at commit 50ed783 any more (PrepDomainUserRules looks it up, finds nothing, and logs
+# "Something went wrong adding domain users to rules"), so with the default rules -u finds nothing
+# there. Here the names go into that rule if a rule set has it, and into a rule of this engine's
+# own otherwise: one of the content rules, run on every file whose text is read.
+USER_RULE = "KeepDomainUserNames"
+USER_MIN_LEN = 6                 # Snaffler's DomainUserMinLen
+USER_TARGET = "KeepConfigRegexRed"
+
+
+def user_names(given, min_len: int = USER_MIN_LEN) -> list[str]:
+    """The account names worth looking for, as Snaffler keeps them: at least `min_len`
+    characters, each once, nothing a line cannot carry."""
+    clean = set()
+    for name in given:
+        name = str(name).strip()
+        if len(name) >= min_len and not re.search(r"[\x00-\x1f\x7f]", name):
+            clean.add(name)
+    return sorted(clean)
+
+
+def user_patterns(names: list[str], per_pattern: int = 400) -> list[str]:
+    """Snaffler's pattern for a name, which is a case-insensitive "contains" (its two groups can
+    both be empty): one expression for each group of names, which comes to the same lines."""
+    names = [re.escape(name) for name in names]
+    return ["(| |'|\")(?:%s)(| |'|\")" % "|".join(names[at:at + per_pattern])
+            for at in range(0, len(names), per_pattern)]
+
+
 class RuleSet:
     def __init__(self, rules: list[Rule]) -> None:
         self.all = {rule.name: rule for rule in rules}
+        self.added: list[Rule] = []     # the user-name rule, when one was asked for: see with_users()
         self.shares = [r for r in rules if r.scope == "ShareEnumeration"]
         self.dirs = [r for r in rules if r.scope == "DirectoryEnumeration"]
         self.files = [r for r in rules if r.scope == "FileEnumeration"]
@@ -292,6 +354,24 @@ class RuleSet:
             added = cls.read(extra)
             rules = added + [rule for rule in rules if rule.name not in {r.name for r in added}]
         return cls(rules)
+
+    def with_users(self, given, min_len: int = USER_MIN_LEN) -> "RuleSet":
+        """Add the account names to look for in files' text, as Snaffler's -u does: into the rule
+        it names if this rule set has it, and into a rule of this engine's own otherwise."""
+        names = user_names(given, min_len)
+        if not names:
+            return self
+        patterns = user_patterns(names)
+        if USER_TARGET in self.all:
+            self.all[USER_TARGET].patterns += [re.compile(p, re.IGNORECASE) for p in patterns]
+        else:
+            rule = Rule({"RuleName": USER_RULE, "EnumerationScope": "ContentsEnumeration", "MatchAction": "Snaffle",
+                         "MatchLocation": "FileContentAsString", "WordListType": "Regex", "Triage": "Red",
+                         "WordList": patterns,
+                         "Description": "an account name the plan asked for, in a file's text (Snaffler's -u)"})
+            self.added.append(rule)
+            self.all[rule.name] = rule
+        return self
 
     @staticmethod
     def _decide(rules: list[Rule], text: str) -> tuple[bool, list[Rule]]:
@@ -734,11 +814,19 @@ class ImpacketHost:
 # -- the walk ---------------------------------------------------------------------------------
 
 
+KEEP_LIMIT = 10 * MIB           # Snaffler's -l (MaxSizeToSnaffle): a matched file up to this is copied out
+KEEP_COUNT = 20                 # the most files one run keeps; the plan's own bound is the same
+
+
 class Options:
     def __init__(self, *, maxfile: int = 10 * MIB, before: int = 0, after: int = 0,
-                 shares: list[str] | None = None, known_shares: bool = True) -> None:
+                 shares: list[str] | None = None, known_shares: bool = True,
+                 keep_dir: pathlib.Path | None = None, keep_limit: int = KEEP_LIMIT, keep_count: int = KEEP_COUNT) -> None:
         self.maxfile, self.before, self.after, self.shares = maxfile, before, after, list(shares or [])
         self.known_shares = known_shares
+        # keeping matched files (-m): into keep_dir, up to keep_limit bytes each, keep_count of them
+        self.keep_dir, self.keep_limit, self.keep_count = keep_dir, max(keep_limit, 0), max(keep_count, 0)
+        self.kept: list[pathlib.Path] = []
 
 
 class Stats:
@@ -746,11 +834,13 @@ class Stats:
         self.files = 0          # files read
         self.size = 0           # their bytes
         self.skipped = 0        # files too large to read
+        self.kept = 0           # files copied out (-m)
 
     def take(self, other: "Stats") -> None:
         self.files += other.files
         self.size += other.size
         self.skipped += other.skipped
+        self.kept += other.kept
 
     def said(self) -> str:
         return ("Total files downloaded: %s Totaling %s Skipped %s files because of size constraints"
@@ -928,8 +1018,77 @@ def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSe
         sccm(session, host, share, library, under + "\\" + name if under else name, rules, opt, out, gate, stats, depth + 1)
 
 
+class _Sink:
+    """What one file's scan writes: everything passes straight on to the walk's queue, and the
+    hit lines, their rule names and the bytes read for them are kept beside, for keeping the file."""
+    __slots__ = ("out", "hits", "rules", "data")
+
+    def __init__(self, out: queue.Queue) -> None:
+        self.out, self.hits, self.rules, self.data = out, [], [], None
+
+    def put(self, item) -> None:
+        if item[0] == "hit":
+            self.hits.append(item[1])
+            self.rules.append(item[1].split("\t")[3])
+        self.out.put(item)
+
+
 def scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
               out: queue.Queue, gate, stats: Stats, alt: str = "") -> None:
+    """One file against the rules, then -- when a directory was given to keep files in -- the
+    file kept there, or a row saying why it was not."""
+    sink = _Sink(out)
+    _scan_file(session, host, share, rel, entry, rules, opt, sink, gate, stats, alt)
+    if opt.keep_dir is not None and sink.hits:
+        keep_file(session, host, share, rel, entry, opt, sink, gate, stats)
+
+
+def keep_file(session, host: str, share: str, rel: str, entry: Entry, opt: Options, sink: _Sink, gate,
+              stats: Stats) -> None:
+    """Snaffler's -m: a file that a rule hit is copied out when it can be read and is no larger
+    than -l. It goes under the directory given, and one row goes to the kept-files file
+    (Snaffler_files_<time>.tsv) saying what became of it -- KEPT with where and its SHA-256, or
+    TOO BIG with its size and the limit, or UNREADABLE, or LIMIT when the run's count is used up.
+    The hit line itself is left as it is: its text column is the client's, and it is what the plan
+    seals; the row is where the plan reads why a file was not kept."""
+    unc = sink.hits[0].split("\t")[8]
+    rules_hit = ";".join(dict.fromkeys(sink.rules))
+
+    def row(status: str, kept: str = "", digest: str = "", why: str = "") -> None:
+        sink.out.put(("file", "\t".join((status, unc, str(entry.size), str(opt.keep_limit), rules_hit, kept, digest, why))))
+
+    if len(opt.kept) >= opt.keep_count:
+        return row("LIMIT", why="over the count: at most %d files are kept in one run" % opt.keep_count)
+    if entry.size > opt.keep_limit:
+        return row("TOO BIG", why="over the size limit: %s, the limit is %s" % (human(entry.size), human(opt.keep_limit)))
+    data = sink.data
+    if data is None:                      # matched by its name only: read now, for the keeping
+        if entry.size == 0:
+            data = b""                   # it opened (the scan made sure); there is nothing in it
+        else:
+            try:
+                data = _read(session, share, rel, Options(maxfile=opt.keep_limit), gate, stats)
+            except Exception as exc:  # noqa: BLE001 -- said of in the row, and nothing else happens
+                return row("UNREADABLE", why=reason(exc))
+            if data is None:
+                return row("TOO BIG", why="over the size limit: it grew past %s" % human(opt.keep_limit))
+    target = opt.keep_dir / host / leaf(share)
+    for part in rel.split("\\"):
+        target = target / part
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    except OSError as exc:
+        return row("NOT WRITTEN", why=reason(exc))
+    opt.kept.append(target)
+    stats.kept += 1
+    # where it was put, as one string with forward slashes whatever the run's own system writes
+    row("KEPT", kept="/".join([host, leaf(share)] + [part for part in rel.split("\\") if part]),
+        digest=hashlib.sha256(data).hexdigest())
+
+
+def _scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
+               out: "_Sink", gate, stats: Stats, alt: str = "") -> None:
     """One file against the rules, as Snaffler's FileScanner does it, with `alt` the name it is
     classified under instead of its own (an SCCM pointer's name: the line then carries both).
     What comes of it, in Snaffler's order:
@@ -955,6 +1114,8 @@ def scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: Rul
     run = rules.to_run([rule for rule in matched if rule.action != "CheckForKeys"])
     named = [rule for rule in run if rule.scope != "ContentsEnumeration"]
     contents = [rule for rule in run if rule.scope == "ContentsEnumeration"]
+    if contents and rules.added:          # the account names, in every file whose text is read
+        contents = contents + rules.added
     when = filetime(entry.mtime)
     if entry.size > opt.maxfile:
         stats.skipped += 1
@@ -982,6 +1143,7 @@ def scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: Rul
         except Exception as exc:  # noqa: BLE001 -- a locked or vanished file is said of and left
             out.put(("error", error_line(host, "could not read %s: %s" % (shown, reason(exc)))))
             return
+        out.data = data                     # kept beside the hits, in case the file is kept (-m)
         if data is None:             # it grew between the listing and the read
             stats.skipped += 1
             for rule in named:
@@ -1237,6 +1399,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the domain controller's address, for a Kerberos login (the KDC is asked by address)")
     parser.add_argument("--hostnames", default="",
                         help="address=DNS name for each host a Kerberos login names: the name its service ticket is for")
+    parser.add_argument("-m", "--keep", default="",
+                        help="keep every file a rule hit, under this directory, up to -l bytes each (Snaffler's -m)")
+    parser.add_argument("-l", "--keep-limit", type=int, default=KEEP_LIMIT,
+                        help="the largest file kept, in bytes (Snaffler's -l; the plan passes 49152)")
+    parser.add_argument("--keep-count", type=int, default=KEEP_COUNT,
+                        help="the most files kept in one run; beyond it each hit's file gets a LIMIT row")
+    parser.add_argument("--users", default="",
+                        help="a file of account names to look for in files' text, one a line (Snaffler's -u)")
+    parser.add_argument("--user-min-len", type=int, default=USER_MIN_LEN,
+                        help="a name shorter than this is not looked for (Snaffler's DomainUserMinLen)")
     parser.add_argument("--rules", default="",
                         help="a directory of Snaffler rule files (.toml) that replaces the default rule set")
     parser.add_argument("--add-rules", default="",
@@ -1267,6 +1439,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rules = RuleSet.load(instead=pathlib.Path(args.rules) if args.rules else None,
                              extra=pathlib.Path(args.add_rules) if args.add_rules else None)
+        if args.users:
+            # `accounts`, not `names`: that is the hosts' DNS names, read a few lines above, and
+            # overwriting it with this list made every Kerberos run fail on it (seen at once)
+            accounts = [name for name in pathlib.Path(args.users).read_text(encoding="utf-8", errors="replace").splitlines()
+                        if name.strip() and not name.startswith("#")]
+            rules.with_users(accounts, max(args.user_min_len, 1))
     except (OSError, tomllib.TOMLDecodeError, re.error, ValueError) as exc:
         print("shareclass: the rules could not be read: %s" % exc, file=sys.stderr)
         return 1
@@ -1276,15 +1454,23 @@ def main(argv: list[str] | None = None) -> int:
     opt = Options(maxfile=max(args.maxfile, 0), before=max(args.chars_before_match, 0),
                   after=max(args.chars_after_match, 0),
                   shares=[s.strip() for s in args.shares.split(",") if s.strip()],
-                  known_shares=not args.no_known_shares)
+                  known_shares=not args.no_known_shares,
+                  keep_dir=pathlib.Path(args.keep) if args.keep else None,
+                  keep_limit=args.keep_limit, keep_count=args.keep_count)
+    if opt.keep_dir is not None:
+        opt.keep_dir.mkdir(parents=True, exist_ok=True)
     found: queue.Queue = queue.Queue()
     gate = threading.Semaphore(max(args.dl_total, 1))
     stats, lock = Stats(), threading.Lock()
 
     def one(name: str) -> None:
         mine = Stats()
-        session = make_host(name, login, names.get(name, ""))
+        session = None
         try:
+            # the session is made inside: a failure in making it is an error line too, and "done"
+            # always arrives (it was made outside the try first, and a failure there left the
+            # run waiting for it forever: seen as a unit test that never ended, 2026-12-12)
+            session = make_host(name, login, names.get(name, ""))
             try:
                 session.connect()
             except Exception as exc:  # noqa: BLE001 -- a refused login is an error line, not a crash
@@ -1296,7 +1482,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 -- what broke on one host is said; the rest go on
             found.put(("error", error_line(name, "the walk stopped: " + reason(exc))))
         finally:
-            session.close()
+            try:
+                if session is not None:
+                    session.close()
+            except Exception:  # noqa: BLE001 -- closing a broken session is best effort
+                pass
             with lock:
                 stats.take(mine)
             found.put(("done", name))
@@ -1306,6 +1496,8 @@ def main(argv: list[str] | None = None) -> int:
         results = stack.enter_context(open(out_dir / f"Snaffler_{started}.tsv", "w", encoding="utf-8", newline=""))
         errors = (stack.enter_context(open(out_dir / f"Snaffler_error_{started}.tsv", "w", encoding="utf-8", newline=""))
                   if args.errors else None)
+        kept = (stack.enter_context(open(out_dir / f"Snaffler_files_{started}.tsv", "w", encoding="utf-8", newline=""))
+                if opt.keep_dir is not None else None)
         pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(
             max_workers=max(min(args.worker_count, len(hosts)), 1)))
         for name in hosts:
@@ -1317,9 +1509,11 @@ def main(argv: list[str] | None = None) -> int:
                 ended += 1
             elif kind == "hit":
                 results.write(text + "\r\n")
+            elif kind == "file" and kept is not None:
+                kept.write(text + "\r\n")
             elif errors is not None:
                 errors.write(text + "\r\n")
-    print(stats.said())
+    print(stats.said() + (" Kept %s files" % stats.kept if opt.keep_dir is not None else ""))
     return 0
 
 

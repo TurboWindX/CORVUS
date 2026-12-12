@@ -1321,7 +1321,12 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         result = job["snaffle"]
         try:
             out_dir, base = workdir / "out", workdir / "dl"
-            out = await _exec(job, snaffle.build_argv(req, out_dir=str(out_dir), base=str(base)), workdir=workdir)
+            users_file = None
+            if req.user_names:
+                users_file = workdir / "users.txt"       # too many for a command line; the job's own workspace
+                snaffle.write_users(users_file, req.user_names)
+            out = await _exec(job, snaffle.build_argv(req, out_dir=str(out_dir), base=str(base), users_file=users_file
+                                                      and str(users_file)), workdir=workdir)
             if out is None:
                 return
             lines, errors = snaffle.read_results(out_dir)
@@ -1329,6 +1334,14 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                                    min_triage=req.min_triage, max_hits=req.max_hits)
             result.update(hits=found["hits"], records=found["records"], counts=found["counts"],
                           total=found["total"], eligible=found["eligible"], truncated=found["truncated"])
+            if req.keep_files:
+                # The files a rule hit, as the classifier kept them under the job's workspace: read
+                # here, bounded again (the path under the workspace, the size, the digest), and
+                # returned inside this result as base64 for the depot. Each hit is told what became
+                # of its file. The files themselves die with the workspace.
+                rows = snaffle.read_file_rows(out_dir)
+                files = snaffle.load_kept(base, rows, limit=snaffle.KEEP_BYTES, count=req.keep_max_files)
+                result.update(files=files, **snaffle.tie_files(found["hits"], rows))
             result["stats"] = (out or "").strip().splitlines()[-1][:200] if (out or "").strip() else ""
             if job["returncode"] not in (0, None) and not lines:
                 # the tool died and said why in its error output; the URL carries the login

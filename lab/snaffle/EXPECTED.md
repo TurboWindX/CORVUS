@@ -133,6 +133,28 @@ on these files held in memory.
    each time, and the server's log shows no such call), but on a server exporting read-write it
    would have asked every directory it looked up to be removed. The stand-in server in
    `tests/test_nfsv3.py` parses with its own readers, not the client's, for that reason.
+6. **Keeping the files a rule hit, and looking for an account's name**: the command line of run 2
+   with `-m <dir> -l 49152 --keep-count 20 --users <file> --user-min-len 6` (what the plan passes
+   when it asks to keep files and names accounts; Snaffler's `-m`, `-l` and `-u`). The users file
+   holds `svc_web` and `adm`.
+   * the hit lines are the golden file's 31 and one more: Red `KeepDomainUserNames` on
+     `scripts\reset.ps1`, which holds `"CORP\svc_web"`. `adm` is under the six characters of
+     `DomainUserMinLen` and is not looked for.
+   * a third file, `Snaffler_files_<time>.tsv`, one row per file a rule hit -- status, path, size,
+     the limit, the rules, where it was kept, its SHA-256, and why if it was not kept -- 18 rows,
+     with lines ending CRLF as Snaffler's own files do:
+     17 `KEPT` (several rules hit one file, so the rows are fewer than the hits) and one `TOO BIG`
+     for `public\big.vmdk`: 10485761 bytes against the limit of 49152, "over the size limit:
+     10.0MiB, the limit is 48.0KiB". Under the keeping directory there are 17 files, each at
+     `host/share/path`.
+   * a kept file is the server's own: the row's digest for `scripts\web.config` is checked against
+     the digest of the same file read again over SMB with impacket.
+
+   On the limit. Snaffler's `-l` defaults to 10 MB and its `-m` copies every hit's file to disk.
+   The plan keeps at most 48 KiB a file and 20 files, because a kept file comes back inside the
+   job's result and goes into the depot as one item, and a depot item's value is at most 64 KiB
+   (base64 makes 48 KiB into 64). That is less than Snaffler.exe keeps, and the tool's own help,
+   the plan's text and the README say so.
 
 `check.sh` is run in a fresh container each time and refuses to run twice in one: nothing of an
 earlier run may be read as this one's, and the script removes no directory.
@@ -144,9 +166,34 @@ plan is (the job ends `done` with 25 hits or with 3, and `plan.py` says which: t
 is at or above its lowest triage, yellow, so the six Green share lines are counted and not kept),
 then with the shares named on the plan, which gives the 25. Given the NFS server's address as a
 third argument, twice more over NFS with no login (`protocol: nfs`, AUTH_SYS asserting uid 1000):
-every export, then the exports named; the job ends `done` with the same 25 hits as over SMB.
+every export, then the exports named; the job ends `done` with the same 25 hits as over SMB. And
+once more with `keep_files`, `keep_max_files: 20` and `user_names: ["svc_web", "adm"]` on the plan
+(the lab has no directory to pick accounts from, so they are named): the job ends `done` with 26
+hits; the command carries `-m <workspace>/dl -l 49152 --keep-count 20 --users
+<workspace>/users.txt --user-min-len 6`; `snaffle.files` in the job's result holds 17 files as
+base64, each with the size and the digest its row gave; 23 hits say `file_kept: true` (17 files,
+some hit by two rules) and one says `file_kept: false` with the disk image's reason; `file_counts`
+is 17 kept and 1 too big over 18 rows; no workspace is left on the disk. `plan.py` names each
+check that does not hold (`NOT SO: ...`).
 
 Seen on the real server (2026-12-12), and what it showed:
+* run 6 and the plan's keeping run, four runs: exit 0 on the fourth, with every case shown (the
+  share list woken from the host by `wake.sh` first). The classifier's side held each time -- 32
+  lines, the 31 and the account's; 17 rows `KEPT` and 1 `TOO BIG`; the kept `web.config` with the
+  digest of the file read again over SMB -- and the three runs before it failed in the check's own
+  text, which is worth the same record:
+  * the row test's awk took `TOO BIG` for one field, where the separator is the tab and the status
+    has a space in it: fields were counted one short;
+  * the kept-files file ends its lines CRLF, so the last field compared with a return on it;
+  * dash does not expand a pattern in a redirection (`< /ws/keep/Snaffler_files_*.tsv` is "No such
+    file"), where `grep` and `sed` with the same pattern as an argument had worked a line above.
+  * the plan's own check counted a hit per file, where several rules hit one file (23 hits for 17
+    files), and would not take the lab's empty `empty.kdbx` (0 bytes, digest of the empty input)
+    for a file "as large as it says".
+  None of these was the classifier's. Two more were, and the tests found them before the lab did:
+  a run that could not make its session never ended (the "done" was queued outside the part that
+  could fail), and the accounts read from `--users` were held in the variable that holds the
+  hosts' names for a Kerberos login, so every such run failed on it.
 * the listing case, twice, each time when the share list had been served by a burst of twelve
   requests from twelve containers: `check.sh` exit 0 with the host LISTING its shares -- every
   line equal to the golden file through the plan's own command line (eight lines the first time,

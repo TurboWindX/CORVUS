@@ -16,10 +16,17 @@ Over SMB, twice on the one server:
 Over NFS (a third argument: the lab's NFS server, lab/snaffle/ganesha.sh), once more, with no
 login at all: the plan is `protocol: nfs`, what AUTH_SYS asserts is on its command line, and the
 job ends `done` with the same 25 hits from the same tree, with the paths written the NFS way.
+
+And over SMB once more, with the plan asking to keep the files a rule hit and naming an account
+(the lab's svc_web) to look for in what is read: 26 hits (the 25, and reset.ps1 once more for the
+account), 17 files in the job's result for the depot, each as small as its row says and with the
+digest the classifier wrote down, and the disk image saying it is over the size limit.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import shutil
 import sys
 import tempfile
@@ -137,6 +144,43 @@ def main() -> int:
             if named != same:
                 print("   with the exports named, but not over SMB:", sorted(set(named) - set(same))[:4])
                 print("   over SMB with the shares named, but not over NFS:", sorted(set(same) - set(named))[:4])
+        # keeping the files a rule hit, and naming an account: what the plan can ask for. 25 hits
+        # and one more for the account (the lab's reset.ps1 names CORVUS\svc_web); 17 files come
+        # back for the depot and the disk image says it is over the limit
+        fifth = run(settings, network, interface, {**smb, "shares": SHARES.split(","), "keep_files": True,
+                                                     "keep_max_files": 20, "user_names": ["svc_web", "adm"]})
+        kept = said(fifth, "== the plan with the hit files kept and an account named (svc_web; adm is too short)")
+        found = fifth.get("snaffle") or {}
+        files = found.get("files") or []
+        hits = found.get("hits") or []
+        # several rules can hit one file, so 23 of the 26 hits have a file behind them (17 files)
+        content = {f["unc"]: base64.b64decode(f["b64"]) for f in files}
+        with_file = sorted({hit["unc"] for hit in hits if hit.get("file_kept") is True})
+        without = [hit for hit in hits if hit.get("file_kept") is False]
+        command = fifth["argv"]
+        print("   the command the plan ran (its paths are the job's workspace):",
+              command[command.index(" -m ") - 9:command.index(" -b ", command.index(" -m ")) + 9]
+              if " -m " in command else command[:200])
+        checks = {
+            "the job ended done": fifth["status"] == "done",
+            "26 hits": len(kept) == 26,
+            "one more for the account (KeepDomainUserNames, reset.ps1)": ("Red", "KeepDomainUserNames", "reset.ps1") in kept
+                and kept.count(("Red", "KeepDomainUserNames", "reset.ps1")) == 1,
+            "17 files in the job's result": len(files) == 17,
+            "each as large as it says, at most 48 KiB, with the digest it gives": all(
+                len(data) <= 48 * 1024 and hashlib.sha256(data).hexdigest() == f["sha256"]
+                and str(len(data)) == f["size"] for f, data in zip(files, (content[f["unc"]] for f in files))),
+            "the disk image's row says it is over the limit": (found.get("file_counts") or {}).get("too_big") == 1
+                and found.get("file_rows") == 18,
+            "the hits with a file kept are exactly the files, and the disk image is the one hit without": with_file == sorted(content)
+                and len(without) == 1 and without[0]["path"] == "big.vmdk" and "over the size limit" in without[0]["file_why"],
+            "the command keeps to 49152 bytes, 20 files, and reads the account from a file": "-m " in command
+                and " -l 49152 --keep-count 20 --users " in command and " --user-min-len 6 " in command,
+        }
+        for name, holds in checks.items():
+            if not holds:
+                print("   NOT SO:", name)
+        good = good and all(checks.values())
         return 0 if good else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)

@@ -585,6 +585,39 @@ class Directory:
 
     # -- views ---------------------------------------------------------------
 
+    def interesting_users(self, minimum: int = 6) -> dict:
+        """The accounts Snaffler's -u looks for in files' text, by Snaffler's own tests: one with
+        adminCount set, a password that never expires, no Kerberos pre-authentication, or trusted
+        for (constrained) delegation; or one whose sAMAccountName contains a service-like string
+        (sql, svc, service, backup, ccm, scom, opsmgr, adm, adc, MSOL, adsync, thycotic,
+        secretserver, cyberark, configmgr). Returns {users, total, by}; `users` are the names of at
+        least `minimum` characters, which is Snaffler's DomainUserMinLen, sorted."""
+        match = ("sql", "svc", "service", "backup", "ccm", "scom", "opsmgr", "adm", "adc", "msol", "adsync",
+                 "thycotic", "secretserver", "cyberark", "configmgr")
+        by: dict[str, int] = {}
+        users: set[str] = set()
+        for item in self.data["objects"].values():
+            if item.get("t") != "user":
+                continue
+            name = str(item.get("sam") or item.get("name") or "").strip()
+            if not name:
+                continue
+            lowered = name.lower()
+            for why in ("admincount", "pwdnoexpire", "asrep", "unconstrained"):
+                if item.get(why):
+                    by[why] = by.get(why, 0) + 1
+                    users.add(name)
+                    break
+            else:
+                if item.get("delegates_to"):
+                    by["constrained"] = by.get("constrained", 0) + 1
+                    users.add(name)
+                elif any(part in lowered for part in match):
+                    by["name"] = by.get("name", 0) + 1
+                    users.add(name)
+        kept = sorted(name for name in users if len(name) >= minimum)
+        return {"users": kept, "total": len(kept), "by": dict(sorted(by.items()))}
+
     def _brief(self, sid: str) -> dict:
         item = self.data["objects"].get(sid)
         if item is None:

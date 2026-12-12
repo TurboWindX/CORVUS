@@ -1072,15 +1072,16 @@ def build_mcp(
                       ticket_id: str | None = None, domain: str | None = None, min_triage: str = "yellow",
                       shares: list[str] | None = None, domain_controller: str | None = None,
                       hostnames: dict[str, str] | None = None, protocol: str = "smb", nfs_uid: int = 0,
-                      nfs_gid: int = 0, nfs_gids: list[int] | None = None, nfs_privport: bool = True) -> dict:
+                      nfs_gid: int = 0, nfs_gids: list[int] | None = None, nfs_privport: bool = True,
+                      keep_files: bool = False, keep_max_files: int = 20, user_names: list[str] | None = None,
+                      user_names_from_directory: bool = False) -> dict:
         """Run Snaffler's classifiers over every readable share of one or more hosts and triage
-        the hits Black, Red, Yellow, Green (MITRE T1135, T1552). Reads only. hosts: up to 16
-        target IPs (the policy targets). credential_id: a depot login (password, NT hash or AES
-        key) or ticket_id: a Kerberos ticket; a key or a ticket also needs domain_controller (the
-        DC's IP) and hostnames (IP -> the host's DNS name). min_triage: the lowest kept. shares:
-        only these, by name. The plan carries each hit's metadata with its loot_id; the text
-        around a match is a file item in the depot. Nothing runs until the operator approves (or
-        a mandate covers it). The when and the what-next: playbook('snaffle')."""
+        the hits Black, Red, Yellow, Green (MITRE T1135, T1552). hosts: up to 16 target IPs.
+        credential_id (a depot password, NT hash or AES key) or ticket_id, or protocol nfs with
+        no login; a key or a ticket also needs domain_controller and hostnames (IP -> DNS name).
+        min_triage: the lowest kept. keep_files: also keep each hit's file in the depot, 48 KiB
+        at most (not 10 MB as Snaffler.exe). The text around a match is a file item in the depot.
+        Nothing runs until the operator approves (or a mandate covers it). playbook('snaffle')."""
         if protocol == "nfs" and (credential_id or ticket_id or username or domain):
             return {"error": "protocol nfs takes no login: leave credential_id, ticket_id, username and domain out"}
         if protocol != "nfs" and (credential_id is None) == (ticket_id is None):
@@ -1091,7 +1092,8 @@ def build_mcp(
                                   min_triage=min_triage, shares=shares, ticket_id=ticket_id,
                                   domain_controller=domain_controller, hostnames=hostnames, protocol=protocol,
                                   nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
-                                  requested_by="brain")
+                                  keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
+                                  user_names_from_directory=user_names_from_directory, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)
@@ -1834,6 +1836,11 @@ def build_mcp(
                 f"crow {lease.crow_id} ({lease.name}) runs on a model that is not the engagement's verified "
                 "local one, so it may not read the text of a share: triage from loot_list (kind=file) alone"
             )}
+        if any("kept_file" in item.tags for item in harness.loot.items.values() if item.id in set(loot_ids)):
+            # a kept file is a whole file off a share, not the text around a match: this tool is
+            # for the second; the brain reads the first with loot_get, and every read is recorded
+            return {"error": "one of these is a file snaffle kept whole (tag kept_file), not the text around "
+                             "a match: this tool does not read those"}
         try:
             items = harness.loot.reveal(loot_ids, f"crow:{lease.crow_id}" if lease else "brain", kinds=("file",))
         except DepotError as exc:

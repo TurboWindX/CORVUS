@@ -1432,3 +1432,199 @@ def test_an_nfs_run_with_a_kerberos_option_ends_at_the_command_line(capsys, monk
                         (["nfs://10.0.0.5/?uid=x"], "are numbers from 0 to 4294967295")):
         assert sc.main(argv) == 2, argv
         assert words in capsys.readouterr().err
+
+
+
+
+# -- keeping the files a rule hit (Snaffler's -m) and looking for account names (its -u) ----------------------------
+
+import hashlib  # noqa: E402
+
+
+def run_all(host, rules=None, **options) -> list:
+    """Everything the walk queues, in order: (kind, text), hit, error and file rows alike."""
+    out: queue.Queue = queue.Queue()
+    sc.classify_host(host, HOST, rules or sc.RuleSet.load(), sc.Options(**options), out, threading.Semaphore(2), sc.Stats())
+    items = []
+    while not out.empty():
+        items.append(out.get())
+    return items
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def lab_tree() -> tuple:
+    """The lab's files with real sizes and bytes, on a stand-in host: what samba.sh serves, the
+    certificate files included (read from the repository)."""
+    smb = server_host()
+    host = FakeHost(list(LAB_SHARES), {key: list(value) for key, value in smb.dirs.items()},
+                    {key: bytes(value) for key, value in smb.files.items()}, unreadable={"public" + BS + "locked"})
+    return host, smb
+
+
+def files_of(items: list) -> list:
+    return [text.split("\t") for kind, text in items if kind == "file"]
+
+
+def test_a_file_a_rule_hit_is_kept_under_the_directory_with_a_row_saying_so(tmp_path):
+    host, smb = lab_tree()
+    keep = tmp_path / "kept"
+    items = run_all(host, keep_dir=keep, keep_limit=10 * 1024 ** 2)
+    rows = files_of(items)
+    hit_files = {h.split("\t")[8] for kind, h in items if kind == "hit" and h.split("\t")[1] == "[File]"}
+    # one row per file that a rule hit, each once; the first column says what became of it. Every
+    # one is kept at Snaffler's own limit but the disk image, which is one byte over it
+    assert [row[0] for row in rows].count("KEPT") == 16 and [row[0] for row in rows].count("TOO BIG") == 1
+    assert [row[1] for row in rows if row[0] == "TOO BIG"] == [unc("public" + BS + "big.vmdk")]
+    assert {row[1] for row in rows} == hit_files and len(hit_files) == 17
+    web = [row for row in rows if row[1].endswith("scripts" + BS + "web.config")][0]
+    assert web == ["KEPT", unc("scripts" + BS + "web.config"), "63", str(10 * 1024 ** 2), "KeepDbConnStringPw",
+                   HOST + "/scripts/web.config", sha(smb.files["scripts" + BS + "web.config"]), ""]
+    # the file is there, under the host, the share and its path, and it is the file that was hit
+    assert (keep / web[5]).read_bytes() == smb.files["scripts" + BS + "web.config"]
+    stored = [row for row in rows if "#_as_#" in row[1]]
+    assert len(stored) == 1 and stored[0][5] == HOST + "/SCCMContentLib$/FileLib/ABCD/" + SCCM_HASH
+    assert stored[0][4] == "KeepCmdCredentials;KeepPassOrKeyInCode"      # a file with two hit lines: kept once, both named
+    # the keystore was not read for its hit (its name alone matched) and is read for the keeping
+    vault = [row for row in rows if row[1].endswith("Users" + BS + "admin" + BS + "vault.kdbx")][0]
+    assert vault[0] == "KEPT" and vault[4] == "KeepPassMgrsByExtension" and ("Users", "admin" + BS + "vault.kdbx") in host.read_calls
+    # every line the walk writes is as it was: the hit lines are the golden file's
+    hits = [h for kind, h in items if kind == "hit"]
+    assert len(hits) == 31 and not [h for h in hits if "KEPT" in h or "kept" in h]
+    # the count and the size limit, and what a row says then: six files are kept (the first six
+    # that fit), a file over the limit is never one of them and does not use up the count, and
+    # every file that would have fitted after the sixth gets LIMIT
+    items = run_all(lab_tree()[0], keep_dir=tmp_path / "few", keep_limit=100, keep_count=6)
+    rows = files_of(items)
+    statuses = {row[1]: row for row in rows}
+    assert [row[0] for row in rows].count("KEPT") == 6 and len(rows) == 17
+    assert all(int(row[2]) <= 100 for row in rows if row[0] == "KEPT")           # only what fits is kept
+    assert all(row[0] in ("TOO BIG", "LIMIT") for row in rows if int(row[2]) > 100)
+    assert statuses[unc("Users" + BS + "admin" + BS + "vault.kdbx")][0] == "TOO BIG"      # third hit file, 300 bytes
+    limit = [row for row in rows if row[0] == "LIMIT"]
+    assert limit and limit[0][7] == "over the count: at most 6 files are kept in one run"
+    assert [row[0] for row in rows].index("LIMIT") > [row[0] for row in rows].index("TOO BIG")
+    assert len([p for p in (tmp_path / "few").rglob("*") if p.is_file()]) == 6
+    items = run_all(lab_tree()[0], keep_dir=tmp_path / "small", keep_limit=100)
+    rows = {row[1].rsplit(BS, 1)[-1]: row for row in files_of(items)}
+    assert rows["web.config"][0] == "KEPT" and rows["empty.kdbx"][0] == "KEPT"      # 0 bytes: kept, empty
+    assert (tmp_path / "small" / rows["empty.kdbx"][5]).read_bytes() == b""
+    assert rows["vault.kdbx"][0] == "TOO BIG" and rows["vault.kdbx"][7] == "over the size limit: 300.0B, the limit is 100.0B"
+    assert rows["big.vmdk"][:4] == ["TOO BIG", unc("public" + BS + "big.vmdk"), str(10485761), "100"]
+    assert rows["lab-open.pem"][0] == "TOO BIG" and rows["utf32.ps1"][0] == "TOO BIG"     # 2803 and 104 bytes
+    # a file that opened for its hit and then cannot be read for the keeping: said of, and the
+    # walk goes on (a file that cannot even be open is no hit at all, as over SMB, so no row)
+    locked = FakeHost(["s"], {"s": [sc.Entry("vault.kdbx", False, 10), sc.Entry("a.kdbx", False, 3)]},
+                      {"s" + BS + "vault.kdbx": b"k" * 10, "s" + BS + "a.kdbx": b"k" * 3})
+    read = locked.read
+    locked.read = lambda share, path, limit: (_ for _ in ()).throw(OSError("STATUS_SHARING_VIOLATION")) \
+        if path == "vault.kdbx" else read(share, path, limit)
+    items = run_all(locked, keep_dir=tmp_path / "l")
+    rows = files_of(items)
+    assert sorted((row[0], row[1]) for row in rows) == [
+        ("KEPT", unc("s" + BS + "a.kdbx")), ("UNREADABLE", unc("s" + BS + "vault.kdbx"))]
+    assert [row[7] for row in rows if row[0] == "UNREADABLE"] == ["STATUS_SHARING_VIOLATION"]
+    # its hit line is still written, as it was
+    assert tripped([h for kind, h in items if kind == "hit"])[0][2:] == ("[File]", unc("s" + BS + "vault.kdbx"))
+    # without a directory to keep in: no row at all, and the walk is what it was
+    assert files_of(run_all(lab_tree()[0])) == [] and sc.Options().keep_dir is None
+    assert sc.Options().keep_limit == sc.KEEP_LIMIT == 10 * 1024 ** 2 and sc.Options().keep_count == 20
+
+
+def test_account_names_are_looked_for_in_the_text_of_the_files_that_are_read():
+    rules = sc.RuleSet.load()
+    assert sc.user_names(["svc_sql", "adm", "bad" + chr(10) + "name", "administrator", " svc_sql ", ""]) == [
+        "administrator", "svc_sql"]                     # six characters at least, once, nothing a line cannot carry
+    assert sc.user_patterns(["a.b", "c$d"]) == ["(| |'|\")(?:a\\.b|c\\$d)(| |'|\")"]   # Snaffler's, with its two empty groups
+    # one rule of this engine's own, since the default set has no KeepConfigRegexRed
+    rules.with_users(["svc_sql", "administrator", "x"])
+    (added,) = rules.added
+    assert added.name == sc.USER_RULE == "KeepDomainUserNames" and added.triage == "Red" and added.scope == "ContentsEnumeration"
+    assert rules.all[sc.USER_RULE] is added and "KeepConfigRegexRed" not in rules.all
+    host = FakeHost(["s"], {"s": [sc.Entry("web.config", False), sc.Entry("notes.txt", False), sc.Entry("vault.kdbx", False)]},
+                    {"s" + BS + "web.config": b'User Id=svc_sql;Password=x\nrun as Administrator\n',
+                     "s" + BS + "notes.txt": b"nothing here\n", "s" + BS + "vault.kdbx": b"svc_sql"})
+    hits, errors, _ = run(host, rules=rules, before=160, after=160)
+    # the rule runs on a file whose text is read, once, with every name it found; not on one that
+    # is not read for its content (the keystore: its name alone matched)
+    found = [h for h in hits if "KeepDomainUserNames" in h]
+    assert len(found) == 1 and found[0].split("\t")[8] == unc("s" + BS + "web.config")
+    # every name the file holds, both on the one line (the two contexts are joined with CRLF)
+    assert found[0].split("\t")[2] == "Red" and "run as Administrator" in found[0].split("\t")[9] \
+        and "svc_sql" in found[0].split("\t")[9]
+    # and nothing else changes: apart from that line, the rule set with the names writes what the
+    # one without them writes for the same files
+    plain_hits, _, _ = run(host, before=160, after=160)
+    assert [t for t in tripped(hits) if t[1] != sc.USER_RULE] == tripped(plain_hits) and tripped(plain_hits)
+    assert errors == []
+    # into the rule Snaffler names, when a rule set has it
+    target = sc.RuleSet.load().with_users(["svc_sql"])
+    custom = sc.RuleSet([sc.Rule({"RuleName": sc.USER_TARGET, "EnumerationScope": "ContentsEnumeration",
+                                  "MatchAction": "Snaffle", "MatchLocation": "FileContentAsString", "Triage": "Red",
+                                  "WordListType": "Regex", "WordList": [r"password"]})])
+    custom.with_users(["svc_sql"])
+    assert custom.added == [] and len(custom.all[sc.USER_TARGET].patterns) == 2 and custom.all[sc.USER_TARGET].matches("x svc_sql y")
+    # nothing long enough: no rule, and nothing changes for a file
+    plain = sc.RuleSet.load().with_users(["adm", "x"])
+    assert plain.added == [] and sc.USER_RULE not in plain.all
+    assert tripped(run(lab_host(), rules=plain)[0]) == tripped(run(lab_host())[0])
+
+
+class _OfflineHost(FakeHost):
+    """The lab's stand-in host as the run's own session: it connects, it is closed, and it writes
+    a share the way SMB does."""
+
+    protocol = "smb"
+
+    def __init__(self, login: dict, name: str = "") -> None:
+        tree, _ = lab_tree()
+        super().__init__(tree.shares, tree.dirs, tree.files, unreadable=tree.unreadable)
+        self.login = login
+
+    def connect(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def root(self, share: str) -> str:
+        return "\\\\" + HOST + BS + share
+
+
+def test_a_run_keeps_files_and_looks_for_names_from_the_command_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sc, "make_host", lambda host, login, name="": _OfflineHost(login))
+    keep, out = tmp_path / "k", tmp_path / "out"
+    names = tmp_path / "users.txt"
+    names.write_text("# service accounts\nsvc_sql\nadm\n\nadministrator\n", encoding="utf-8")
+    code = sc.main(["--no-progress", "-e", "-m", str(keep), "-l", "100", "--keep-count", "3", "--users", str(names),
+                    "-o", str(out), r"smb2+ntlm-password://CORP\jdoe:p@10.0.0.5", "10.0.0.5"])
+    assert code == 0
+    # the stats line counts what was kept; nothing of the account names or the files is printed
+    assert capsys.readouterr().out.endswith(" Kept 3 files\n")
+    (manifest,) = list(out.glob("Snaffler_files_*.tsv"))
+    raw = manifest.read_bytes()
+    assert raw.count(b"\r\n") == 17 and b"\n" not in raw.replace(b"\r\n", b"")
+    rows = [row.split("\t") for row in raw.decode("utf-8").split("\r\n") if row]
+    assert [row[0] for row in rows].count("KEPT") == 3 and len(rows) == 17 and rows[0][3] == "100"
+    assert all(int(row[2]) <= 100 for row in rows if row[0] == "KEPT") and rows[0][5] == "10.0.0.5/scripts/web.config"
+    results = (out / manifest.name.replace("_files_", "_")).read_text(encoding="utf-8")
+    assert "KeepDomainUserNames" not in results            # no lab file names those accounts
+    # the names on the command line's file, found: the lab's own reset.ps1 names CORP\svc_web, and
+    # the rule's text is the name it found (no characters asked for around it)
+    names.write_text("svc_web\n", encoding="utf-8")
+    out2 = tmp_path / "out2"
+    sc.main(["--no-progress", "-e", "--users", str(names), "--user-min-len", "4", "-o", str(out2),
+             r"smb2+ntlm-password://CORP\jdoe:p@10.0.0.5", "10.0.0.5"])
+    (written,) = list(out2.glob("Snaffler_2*.tsv"))
+    found = [row.split("\t") for row in written.read_text(encoding="utf-8").splitlines() if "KeepDomainUserNames" in row]
+    assert len(found) == 1 and (found[0][2], found[0][8], found[0][9]) == (
+        "Red", unc("scripts" + BS + "reset.ps1"), "svc_web")
+    assert "KeepDomainUserNames" not in manifest.read_text(encoding="utf-8")   # the first run: nothing names those
+    # a names file that is not there, and a name shorter than the minimum: said, or quietly not looked for
+    assert sc.main(["--users", str(tmp_path / "nowhere"), r"smb2+ntlm-password://CORP\jdoe:p@10.0.0.5", "10.0.0.5"]) == 1
+    assert "the rules could not be read" in capsys.readouterr().err
+    parsed = sc.build_parser().parse_args(["-m", "/k", "-l", "49152", "--keep-count", "50", "--users", "/u", "--user-min-len", "5",
+                                          r"smb2+ntlm-nt://a:bb@h", "10.0.0.9"])
+    assert (parsed.keep, parsed.keep_limit, parsed.keep_count, parsed.users, parsed.user_min_len) == ("/k", 49152, 50, "/u", 5)

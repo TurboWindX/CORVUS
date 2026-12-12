@@ -33,11 +33,15 @@ def _now() -> datetime:
 
 
 def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
-    """The only place a snaffle result is handled. The records (the text around each match) go to
-    the depot; the plan and the evidence log get the hits' metadata, each with its depot id."""
+    """The only place a snaffle result is handled. The records (the text around each match) and,
+    when the plan asked for it, the files themselves go to the depot; the plan and the evidence
+    log get the hits' metadata, each with its depot id -- and, for a kept file, the depot id of
+    the file. A kept file's bytes are the client's data, like the text around a match: they exist
+    in the depot, sealed, and in no other place the core writes."""
     result = result if isinstance(result, dict) else {}
     hits = [hit for hit in (result.get("hits") or []) if isinstance(hit, dict)]
     records = [record for record in (result.get("records") or []) if isinstance(record, dict)]
+    files = [file for file in (result.get("files") or []) if isinstance(file, dict)]
     ids: list[str] = []
     if records:
         stored = engine.depot.add_records(
@@ -45,11 +49,43 @@ def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
             note="Snaffler hit: the text around the rule's match; untrusted, read from a share",
         )
         ids = [str(loot_id) for loot_id in (stored.get("ids") or [])]
+    # the kept files, one item a file, each tied to the hit whose file it is (the hit's own id)
+    kept_rows: list[tuple[int, dict]] = []
+    seen: set[str] = set()
+    for number, hit in enumerate(hits):
+        unc = str(hit.get("unc") or "")
+        if not hit.get("file_kept") or not unc or unc in seen:
+            continue
+        file = next((f for f in files if f.get("unc") == unc), None)
+        if file is None:
+            continue
+        seen.add(unc)
+        kept_rows.append((number, file))
+    file_ids: list[str] = []
+    if kept_rows:
+        stored = engine.depot.add_records(
+            [{"kind": "file", "value": str(file.get("b64") or ""), "account": "", "realm": "", "hash_type": "",
+              "label": str(hits[number]["unc"])[:500] + " (the file itself)", "found_on": [str(hits[number].get("host") or "")],
+              "works_on": [], "tags": ["snaffle", "kept_file"],
+              "meta": {"rule": str(file.get("rules") or ""), "size": str(file.get("size") or "0"),
+                       "sha256": str(file.get("sha256") or ""), "encoding": "base64",
+                       "hit_loot_id": ids[number] if number < len(ids) else ""},
+              "valid": False, "line": 0} for number, file in kept_rows],
+            origin=f"snaffle:{plan.id}", tool=snaffle.TOOL, with_ids=True,
+            note="Snaffler hit: the file itself, base64; untrusted, read from a share",
+        )
+        file_ids = [str(loot_id) for loot_id in (stored.get("ids") or [])]
     shown = []
     for number, hit in enumerate(hits):
         row = {key: hit.get(key) for key in ("host", "share", "path", "triage", "rule", "size", "last_write", "manual_pull")}
         if number < len(ids):
             row["loot_id"] = ids[number]
+        if "file_kept" in hit:
+            row["file_kept"] = bool(hit["file_kept"])
+            row["file_why"] = snaffle._clean(str(hit.get("file_why") or ""), 200)
+        for kept_number, (hit_number, _) in enumerate(kept_rows):
+            if hit_number == number and kept_number < len(file_ids):
+                row["file_loot_id"] = file_ids[kept_number]
         shown.append(row)
     counts = {str(key): int(value) for key, value in (result.get("counts") or {}).items()}
     hosts = sorted({str(hit.get("host")) for hit in shown})
@@ -57,6 +93,10 @@ def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
         "hosts": hosts, "hits": len(shown), "counts": counts, "total": int(result.get("total") or 0),
         "eligible": int(result.get("eligible") or 0), "truncated": bool(result.get("truncated")),
     }
+    if "file_counts" in result:
+        # how many hit files were kept, and why the others were not (counts only: no path, no text)
+        body["kept_files"] = len(file_ids)
+        body["file_counts"] = {str(key): int(value) for key, value in (result.get("file_counts") or {}).items()}
     raw_dir = engine.raw_dir / plan.id
     raw_dir.mkdir(parents=True, exist_ok=True)
     (raw_dir / f"{step.id}.json").write_text(json.dumps({**body, "files": shown}, indent=2), encoding="utf-8")
@@ -76,6 +116,8 @@ acting.register(Acting(
     started_extra=lambda spec, request: {
         "argv": snaffle.render_command(request),  # the login is masked
         "credential_id": spec.credential_id,
+        "keep_files": spec.keep_files,
+        "user_names": len(spec.user_names or []),
     },
     run=lambda runner, request: runner.run_snaffle(request),
     ingest=_snaffle_ingest,
@@ -97,6 +139,10 @@ def create_snaffle(
     domain: str | None = None,
     min_triage: str = "yellow",
     shares: list[str] | None = None,
+    keep_files: bool = False,
+    keep_max_files: int = snaffle.KEEP_FILES,
+    user_names: list[str] | None = None,
+    user_names_from_directory: bool = False,
     domain_controller: str | None = None,
     hostnames: dict[str, str] | None = None,
     requested_by: str = "brain",
@@ -109,17 +155,33 @@ def create_snaffle(
     `protocol: nfs`, there is no login at all: the exports are walked with CORVUS's own NFSv3
     client, AUTH_SYS asserts the uid and gids given (`nfs_uid`, `nfs_gid`, `nfs_gids`, 0 and 0 by
     default) and authenticates nothing; the plan keeps the SMB plan's class (auth_traverse), since
-    the same files are exposed. With `shares`, only those are walked (over NFS, the exports' paths).
+    the same files are exposed. With `shares`, only those are walked (over NFS,     `shares`, only those are walked (over NFS, the exports' paths).
+    `keep_files` keeps the files a rule hit, at most `keep_max_files` of them and 48 KiB each: each
+    goes into the depot sealed, as a file item tied to its hit. That is below Snaffler.exe, whose
+    -l keeps up to 10 MB: a kept file is a depot item, and a depot item's value is at most 64 KiB.
+    `user_names` are account names looked for in files' text (Snaffler's -u); with
+    `user_names_from_directory` they are the ones Snaffler's tests pick from the directory the
+    engagement has collected, if there is one.
     Scope, the autonomy ceiling and operator approval gate it."""
     from .engine import PlaybookError  # local import avoids an import cycle at module load
 
     if "snaffle" not in engine.playbooks:
         raise PlaybookError("the snaffle playbook is not available")
+    if user_names_from_directory:
+        if user_names:
+            raise PlaybookError("give user_names, or user_names_from_directory, not both")
+        directory = getattr(engine, "directory", None)
+        if directory is None or not directory.loaded:
+            raise PlaybookError("user_names_from_directory needs a collected directory: collect one first")
+        user_names = directory.interesting_users()["users"]
+        if not user_names:
+            raise PlaybookError("the collected directory has no account Snaffler's tests pick (adminCount, a password that never expires, no pre-authentication, delegation, or a service-like name)")
     try:
         spec = snaffle.SnaffleSpec(
             hosts=hosts, username=username, credential_id=credential_id, ticket_id=ticket_id, domain=domain,
             min_triage=min_triage, shares=shares, domain_controller=domain_controller, hostnames=hostnames,
             protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
+            keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
         )
     except ValueError as exc:
         raise PlaybookError(str(exc).replace("Value error, ", "")) from exc
@@ -175,6 +237,8 @@ def create_snaffle(
                                            and engine.depot.items[credential_id].kind.value == "key")),
             "domain_controller": spec.domain_controller, "hostnames": spec.hostnames or {},
             "protocol": spec.protocol,
+            "keep_files": spec.keep_files, "keep_max_files": spec.keep_max_files if spec.keep_files else 0,
+            "user_names": len(spec.user_names or []), "user_names_from_directory": user_names_from_directory,
             # what AUTH_SYS asserts over NFS: no secret, so it is on record like the command is
             "nfs": ({"uid": spec.nfs_uid, "gid": spec.nfs_gid, "gids": spec.nfs_gids,
                      "privport": spec.nfs_privport} if spec.protocol == "nfs" else None),

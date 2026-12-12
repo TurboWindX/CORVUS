@@ -71,6 +71,24 @@ is the authority for what it does):
   * A file of an SCCM content library is reported under the name of the pointer that led to it:
     its path column is the stored file's path, then `#_as_#`, then the pointer's path without
     `.INI` (so a hash-named file is read with the rules of a `Deploy.ps1`).
+  * KEEPING THE FILES A RULE HITS (`keep_files`, `keep_max_files`; Snaffler's -m). The classifier
+    copies every file a rule hit under the job's workspace (`-m`, `-l 49152`, `--keep-count N`),
+    the job reads them back, bounded again there (the path under the workspace, the size, the
+    digest), and returns them inside its result as base64; the ingest files each into the depot,
+    sealed, as a file item tied to its hit (`file_loot_id` on the hit, `hit_loot_id` on the item).
+    THE LIMIT, IN PLAIN WORDS: at most 48 KiB a file and 20 files a plan (50 at most). That is
+    BELOW Snaffler.exe, whose -l keeps up to 10 MB. A kept file is a depot item, and a depot item's
+    value is at most 64 KiB (depot.MAX_VALUE); a binary file rides as base64, which grows by a
+    third, so 48 KiB of file. Scripts, configs, answer files, small keystores and certificates fit;
+    disk images and dumps (vmdk, vhdx, dmp) do not. A hit whose file was not kept says so on the
+    hit (`file_kept` false, `file_why`: too big, over the count, could not be read), never in the
+    hit line's own text, which is the client's text around the match and stays as it was.
+  * ACCOUNT NAMES (`user_names`, or `user_names_from_directory`; Snaffler's -u). Account names to
+    look for in files' text; with the second, the ones Snaffler's own tests pick from the directory
+    the engagement has collected (Directory.interesting_users: adminCount, a password that never
+    expires, no pre-authentication, delegation, or a service-like name). They are written into a
+    file in the job's workspace (too many for a command line), and found names are Red hits under
+    the rule KeepDomainUserNames.
   * Kerberos, on the convention of tools/fileread.py and tools/secretsdump.py: a password or an
     NT hash is an NTLM login; an AES key (a depot `key`) or a ticket (a depot `ticket`) is a
     Kerberos login, and then the plan also carries `domain_controller` (the DC's address: the job
@@ -136,6 +154,8 @@ Windows file server):
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -148,7 +168,8 @@ from .tickets import check_fqdn
 from .logins import sam
 from ..policy.scope import ActionClass
 
-ACTION_CLASS = ActionClass.auth_traverse  # an authenticated read: nothing is changed, nothing is kept
+ACTION_CLASS = ActionClass.auth_traverse  # an authenticated read: nothing is changed on the host (a kept
+                                              # file is read off it, as read_files reads, and sealed in the depot)
 # NFS keeps the SMB plan's class. AUTH_SYS asserts a uid and authenticates nothing, which reads
 # like enumeration; but an anonymous read of an export exposes the same files as a logged-in read
 # over SMB, and the lower class would let autonomy approve it where it does not approve the SMB
@@ -168,6 +189,21 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 CONTEXT_CHARS = 160     # on each side of a match: enough to judge a line, not a file
 WORKERS = 16            # the tool's own default is 100 parallel connections
 DOWNLOADS_TOTAL, DOWNLOADS_PER_HOST = 4, 2
+# Keeping the files a rule hit (Snaffler's -m). A kept file becomes an item in CORVUS's depot, and
+# a depot item's value may be 64 KiB (depot.MAX_VALUE): binary has to ride as base64, which grows
+# by a third, so 48 KiB of file is the most that fits. Snaffler.exe's -l keeps up to 10 MB: this
+# is below it, on purpose and for that reason -- scripts, configs, answer files, small keystores
+# and certificates fit; disk images and dumps do not.
+KEEP_BYTES = 48 * 1024
+KEEP_FILES = 20              # the most files one plan keeps; 50 at most (fileread's MAX_FILES)
+KEEP_FILES_MAX = 50
+# Account names to look for in files' text (Snaffler's -u)
+USER_MIN_LEN = 6             # Snaffler's DomainUserMinLen
+MAX_USER_NAMES = 5000
+USER_NAME = re.compile(r"^[^\x00-\x1f\x7f]{1,256}$")
+# the first column of the kept-files file: what became of a file a rule hit
+FILE_STATUSES = ("KEPT", "TOO_BIG", "LIMIT", "UNREADABLE", "NOT_WRITTEN", "CHANGED", "NOT_FOUND")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 # Snaffler's triage, most urgent first. A hit is kept when its triage is at or above `min_triage`.
 TRIAGE = ("black", "red", "yellow", "green", "gray")
@@ -237,6 +273,22 @@ def _check_gids(value) -> list[int]:
     return gids
 
 
+def _check_user_names(value: list[str] | None) -> list[str] | None:
+    """Account names to look for in files' text: given once each, in any letter case; nothing a
+    line cannot carry. Left out or empty is None."""
+    if not value:
+        return None
+    out: list[str] = []
+    for name in value:
+        name = str(name).strip()
+        if not name or name.lower() in {n.lower() for n in out}:
+            continue
+        if not USER_NAME.match(name):
+            raise ValueError("user_names: an account name has no control character and at most 256 characters")
+        out.append(name)
+    return out or None
+
+
 def _check_nfs(spec) -> None:
     """Called from each model's _coherent: what goes with NFS, and what must be left at its default
     for SMB. NFS has no login here: AUTH_SYS asserts a uid and gids and proves nothing."""
@@ -292,6 +344,9 @@ class SnaffleSpec(BaseModel):
     nfs_gid: int = 0
     nfs_gids: list[int] | None = None      # left out: none; kept on the model as a list
     nfs_privport: bool = True    # a source port under 1024, as many servers require
+    keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, 48 KiB each)
+    keep_max_files: int = Field(default=KEEP_FILES, ge=1, le=KEEP_FILES_MAX)
+    user_names: list[str] | None = Field(default=None, max_length=MAX_USER_NAMES)   # to look for in files' text
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
@@ -302,6 +357,7 @@ class SnaffleSpec(BaseModel):
     _protocol = field_validator("protocol")(_check_protocol)
     _numbers = field_validator("nfs_uid", "nfs_gid")(_check_number)
     _gids = field_validator("nfs_gids")(_check_gids)
+    _users = field_validator("user_names")(_check_user_names)
 
     @field_validator("credential_id", "ticket_id")
     @classmethod
@@ -355,7 +411,8 @@ class SnaffleSpec(BaseModel):
             hosts=self.hosts, username=self.username, domain=self.domain, min_triage=self.min_triage,
             shares=self.shares, domain_controller=self.domain_controller, hostnames=self.hostnames,
             protocol=self.protocol, nfs_uid=self.nfs_uid, nfs_gid=self.nfs_gid, nfs_gids=self.nfs_gids or [],
-            nfs_privport=self.nfs_privport, **secret,
+            nfs_privport=self.nfs_privport, keep_files=self.keep_files, keep_max_files=self.keep_max_files,
+            user_names=self.user_names, **secret,
         )
 
 
@@ -382,6 +439,9 @@ class SnaffleRequest(TicketLogin, BaseModel):
     nfs_gid: int = 0
     nfs_gids: list[int] | None = None      # left out: none; kept on the model as a list
     nfs_privport: bool = True
+    keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, 48 KiB each)
+    keep_max_files: int = Field(default=KEEP_FILES, ge=1, le=KEEP_FILES_MAX)
+    user_names: list[str] | None = Field(default=None, max_length=MAX_USER_NAMES)   # to look for in files' text
     max_hits: int = Field(default=MAX_HITS, ge=1, le=1000)
     # exactly one login over SMB, none over NFS (ccache_b64 comes with TicketLogin)
     password: str | None = None
@@ -402,6 +462,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
     _protocol = field_validator("protocol")(_check_protocol)
     _numbers = field_validator("nfs_uid", "nfs_gid")(_check_number)
     _gids = field_validator("nfs_gids")(_check_gids)
+    _users = field_validator("user_names")(_check_user_names)
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleRequest:
@@ -480,10 +541,16 @@ class SnaffleRequest(TicketLogin, BaseModel):
 # -- the command line ---------------------------------------------------------------------------------------
 
 
-def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False) -> list[str]:
+def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False,
+              users_file: str | None = None) -> list[str]:
     """The share classifier's command line for the hosts. Results and errors go under `out_dir`, inside the
     job's workspace; a file it reads to look inside is held in its memory and never written. With
-    `shares`, only those are walked, asked for by name; without it the host's own list is."""
+    `shares`, only those are walked, asked for by name; without it the host's own list is. With
+    `keep_files`, the files a rule hit are copied under `base` (the job's workspace, shredded with
+    it), 48 KiB each and at most keep_max_files of them; with `user_names`, they are read from
+    `users_file`, which the job wrote into its workspace (they are too many for a command line)."""
+    if req.user_names and not users_file:
+        raise ValueError("user_names need users_file: the job writes them into its workspace")
     named = ",".join(req.shares) if req.shares else None
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
@@ -494,6 +561,8 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         *(["--shares", named] if named else []),
         # a Kerberos login: the KDC by address, and each host by the name its ticket is for
         *(["--dc", req.domain_controller, "--hostnames", req.named()] if req.kerberos() else []),
+        *(["-m", base, "-l", str(KEEP_BYTES), "--keep-count", str(req.keep_max_files)] if req.keep_files else []),
+        *(["--users", users_file, "--user-min-len", str(USER_MIN_LEN)] if req.user_names else []),
         "-b", base, "-o", out_dir,
         req.url(mask),
         *req.hosts,
@@ -502,7 +571,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     # (on Windows it would carry a colon and backslashes): both are exempt from the structural
     # check; the share names are checked where the request is made (a share may be named with
     # spaces, a dollar or brackets). Every other argument must be plain.
-    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named}
+    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, users_file}
     for arg in argv:
         if arg in exempt:
             continue
@@ -513,7 +582,8 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
 
 def render_command(req: SnaffleRequest) -> str:
     """The command the plan shows."""
-    return " ".join(build_argv(req, out_dir="<workspace>/out", base="<workspace>/dl", mask=True))
+    return " ".join(build_argv(req, out_dir="<workspace>/out", base="<workspace>/dl", mask=True,
+                                users_file="<workspace>/users.txt"))
 
 
 # -- reading what the classifier wrote -------------------------------------------------------------------------------------------------------------------------------
@@ -612,7 +682,7 @@ def collect(lines: list[str], *, hosts: set[str], min_triage: str, max_hits: int
         meta["file"] = hit["unc"]
         if hit["manual_pull"]:
             tags.append("manual_pull")
-        hits.append({key: hit[key] for key in ("host", "share", "path", "triage", "rule", "size", "last_write", "manual_pull")})
+        hits.append({key: hit[key] for key in ("host", "share", "path", "unc", "triage", "rule", "size", "last_write", "manual_pull")})
         records.append({
             "kind": "file" if hit["kind"] == "file" else "share",
             "value": hit["context"], "account": "", "realm": "", "hash_type": "", "label": hit["unc"],
@@ -620,3 +690,95 @@ def collect(lines: list[str], *, hosts: set[str], min_triage: str, max_hits: int
         })
     return {"hits": hits, "records": records, "counts": counts,
             "total": sum(counts.values()), "eligible": eligible, "truncated": eligible > len(hits)}
+
+
+# -- keeping the files a rule hit: the classifier's third file, and what the job returns ----------------------
+
+
+def write_users(path: Path, names: list[str]) -> None:
+    """The account names for the classifier, one a line, inside the job's workspace."""
+    path.write_text("\n".join(name for name in names if name.strip()) + "\n", encoding="utf-8", newline="\n")
+
+
+def read_file_rows(out_dir: Path) -> list[dict]:
+    """The kept-files file (Snaffler_files_<time>.tsv): one row per file a rule hit, saying what
+    became of it. Each as {status, host, share, path, unc, size, limit, rules, kept, sha256, why}.
+    A row that is not shaped as the classifier writes one is left out."""
+    rows: list[dict] = []
+    if not out_dir.is_dir():
+        return rows
+    for path in sorted(out_dir.glob("Snaffler_files_*.tsv")):
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = raw.split("\t")
+            if len(parts) < 8 or parts[0] not in ("KEPT", "TOO BIG", "LIMIT", "UNREADABLE", "NOT WRITTEN"):
+                continue
+            unc = parts[1]
+            found = _UNC.match(unc) or _NFS_PATH.match(unc)
+            if found is None:
+                continue
+            rows.append({
+                "status": parts[0].replace(" ", "_"), "unc": unc[:500], "size": parts[2] if parts[2].isdigit() else "0",
+                "limit": parts[3] if parts[3].isdigit() else "0", "rules": _clean(parts[4], 400),
+                "kept": parts[5][:500], "sha256": parts[6] if _HEX64.match(parts[6]) else "",
+                "why": _clean(parts[7], 200),
+                "host": found.group("host"), "share": found.group("share"), "path": found.group("path") or "",
+            })
+    return rows
+
+
+def load_kept(base: Path, rows: list[dict], limit: int = KEEP_BYTES, count: int = KEEP_FILES_MAX) -> list[dict]:
+    """The files the classifier kept, as base64, read from under the job's workspace and bounded
+    again here, where it matters: a row's file is taken only if it is where the row says (a path
+    under `base`, with no `..` and no root), is no larger than `limit`, and has the digest the row
+    gives; a row whose file fails one of these is marked and its file is not returned."""
+    kept: list[dict] = []
+    root = base.resolve()
+    for row in rows:
+        if row["status"] != "KEPT":
+            continue
+        if len(kept) >= count:
+            row["status"], row["why"] = "LIMIT", "over the count the plan set"
+            continue
+        target = base / row["kept"]
+        try:
+            inside = target.resolve().is_relative_to(root) and ".." not in target.parts
+        except OSError:
+            inside = False
+        if not inside:
+            row["status"], row["why"] = "NOT_FOUND", "not where the classifier said it put it"
+            continue
+        try:
+            data = target.read_bytes()
+        except OSError:
+            row["status"], row["why"] = "NOT_FOUND", "not under the job's workspace"
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if len(data) > limit:
+            row["status"], row["why"] = "TOO_BIG", "larger than the %d bytes the plan keeps" % limit
+            continue
+        if row["sha256"] and row["sha256"] != digest:
+            row["status"], row["why"] = "CHANGED", "not the file the classifier read (its digest differs)"
+            continue
+        row["sha256"], row["size"] = digest, str(len(data))
+        kept.append({"host": row["host"], "share": row["share"], "path": row["path"], "unc": row["unc"],
+                     "size": str(len(data)), "sha256": digest, "rules": row["rules"], "b64": base64.b64encode(data).decode("ascii")})
+    return kept
+
+
+def tie_files(hits: list[dict], rows: list[dict]) -> dict:
+    """Say on each hit what became of its file (file_kept, file_why), from the kept-files rows, and
+    count the rows by what became of them. A hit whose file has no row (the plan did not ask to
+    keep files) is left as it is."""
+    by_unc: dict[str, dict] = {}
+    for row in rows:
+        by_unc.setdefault(row["unc"], row)
+    counts = {status.lower(): 0 for status in FILE_STATUSES}
+    for row in rows:
+        counts[row["status"].lower()] = counts.get(row["status"].lower(), 0) + 1
+    for hit in hits:
+        row = by_unc.get(hit["unc"])
+        if row is None:
+            continue
+        hit["file_kept"] = row["status"] == "KEPT"
+        hit["file_why"] = "" if hit["file_kept"] else (row["why"] or row["status"].lower())
+    return {"file_counts": counts, "file_rows": len(rows)}

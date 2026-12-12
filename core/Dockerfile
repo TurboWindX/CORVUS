@@ -336,7 +336,10 @@ RUN cd /tmp \
        'smb2+kerberos+aes128://CORP\u:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd@10.0.0.5' 10.0.0.5 2>&1 | grep -q "is not one" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'smb2+ntlm-password://CORP\u:p@10.0.0.5' 10.0.0.5 2>&1 \
        | grep -q "go with a Kerberos login only" \
-    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import parse_url, kerberos_arguments; assert kerberos_arguments({**parse_url('smb2+kerberos+ccache://CORP' + chr(92) + 'u@10.0.0.5'), 'dc': '10.0.0.1'}) == {'password': '', 'kdcHost': '10.0.0.1', 'useCache': True}"
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import parse_url, kerberos_arguments; assert kerberos_arguments({**parse_url('smb2+kerberos+ccache://CORP' + chr(92) + 'u@10.0.0.5'), 'dc': '10.0.0.1'}) == {'password': '', 'kdcHost': '10.0.0.1', 'useCache': True}" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.shareclass as s; assert s.user_names(['svc_web', 'adm', 'svc_web', 'x']) == ['svc_web']; assert s.user_patterns(['svc_web'], 6) == ['(| |' + chr(39) + '|\")(?:svc_web)(| |' + chr(39) + '|\")']; assert (s.KEEP_LIMIT, s.KEEP_COUNT) == (10485760, 20); r = s.RuleSet.load().with_users(['svc_web']); assert r.added and r.added[0].name == 'KeepDomainUserNames' and r.added[0].matches('as CORP' + chr(92) + 'svc_web here') and not r.added[0].matches('the adm account')" \
+    && python -c "from turboharness.tools.snaffle import KEEP_BYTES, KEEP_FILES, KEEP_FILES_MAX; assert (KEEP_BYTES, KEEP_FILES, KEEP_FILES_MAX) == (49152, 20, 50); from turboharness.depot import MAX_VALUE; assert 4 * KEEP_BYTES <= 3 * MAX_VALUE" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--keep-count"
 # The mount point of the pivot-ssh control volume, owned by the uid that service runs as: a new
 # named volume takes the ownership of the directory the image has there (the service cannot make
 # the socket in a directory root owns, and it holds no capability to take one).

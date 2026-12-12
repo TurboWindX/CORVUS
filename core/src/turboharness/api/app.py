@@ -603,6 +603,10 @@ class SnaffleBody(BaseModel):
     nfs_gid: int = 0
     nfs_gids: list[int] | None = None
     nfs_privport: bool = True   # a source port under 1024, as many servers require
+    keep_files: bool = False    # keep the files a rule hit: at most keep_max_files, 48 KiB each, into the depot
+    keep_max_files: int = 20
+    user_names: list[str] | None = None       # account names looked for in files' text (Snaffler's -u)
+    user_names_from_directory: bool = False   # or the ones Snaffler's tests pick from the collected directory
 
 
 class ResolveBody(BaseModel):
@@ -1674,7 +1678,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 domain=body.domain, min_triage=body.min_triage, shares=body.shares,
                 ticket_id=body.ticket_id, domain_controller=body.domain_controller, hostnames=body.hostnames,
                 protocol=body.protocol, nfs_uid=body.nfs_uid, nfs_gid=body.nfs_gid, nfs_gids=body.nfs_gids,
-                nfs_privport=body.nfs_privport, requested_by=who,
+                nfs_privport=body.nfs_privport, keep_files=body.keep_files, keep_max_files=body.keep_max_files,
+                user_names=body.user_names, user_names_from_directory=body.user_names_from_directory, requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
