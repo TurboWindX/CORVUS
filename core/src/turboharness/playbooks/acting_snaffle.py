@@ -97,10 +97,26 @@ def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
         # how many hit files were kept, and why the others were not (counts only: no path, no text)
         body["kept_files"] = len(file_ids)
         body["file_counts"] = {str(key): int(value) for key, value in (result.get("file_counts") or {}).items()}
+    # a dry run opened no file: said on the result, so nothing downstream expects text around a match
+    if result.get("dry_run"):
+        body["dry_run"] = True
+    listed = result.get("listed") if isinstance(result.get("listed"), dict) else None
+    rows = [row for row in (listed.get("listing") or []) if isinstance(row, dict)] if listed is not None else []
+    shares = [share for _, share in sorted((listed.get("shares") or {}).items()) if isinstance(share, dict)] \
+        if listed is not None else []
+    if listed is not None:
+        # the listing (file_list): names, sizes and times, which the hit lines carry too -- so the
+        # rows are the plan's, bounded where the job bounded them. The evidence log gets the counts:
+        # every row was counted there, also past the bound.
+        body["listed"] = {"rows": int(listed.get("rows") or 0), "kept": len(rows), "cut": bool(listed.get("cut")),
+                          "shares": len(shares), "truncated": int(listed.get("rows") or 0) > len(rows)}
     raw_dir = engine.raw_dir / plan.id
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / f"{step.id}.json").write_text(json.dumps({**body, "files": shown}, indent=2), encoding="utf-8")
-    return IngestResult(evidence=body, result={**body, "files": shown}, coverage_ports="snaffle")
+    written = {**body, "files": shown}
+    if listed is not None:
+        written.update(listing=rows, listing_shares=shares)
+    (raw_dir / f"{step.id}.json").write_text(json.dumps(written, indent=2), encoding="utf-8")
+    return IngestResult(evidence=body, result=written, coverage_ports="snaffle")
 
 
 acting.register(Acting(
@@ -118,6 +134,7 @@ acting.register(Acting(
         "credential_id": spec.credential_id,
         "keep_files": spec.keep_files,
         "user_names": len(spec.user_names or []),
+        "dry_run": spec.dry_run, "file_list": spec.file_list, "timeout_s": spec.timeout_s,
     },
     run=lambda runner, request: runner.run_snaffle(request),
     ingest=_snaffle_ingest,
@@ -143,6 +160,9 @@ def create_snaffle(
     keep_max_files: int = snaffle.KEEP_FILES,
     user_names: list[str] | None = None,
     user_names_from_directory: bool = False,
+    dry_run: bool = False,
+    file_list: bool = False,
+    timeout_s: int = snaffle.TIMEOUT_S,
     domain_controller: str | None = None,
     hostnames: dict[str, str] | None = None,
     requested_by: str = "brain",
@@ -155,13 +175,18 @@ def create_snaffle(
     `protocol: nfs`, there is no login at all: the exports are walked with CORVUS's own NFSv3
     client, AUTH_SYS asserts the uid and gids given (`nfs_uid`, `nfs_gid`, `nfs_gids`, 0 and 0 by
     default) and authenticates nothing; the plan keeps the SMB plan's class (auth_traverse), since
-    the same files are exposed. With `shares`, only those are walked (over NFS,     `shares`, only those are walked (over NFS, the exports' paths).
+    the same files are exposed. With `shares`, only those are walked (over NFS, the exports' paths).
     `keep_files` keeps the files a rule hit, at most `keep_max_files` of them and 48 KiB each: each
     goes into the depot sealed, as a file item tied to its hit. That is below Snaffler.exe, whose
     -l keeps up to 10 MB: a kept file is a depot item, and a depot item's value is at most 64 KiB.
     `user_names` are account names looked for in files' text (Snaffler's -u); with
     `user_names_from_directory` they are the ones Snaffler's tests pick from the directory the
     engagement has collected, if there is one.
+    `dry_run` opens no file: the shares are walked and every file is judged by its name, extension
+    and path alone, so no byte of any file leaves the host (it keeps none and looks for no account
+    name). `file_list` adds a row for every share, folder and file the walk saw, hit or not: the
+    plan carries the first thousand (names, sizes, times) and counts every one, per share.
+    `timeout_s` is the wait on one connection, in seconds (30 by default).
     Scope, the autonomy ceiling and operator approval gate it."""
     from .engine import PlaybookError  # local import avoids an import cycle at module load
 
@@ -182,6 +207,7 @@ def create_snaffle(
             min_triage=min_triage, shares=shares, domain_controller=domain_controller, hostnames=hostnames,
             protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
             keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
+            dry_run=dry_run, file_list=file_list, timeout_s=timeout_s,
         )
     except ValueError as exc:
         raise PlaybookError(str(exc).replace("Value error, ", "")) from exc
@@ -239,6 +265,7 @@ def create_snaffle(
             "protocol": spec.protocol,
             "keep_files": spec.keep_files, "keep_max_files": spec.keep_max_files if spec.keep_files else 0,
             "user_names": len(spec.user_names or []), "user_names_from_directory": user_names_from_directory,
+            "dry_run": spec.dry_run, "file_list": spec.file_list, "timeout_s": spec.timeout_s,
             # what AUTH_SYS asserts over NFS: no secret, so it is on record like the command is
             "nfs": ({"uid": spec.nfs_uid, "gid": spec.nfs_gid, "gids": spec.nfs_gids,
                      "privport": spec.nfs_privport} if spec.protocol == "nfs" else None),

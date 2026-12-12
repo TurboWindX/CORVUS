@@ -1594,7 +1594,7 @@ class _OfflineHost(FakeHost):
 
 
 def test_a_run_keeps_files_and_looks_for_names_from_the_command_line(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(sc, "make_host", lambda host, login, name="": _OfflineHost(login))
+    monkeypatch.setattr(sc, "make_host", lambda host, login, name="", timeout=sc.TIMEOUT: _OfflineHost(login))
     keep, out = tmp_path / "k", tmp_path / "out"
     names = tmp_path / "users.txt"
     names.write_text("# service accounts\nsvc_sql\nadm\n\nadministrator\n", encoding="utf-8")
@@ -1628,3 +1628,197 @@ def test_a_run_keeps_files_and_looks_for_names_from_the_command_line(tmp_path, m
     parsed = sc.build_parser().parse_args(["-m", "/k", "-l", "49152", "--keep-count", "50", "--users", "/u", "--user-min-len", "5",
                                           r"smb2+ntlm-nt://a:bb@h", "10.0.0.9"])
     assert (parsed.keep, parsed.keep_limit, parsed.keep_count, parsed.users, parsed.user_min_len) == ("/k", 49152, 50, "/u", 5)
+
+
+# -- a dry run, the listing, and the timeout ------------------------------------------------------------------
+
+import collections  # noqa: E402
+import sys  # noqa: E402
+
+BS = chr(92)
+
+
+def _all(out: queue.Queue) -> list:
+    """Everything a walk queued, as (kind, text)."""
+    items = []
+    while not out.empty():
+        items.append(out.get())
+    return items
+
+
+def _walk(host, **options) -> tuple:
+    out: queue.Queue = queue.Queue()
+    stats = sc.Stats()
+    sc.classify_host(host, HOST, sc.RuleSet.load(), sc.Options(**options), out, threading.Semaphore(2), stats)
+    return _all(out), stats
+
+
+def _by_rule(items: list) -> set:
+    """(triage, rule, path) of the hit lines, the pointer's name left off where there is one."""
+    return {(p[2], p[3], p[8].split("#_as_#")[0]) for kind, text in items if kind == "hit" for p in [text.split("\t")]}
+
+
+def _rows(items: list) -> list:
+    return [text.split("\t") for kind, text in items if kind == "listed"]
+
+
+def test_a_dry_run_opens_no_file_and_says_only_what_a_name_extension_or_path_does():
+    host, _ = lab_tree()
+    rules = sc.RuleSet.load()
+    full = _by_rule(run_all(host))
+    host.read_calls.clear(); host.opened.clear()                    # what the full run did is not the dry run's
+    items, stats = _walk(host, dry_run=True)
+    dry = _by_rule(items)
+    assert host.read_calls == [] and host.opened == []            # nothing was opened, so nothing was read
+    assert dry and {line for line in dry if SCCM_SHARE not in line[2]} < full   # part of a full run's lines
+    by_name = {rule.name for rule in rules.all.values()
+               if rule.scope != "ContentsEnumeration" and rule.action != "CheckForKeys"} | {"ReadableShare"}
+    assert {rule for _, rule, _ in dry} <= by_name
+    library = SCCM_SHARE + BS
+    # outside a content library: exactly the full run's lines that never needed the file's bytes
+    assert {line for line in dry if not library in line[2].split("#_as_#")[0]} == {
+        line for line in full if line[1] in by_name and not library in line[2].split("#_as_#")[0]}
+    # a content library is walked like any directory in a dry run (its pointers are read in none), so
+    # its stored files are judged by their stored names: one line, for a file no pointer names
+    assert [line for line in dry if library in line[2]] == [
+        ("Black", "KeepPassMgrsByExtension", unc(SCCM_SHARE + BS + "FileLib" + BS + "ZZZZ" + BS + "unpointed.kdbx"))]
+    assert ("Red", "KeepVMDisksByExtension", unc("public" + BS + "big.vmdk")) in dry
+    # no file is opened, so no file is an error; the one error is the directory the lab keeps unlistable
+    assert [text for kind, text in items if kind == "error"] == [
+        "ERROR	%s	could not list %s: %s" % (HOST, unc("public" + BS + "locked"), "STATUS_ACCESS_DENIED")]
+    assert stats.files == 0 and stats.hit > 0 and stats.read_for > 0
+    assert stats.said(sc.Options(dry_run=True)) == (
+        "Dry run: no file was opened. Files listed: %d. Hit by name or extension: %d. Would have been read for a rule: %d"
+        % (stats.seen, stats.hit, stats.read_for))
+
+
+def test_a_dry_run_reports_a_file_a_full_run_cannot_open_and_writes_no_error():
+    # a full run opens a file its rules name first, and reports nothing for one it cannot open; a dry
+    # run opens none, so the file is reported like any other on the listing
+    locked = "public" + BS + "vault.kdbx"
+    host = FakeHost(["public"], {"public": [sc.Entry("vault.kdbx", False, 8)]}, {locked: b"12345678"}, locked={locked})
+    hits, errors, _ = run(host)
+    assert not [hit for hit in hits if "vault.kdbx" in hit] and len(errors) == 1
+    assert host.opened == [("public", "vault.kdbx")]
+    host.opened.clear()
+    dry, errors, stats = run(host, dry_run=True)
+    assert tripped(dry) == [("Black", "KeepPassMgrsByExtension", "[File]", unc(locked))]
+    assert errors == [] and host.opened == [] and stats.hit == 1
+
+
+def test_the_listing_names_every_share_folder_and_file_the_walk_sees():
+    host, _ = lab_tree()
+    assert not _rows(run_all(host))                              # no listing unless it is asked for
+    items, stats = _walk(host, filelist=True)
+    rows = _rows(items)
+    kinds = dict(collections.Counter(row[0] for row in rows))
+    walked = {p[8] for kind, text in items if kind == "hit" for p in [text.split("\t")] if p[3] == "ReadableShare"}
+    assert kinds["Share"] == len(walked) and kinds["Dir"] > 0 and kinds["File"] > 0
+    # every share walked (one the share rules discard is neither walked nor listed), its comment beside it
+    assert {row[1] for row in rows if row[0] == "Share"} == walked
+    assert all(len(row) == 5 for row in rows if row[0] == "Share")
+    # every file is there, hit or not, with a size and a time; each hit line's file is among them
+    files = [row for row in rows if row[0] == "File"]
+    assert all(row[2].isdigit() and len(row) == 4 and datetime.datetime.fromisoformat(row[3]) for row in files)
+    pointers = [row for row in files if row[1].endswith(".INI")]   # a content library's pointers are its listed files
+    assert len(pointers) == 2 and not [row for row in files if "FileLib" in row[1]]
+    # (a content library's stored files are reached through pointers, so they are not listed; its
+    # pointers are its listed files)
+    assert {p[8].split("#_as_#")[0] for kind, text in items if kind == "hit" for p in [text.split("\t")]
+            if p[1] == "[File]" and "FileLib" not in p[8]} <= {row[1] for row in files}
+    big = [row for row in files if row[1] == unc("public" + BS + "big.vmdk")]
+    assert big and big[0][2] == str(10 * 1024 ** 2 + 1)
+    assert _by_rule(items) == _by_rule(run_all(host))             # the listing changes no hit line
+    assert stats.seen == kinds["File"] and len(rows) == kinds["Share"] + kinds["Dir"] + kinds["File"]
+    _, plain = _walk(host)
+    said = "Total files downloaded: %d Totaling %s Skipped %s files because of size constraints"
+    assert plain.said() == said % (plain.files, sc.human(plain.size), plain.skipped)
+    assert stats.said(sc.Options(filelist=True)) == said % (stats.files, sc.human(stats.size), stats.skipped) \
+        + " Listed: %d files" % stats.seen
+
+
+def test_the_listing_has_the_files_no_rule_names_and_the_folders_it_cannot_enter():
+    inside = "pub" + BS + "backup"
+    host = FakeHost(["pub"], {"pub": [sc.Entry("notes.txt", False, 12), sc.Entry("backup", True)]},
+                    {"pub" + BS + "notes.txt": b"nothing here"}, unreadable={inside})
+    items, _ = _walk(host, filelist=True)
+    assert [tuple(row[:3]) for row in _rows(items)] == [
+        ("Share", unc("pub"), ""), ("File", unc("pub" + BS + "notes.txt"), "12"), ("Dir", unc(inside), "")]
+    assert not [text for kind, text in items if kind == "hit" and "notes.txt" in text]   # no rule names it
+    assert [text for kind, text in items if kind == "error"] == [
+        "ERROR\t%s\tcould not list %s: %s" % (HOST, unc(inside), "STATUS_ACCESS_DENIED")]
+
+
+def test_the_listing_stops_at_its_bound_and_says_so(monkeypatch):
+    monkeypatch.setattr(sc, "FILELIST_MAX", 6)
+    host, _ = lab_tree()
+    rows = _rows(run_all(host, filelist=True))
+    assert len(rows) == 7 and [row[0] for row in rows].count("Cut") == 1
+    assert rows[-1][0] == "Cut" and rows[-1][1] == "6" and "the most one run writes" in rows[-1][2]
+
+
+def test_the_timeout_is_each_connections_wait_and_reaches_both_clients(monkeypatch):
+    import types
+
+    seen: dict = {}
+
+    def smb(remoteName, remoteHost, sess_port=445, timeout=30):
+        seen["timeout"] = timeout
+        raise OSError("no host in this test")
+
+    stub = types.ModuleType("impacket.smbconnection")
+    stub.SMBConnection = smb
+    monkeypatch.setitem(sys.modules, "impacket.smbconnection", stub)
+    login = sc.parse_url("smb2+ntlm-password://CORP" + BS + "u:p@10.0.0.5")
+    with pytest.raises(OSError):
+        sc.ImpacketHost("10.0.0.5", login, timeout=7).connect()
+    assert seen["timeout"] == 7
+    assert sc.ImpacketHost("10.0.0.5", login).timeout == sc.TIMEOUT == 30
+    assert sc.ImpacketHost("10.0.0.5", login, timeout=0).timeout == 1      # never no wait at all
+    over_nfs = sc.make_host("10.0.0.5", sc.parse_url("nfs://10.0.0.5/"), timeout=9)
+    assert over_nfs.timeout == 9 and over_nfs._rpc_options()["timeout"] == 9
+    assert sc.make_host("10.0.0.5", login, timeout=9).timeout == 9
+    parsed = sc.build_parser().parse_args(["smb2+ntlm-password://a:b@h", "10.0.0.9"])
+    assert (parsed.timeout, parsed.dry_run, parsed.filelist) == (30, False, False)
+    parsed = sc.build_parser().parse_args(["--timeout", "120", "--dry-run", "--filelist", "smb2+ntlm-password://a:b@h", "10.0.0.9"])
+    assert (parsed.timeout, parsed.dry_run, parsed.filelist) == (120, True, True)
+
+
+def test_a_dry_run_refuses_what_needs_a_files_bytes_before_any_host_is_asked(tmp_path, monkeypatch, capsys):
+    def no_network(*args, **kwargs):
+        raise AssertionError("the run reached a host")
+
+    monkeypatch.setattr(sc, "make_host", no_network)
+    url = "smb2+ntlm-password://CORP" + BS + "jdoe:p@10.0.0.5"
+    assert sc.main(["--dry-run", "-m", str(tmp_path / "k"), "-o", str(tmp_path), url, "10.0.0.5"]) == 2
+    assert "--dry-run opens no file, so it can keep none (-m)" in capsys.readouterr().err
+    users = tmp_path / "users.txt"
+    users.write_text("svc_sql\n", encoding="utf-8")
+    assert sc.main(["--dry-run", "--users", str(users), "-o", str(tmp_path), url, "10.0.0.5"]) == 2
+    assert "look for no account name in any text (--users)" in capsys.readouterr().err
+    assert [p.name for p in tmp_path.iterdir() if p.name != "snaffler_downloads"] == [users.name]   # nothing written
+
+
+def test_a_dry_run_from_the_command_line_writes_hits_and_the_listing_and_reads_nothing(tmp_path, monkeypatch, capsys):
+    made: list = []
+
+    def offline(host, login, name="", timeout=sc.TIMEOUT):
+        made.append(timeout)
+        return _OfflineHost(login)
+
+    monkeypatch.setattr(sc, "make_host", offline)
+    out = tmp_path / "out"
+    code = sc.main(["--no-progress", "-e", "--dry-run", "--filelist", "--timeout", "12", "-o", str(out),
+                    "smb2+ntlm-password://CORP" + BS + "jdoe:p@10.0.0.5", "10.0.0.5"])
+    assert code == 0 and made == [12]
+    assert len(list(out.iterdir())) == 3                          # the lines, the errors, the listing
+    (written,) = list(out.glob("Snaffler_2*.tsv"))
+    (listing,) = list(out.glob("Snaffler_filelist_*.tsv"))
+    raw = listing.read_bytes()
+    assert raw.count(b"\r\n") > 20 and b"\n" not in raw.replace(b"\r\n", b"")
+    rows = [row.split("\t") for row in raw.decode("utf-8").split("\r\n") if row]
+    assert {row[0] for row in rows} == {"Share", "Dir", "File"}
+    results = written.read_text(encoding="utf-8")
+    assert "KeepCmdCredentials" not in results and "RelayCertByExtension" not in results
+    assert "KeepVMDisksByExtension" in results
+    assert capsys.readouterr().out.startswith("Dry run: no file was opened. Files listed: %d." % [r[0] for r in rows].count("File"))

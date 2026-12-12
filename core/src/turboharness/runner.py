@@ -1342,6 +1342,11 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 rows = snaffle.read_file_rows(out_dir)
                 files = snaffle.load_kept(base, rows, limit=snaffle.KEEP_BYTES, count=req.keep_max_files)
                 result.update(files=files, **snaffle.tie_files(found["hits"], rows))
+            if req.file_list:
+                # what the walk saw, hit or not: names, sizes and times for the plan (bounded), and
+                # a count over every row. The listing file dies with the workspace.
+                result["listed"] = snaffle.read_listing(out_dir, hosts={host.lower() for host in req.hosts})
+            result["dry_run"] = req.dry_run
             result["stats"] = (out or "").strip().splitlines()[-1][:200] if (out or "").strip() else ""
             if job["returncode"] not in (0, None) and not lines:
                 # the tool died and said why in its error output; the URL carries the login

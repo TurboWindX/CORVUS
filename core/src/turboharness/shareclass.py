@@ -93,6 +93,9 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
   --user-min-len N           a name shorter than this is not looked for (Snaffler's 6)
   --dc IP                    the domain controller's address, for a Kerberos login
   --hostnames A=N,B=N        each host's DNS name, for a Kerberos login
+  --timeout N                seconds a wait on one connection may last (default 30)
+  --dry-run                  open no file: only the rules that need a name, an extension or a path
+  --filelist                 write every share, folder and file the walk sees (THE LISTING)
 The login is NTLM (smb2+ntlm-password://DOMAIN\\user:password@host or
 smb2+ntlm-nt://DOMAIN\\user:<NT hash>@host, the secret percent-encoded; without a domain the
 account is a local one) or Kerberos (KERBEROS, below), or none: NFS (below). A directory that is a
@@ -173,6 +176,31 @@ default rule set at commit 50ed783, so with those rules Snaffler's own -u adds n
 names go into that rule if a rule set has it and into a rule of this engine's own otherwise,
 KeepDomainUserNames (Red), which runs on every file whose text is read.
 
+A DRY RUN (--dry-run). Nothing is opened and nothing is read: the shares are listed, walked, and
+every file is judged by its name, its extension and its path alone. The rules that need a file's
+bytes -- a content rule, the certificate rule -- give no line. Three things follow, and each is the
+listing's own truth and not Snaffler's: a file this login could not open is reported like any other
+(Snaffler opens a file before it reports it); a content library is walked like any directory, its
+stored files judged by their stored names and its pointers never read; and account names cannot be
+looked for, nor a file kept, so --dry-run with --users or with -m is refused at the command line,
+before anything is asked of any host. The run's last line counts what a full run would have done:
+"Dry run: no file was opened. Files listed: N. Hit by name or extension: M. Would have been read
+for a rule: K."
+
+THE LISTING (--filelist). A fourth file, Snaffler_filelist_<time>.tsv, one row for everything the
+walk saw, hit or not: every share it walked (with its comment), every folder it listed -- the ones
+its rules told it not to enter and the ones it could not list too -- and every file in them, with
+its size and its last-write time. The row is kind, path, size, last write, comment, tab-separated,
+lines ending in CRLF; the path is written as the hit lines' paths are, with only a tab or a line
+break in a name written \t, \r or \n. A content library is listed by its pointers (DataLib), since
+its stored files are reached through them. At most a million rows are written in one run, over
+every host; past that one row, Cut, says so. Snaffler.exe has no such file: it is the one thing
+the tool this one replaces wrote that is kept for its own sake -- a plan can ask what is on the
+shares without a byte of any file leaving the host (--dry-run --filelist).
+
+THE TIMEOUT (--timeout). The seconds any one wait on a connection may last, for every request
+over SMB and over NFS: 30 by default. It is a wait for an answer, not a limit on the run.
+
 AN SCCM CONTENT LIBRARY. A share, or a directory, called SCCMContentLib or SCCMContentLib$ is
 walked as Snaffler walks it (TreeWalker.WalkSccmTree): not its own files but DataLib, a tree of
 small .INI pointers. A pointer that begins with "[File]" and gives Hash=<hex> names the stored
@@ -199,7 +227,8 @@ decides.
 STILL NOT WHAT SNAFFLER.EXE DOES: it finds its targets in the directory and follows DFS; it
 keeps a matched file up to 10 MB (-l), where this keeps 48 KiB (KEEPING FILES); it collects the
 account names itself (-u), where the plan passes them (ACCOUNT NAMES); it reads a config file
-(-z) and writes JSON (-t).
+(-z) and writes JSON (-t). A dry run and a listing are not Snaffler.exe's at all (the tool this one
+replaces had them, under the same names, with -l for the listing: here -l is Snaffler's own).
 """
 
 from __future__ import annotations
@@ -230,6 +259,7 @@ FQDN = re.compile(r"^(?!\d+\.\d+\.\d+\.\d+$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A
 CLOCK_SKEW = ("the domain controller's clock and this runner's differ by more than five minutes: that is "
               "not a wrong secret, it is the clocks; bring this runner's clock into step and run it again")
 MAX_DEPTH = 40
+TIMEOUT = 30                    # seconds a wait on one connection may last: impacket's and the NFS client's own
 MIB = 1024 * 1024
 SIZE_SKIPPED = "Skipped due to file size constraints"
 REPARSE_POINT = 0x400
@@ -488,6 +518,12 @@ def line(now: str, kind: str, rule: Rule, unc: str, size: int = 0, last_write: s
         now, kind, rule.triage, rule.name, *measured, unc, escape(context))
 
 
+def _plain(text: str) -> str:
+    """A path or a comment for one row: only a tab and a line break are written another way, and
+    no backslash is (the path reads as the hit lines' paths do)."""
+    return text.replace("\t", "\\t").replace("\r", "\\r").replace("\n", "\\n")
+
+
 def error_line(host: str, what: str) -> str:
     said = re.sub(r"[\x00-\x1f\x7f]", " ", str(what))[:400].strip()
     return "ERROR\t%s\t%s" % (host, said)
@@ -673,14 +709,14 @@ class _TooLarge(Exception):
     pass
 
 
-def make_host(host: str, login: dict, name: str = ""):
+def make_host(host: str, login: dict, name: str = "", timeout: int = TIMEOUT):
     """The session a host is walked through: impacket's SMB, or CORVUS's own NFSv3 client
     (nfsv3.py, beside this file; found by path because this module also runs as a script)."""
     if login.get("nfs"):
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
         from turboharness.nfsv3 import Host
-        return Host(host, login["nfs"], Entry)
-    return ImpacketHost(host, login, name)
+        return Host(host, login["nfs"], Entry, timeout=timeout)
+    return ImpacketHost(host, login, name, timeout)
 
 
 def not_there(exc: Exception) -> bool:
@@ -701,13 +737,15 @@ class ImpacketHost:
     imported here and only here."""
     protocol = "smb"           # what decides whether the well-known names mean anything on this host
 
-    def __init__(self, host: str, login: dict, name: str = "") -> None:
+    def __init__(self, host: str, login: dict, name: str = "", timeout: int = TIMEOUT) -> None:
         """`host` is the address; `name` the host's DNS name, which a Kerberos login needs and NTLM
-        does not (the address again when none was given)."""
+        does not (the address again when none was given). `timeout` is the seconds a wait on this
+        connection may last (impacket's own, for every request)."""
         self.host, self.login = host, login
         self.user, self.secret, self.domain = login["user"], login["secret"], login["domain"]
         self.by_hash, self.kerberos = login["by_hash"], login["kerberos"]
         self.name = (name or host) if login["kerberos"] else host
+        self.timeout = max(timeout, 1)
         self.conn = None
 
     def connect(self) -> None:
@@ -715,7 +753,7 @@ class ImpacketHost:
 
         # the session is opened by the host's address; the name is what a Kerberos service ticket
         # names (cifs/<name>), and impacket builds that from the first argument
-        conn = SMBConnection(self.name, self.host, sess_port=445, timeout=30)
+        conn = SMBConnection(self.name, self.host, sess_port=445, timeout=self.timeout)
         if self.kerberos:
             kerberos_login(conn, self.login, self.user, self.domain)
         elif self.by_hash:
@@ -813,20 +851,46 @@ class ImpacketHost:
 
 # -- the walk ---------------------------------------------------------------------------------
 
-
 KEEP_LIMIT = 10 * MIB           # Snaffler's -l (MaxSizeToSnaffle): a matched file up to this is copied out
 KEEP_COUNT = 20                 # the most files one run keeps; the plan's own bound is the same
+FILELIST_MAX = 1_000_000        # the most rows one run lists (--filelist), over every host; then one row says Cut
 
 
 class Options:
     def __init__(self, *, maxfile: int = 10 * MIB, before: int = 0, after: int = 0,
                  shares: list[str] | None = None, known_shares: bool = True,
-                 keep_dir: pathlib.Path | None = None, keep_limit: int = KEEP_LIMIT, keep_count: int = KEEP_COUNT) -> None:
+                 keep_dir: pathlib.Path | None = None, keep_limit: int = KEEP_LIMIT, keep_count: int = KEEP_COUNT,
+                 dry_run: bool = False, filelist: bool = False) -> None:
         self.maxfile, self.before, self.after, self.shares = maxfile, before, after, list(shares or [])
         self.known_shares = known_shares
         # keeping matched files (-m): into keep_dir, up to keep_limit bytes each, keep_count of them
         self.keep_dir, self.keep_limit, self.keep_count = keep_dir, max(keep_limit, 0), max(keep_count, 0)
         self.kept: list[pathlib.Path] = []
+        # a dry run (--dry-run) opens no file: every rule that needs a file's bytes gives no line
+        self.dry_run = dry_run
+        # --filelist: a row for every share, folder and file the walk sees, at most FILELIST_MAX
+        self.filelist = filelist
+        self.listed, self.list_lock, self.list_cut = 0, threading.Lock(), False
+
+    def list(self, out: queue.Queue, kind: str, unc: str, entry: Entry | None = None, note: str = "") -> None:
+        """One row of the listing, when the run lists: kind, path, size, last write, and a share's
+        comment. The path is written as a hit line's is (no backslash doubled); a tab or a line
+        break in a name is written \t, \r, \n, so the row stays one row."""
+        if not self.filelist:
+            return
+        with self.list_lock:
+            if self.listed >= FILELIST_MAX:
+                if not self.list_cut:
+                    self.list_cut = True
+                    out.put(("listed", "Cut\t%d\tthe listing stopped here: it is the most one run writes" % FILELIST_MAX))
+                return
+            self.listed += 1
+        if entry is None:
+            out.put(("listed", "\t".join((kind, _plain(unc), "", "", _plain(note)))))
+        elif entry.is_dir:
+            out.put(("listed", "\t".join((kind, _plain(unc), "", ""))))
+        else:
+            out.put(("listed", "\t".join((kind, _plain(unc), str(entry.size), filetime(entry.mtime)))))
 
 
 class Stats:
@@ -835,16 +899,26 @@ class Stats:
         self.size = 0           # their bytes
         self.skipped = 0        # files too large to read
         self.kept = 0           # files copied out (-m)
+        self.seen = 0           # files the walk listed
+        self.hit = 0            # files a rule named without their bytes (a hit in a dry run too)
+        self.read_for = 0       # files a content or certificate rule would have read (a dry run says so)
 
     def take(self, other: "Stats") -> None:
-        self.files += other.files
-        self.size += other.size
-        self.skipped += other.skipped
-        self.kept += other.kept
+        for name in ("files", "size", "skipped", "kept", "seen", "hit", "read_for"):
+            setattr(self, name, getattr(self, name) + getattr(other, name))
 
-    def said(self) -> str:
-        return ("Total files downloaded: %s Totaling %s Skipped %s files because of size constraints"
+    def said(self, opt: Options | None = None) -> str:
+        """The run's last line. A dry run counts what it listed; otherwise what it read (the line
+        the tool this one replaces wrote, unchanged), with the listing's count when there is one."""
+        dry_run, filelist = bool(opt and opt.dry_run), bool(opt and opt.filelist)
+        if dry_run:
+            return ("Dry run: no file was opened. Files listed: %s. Hit by name or extension: %s. "
+                    "Would have been read for a rule: %s" % (self.seen, self.hit, self.read_for))
+        said = ("Total files downloaded: %s Totaling %s Skipped %s files because of size constraints"
                 % (self.files, human(self.size), self.skipped))
+        if filelist:
+            said += " Listed: %s files" % self.seen
+        return said
 
 
 def _listed(names) -> list[tuple[str, str]]:
@@ -938,14 +1012,16 @@ def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options
         for rule in share_rules:
             out.put(("hit", line(utcnow(), "Share", rule, unc_dir)))
         out.put(("hit", line(utcnow(), "Share", READABLE, unc_dir, context=comment)))
-        if leaf(share) in SCCM:       # the content library is walked by its pointers, not its files
+        opt.list(out, "Share", unc_dir, note=comment)
+        if leaf(share) in SCCM and not opt.dry_run:   # the content library is walked by its pointers, not its files
             sccm(session, host, share, "", "", rules, opt, out, gate, stats, depth + 1)
             return
     for entry in entries:
         rel = path + "\\" + entry.name if path else entry.name
         unc = unc_dir + "\\" + entry.name
         if entry.is_dir:
-            if entry.name in SCCM:
+            opt.list(out, "Dir", unc)
+            if entry.name in SCCM and not opt.dry_run:
                 sccm(session, host, share, rel, "", rules, opt, out, gate, stats, depth + 1)
                 continue
             descend, dir_rules = rules.decide_dir(unc)
@@ -956,6 +1032,8 @@ def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options
             if not entry.attributes & REPARSE_POINT:   # a link: entering it is how a walk circles
                 walk(session, host, share, rel, rules, opt, out, gate, stats, depth + 1)
             continue
+        stats.seen += 1
+        opt.list(out, "File", unc, entry)
         scan_file(session, host, share, rel, entry, rules, opt, out, gate, stats)
 
 
@@ -984,6 +1062,7 @@ def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSe
     for entry in entries:
         unc = unc_dir + "\\" + entry.name
         if entry.is_dir:
+            opt.list(out, "Dir", unc)
             descend, dir_rules = rules.decide_dir(unc)
             if descend:
                 for rule in dir_rules:
@@ -993,6 +1072,8 @@ def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSe
             continue
         if not entry.name.endswith(".INI"):        # Snaffler's test, as it is written: lower case is skipped
             continue
+        stats.seen += 1
+        opt.list(out, "File", unc, entry)
         try:
             pointer = _read(session, share, where + "\\" + entry.name, opt, gate, stats)
         except Exception:  # noqa: BLE001 -- a pointer that cannot be read points at nothing for us
@@ -1036,11 +1117,41 @@ class _Sink:
 def scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
               out: queue.Queue, gate, stats: Stats, alt: str = "") -> None:
     """One file against the rules, then -- when a directory was given to keep files in -- the
-    file kept there, or a row saying why it was not."""
+    file kept there, or a row saying why it was not. A dry run stops at the name (_scan_by_name)."""
     sink = _Sink(out)
+    if opt.dry_run:
+        _scan_by_name(session, host, share, rel, entry, rules, opt, sink, stats, alt)
+        return
     _scan_file(session, host, share, rel, entry, rules, opt, sink, gate, stats, alt)
     if opt.keep_dir is not None and sink.hits:
         keep_file(session, host, share, rel, entry, opt, sink, gate, stats)
+
+
+def _scan_by_name(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
+                  out: "_Sink", stats: Stats, alt: str = "") -> None:
+    """One file by its name, extension and path alone, as a dry run does it: nothing is opened, so
+    every rule that needs the file's bytes -- a content rule, the certificate rule -- gives no line,
+    and a file this login could not open is reported like any other (it is listed; Snaffler would
+    have opened it first and reported nothing). The run's last line counts the files a full run
+    would have read."""
+    unc = root_of(session, host, share) + "\\" + rel
+    name, path, shown = entry.name, unc, unc
+    if alt:
+        name, path, shown = alt.rsplit("\\", 1)[-1], alt, unc + "#_as_#" + alt
+    matched = rules.decide_file(name, path)
+    if matched is None or rules.post_match(name, path):
+        return
+    keys = [rule for rule in matched if rule.action == "CheckForKeys"]
+    run = rules.to_run([rule for rule in matched if rule.action != "CheckForKeys"])
+    contents = [rule for rule in run if rule.scope == "ContentsEnumeration"]
+    if keys or (contents and entry.size <= opt.maxfile):
+        stats.read_for += 1
+    named = [rule for rule in run if rule.scope != "ContentsEnumeration"]
+    if named:
+        stats.hit += 1
+    when = filetime(entry.mtime)
+    for rule in named:
+        out.put(("hit", line(utcnow(), "File", rule, shown, entry.size, when)))
 
 
 def keep_file(session, host: str, share: str, rel: str, entry: Entry, opt: Options, sink: _Sink, gate,
@@ -1409,6 +1520,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="a file of account names to look for in files' text, one a line (Snaffler's -u)")
     parser.add_argument("--user-min-len", type=int, default=USER_MIN_LEN,
                         help="a name shorter than this is not looked for (Snaffler's DomainUserMinLen)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="open no file: list the shares and apply the rules that need a name, extension or path only")
+    parser.add_argument("--filelist", action="store_true",
+                        help="write every share, folder and file the walk sees to Snaffler_filelist_<time>.tsv")
+    parser.add_argument("--timeout", type=int, default=TIMEOUT,
+                        help="seconds a wait on one connection may last, for every request (default %d)" % TIMEOUT)
     parser.add_argument("--rules", default="",
                         help="a directory of Snaffler rule files (.toml) that replaces the default rule set")
     parser.add_argument("--add-rules", default="",
@@ -1436,6 +1553,11 @@ def main(argv: list[str] | None = None) -> int:
     if need:
         print("shareclass: %s" % need, file=sys.stderr)
         return 2
+    if args.dry_run and (args.keep or args.users):
+        # both need a file's bytes, and a dry run opens none: said before anything is asked of a host
+        print("shareclass: --dry-run opens no file, so it can keep none (-m) and look for no account name "
+              "in any text (--users): drop --dry-run, or drop %s" % ("-m" if args.keep else "--users"), file=sys.stderr)
+        return 2
     try:
         rules = RuleSet.load(instead=pathlib.Path(args.rules) if args.rules else None,
                              extra=pathlib.Path(args.add_rules) if args.add_rules else None)
@@ -1456,7 +1578,8 @@ def main(argv: list[str] | None = None) -> int:
                   shares=[s.strip() for s in args.shares.split(",") if s.strip()],
                   known_shares=not args.no_known_shares,
                   keep_dir=pathlib.Path(args.keep) if args.keep else None,
-                  keep_limit=args.keep_limit, keep_count=args.keep_count)
+                  keep_limit=args.keep_limit, keep_count=args.keep_count,
+                  dry_run=args.dry_run, filelist=args.filelist)
     if opt.keep_dir is not None:
         opt.keep_dir.mkdir(parents=True, exist_ok=True)
     found: queue.Queue = queue.Queue()
@@ -1470,7 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
             # the session is made inside: a failure in making it is an error line too, and "done"
             # always arrives (it was made outside the try first, and a failure there left the
             # run waiting for it forever: seen as a unit test that never ended, 2026-12-12)
-            session = make_host(name, login, names.get(name, ""))
+            session = make_host(name, login, names.get(name, ""), args.timeout)
             try:
                 session.connect()
             except Exception as exc:  # noqa: BLE001 -- a refused login is an error line, not a crash
@@ -1498,6 +1621,8 @@ def main(argv: list[str] | None = None) -> int:
                   if args.errors else None)
         kept = (stack.enter_context(open(out_dir / f"Snaffler_files_{started}.tsv", "w", encoding="utf-8", newline=""))
                 if opt.keep_dir is not None else None)
+        listing = (stack.enter_context(open(out_dir / f"Snaffler_filelist_{started}.tsv", "w", encoding="utf-8", newline=""))
+                   if opt.filelist else None)
         pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(
             max_workers=max(min(args.worker_count, len(hosts)), 1)))
         for name in hosts:
@@ -1511,9 +1636,11 @@ def main(argv: list[str] | None = None) -> int:
                 results.write(text + "\r\n")
             elif kind == "file" and kept is not None:
                 kept.write(text + "\r\n")
+            elif kind == "listed" and listing is not None:
+                listing.write(text + "\r\n")
             elif errors is not None:
                 errors.write(text + "\r\n")
-    print(stats.said() + (" Kept %s files" % stats.kept if opt.keep_dir is not None else ""))
+    print(stats.said(opt) + (" Kept %s files" % stats.kept if opt.keep_dir is not None else ""))
     return 0
 
 

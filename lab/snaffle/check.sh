@@ -29,8 +29,9 @@
 # when NFSTARGET names the lab's NFS server (lab/snaffle/ganesha.sh); without it the check says so
 # and ends with exit 2. Run 6: the files a rule hit are kept (-m, -l 49152, --keep-count 20) and an
 # account's name is looked for (--users, --user-min-len 6): the golden file's 31 lines and one more
-# (KeepDomainUserNames), 17 files kept and the disk image over the limit, in a third file.
-# and ends with exit 2.
+# (KeepDomainUserNames), 17 files kept and the disk image over the limit, in a third file. Run 7: a
+# dry run (--dry-run: no file opened, 13 lines, each one of the golden file's but for the content
+# library's own) and a listing (--filelist: 44 rows, a fourth file), with --timeout on the command line.
 TARGET="${TARGET:-127.0.0.1}"
 PASSWORD="${PASSWORD:-P@ss-w0rd-7}"
 SECRET="$(/opt/impacket/bin/python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PASSWORD")"
@@ -213,6 +214,75 @@ echo "-- the kept web.config: kept under $KEPT; the row's digest $DIGEST; read a
 [ "$DIGEST" = "$AGAIN" ] || { echo "   the kept file's digest was expected to be the server's own"; keep=1; }
 echo "exit $keep"
 
+echo "== 7. a dry run and a listing (--dry-run, --filelist, --timeout): no file is opened"
+# The command line the harness builds when a plan asks for a dry run and a listing (--dry-run,
+# --filelist) with the connection wait named (--timeout 20). Nothing is opened: every line is one a
+# name, an extension or a path gives, and each is one of the golden file's -- but for the content
+# library's, which a dry run walks like any directory (its pointers are read in none). The fourth
+# file lists every share, folder and file the walk saw, hit or not. And a dry run with -m is refused
+# at the command line, before anything is asked of the host.
+mkdir -p /ws/dry
+SAID="$(timeout 300 $OURS $FLAGS --timeout 20 --dry-run --filelist -b /ws/dl -o /ws/dry --shares "$LIST" "$URL" "$TARGET")"
+echo "exit $? | $SAID"
+dry=0
+[ "$SAID" = "Dry run: no file was opened. Files listed: 27. Hit by name or extension: 5. Would have been read for a rule: 19" ] \
+  || { echo "   the dry run's last line was expected to count 27 files listed, 5 hit by name, 19 to be read"; dry=1; }
+echo "-- the lines, by kind, triage and rule:"
+cut -f2,3,4 /ws/dry/Snaffler_2*[0-9].tsv | sort | uniq -c
+[ "$(cat /ws/dry/Snaffler_2*[0-9].tsv | wc -l | tr -d ' ')" = "13" ] || { echo "   13 lines were expected from a dry run"; dry=1; }
+[ "$(grep -c "ReadableShare" /ws/dry/Snaffler_2*[0-9].tsv)" = "6" ] || { echo "   six share lines were expected"; dry=1; }
+[ "$(grep -c "KeepPassMgrsByExtension" /ws/dry/Snaffler_2*[0-9].tsv)" = "4" ] || { echo "   four keystore lines were expected by extension"; dry=1; }
+[ "$(grep -c "KeepVMDisksByExtension" /ws/dry/Snaffler_2*[0-9].tsv)" = "1" ] || { echo "   the disk image's line was expected by extension"; dry=1; }
+grep -E "KeepCmdCredentials|KeepPassOrKeyInCode|KeepDbConnStringPw|RelayCertByExtension|#_as_#" /ws/dry/Snaffler_2*[0-9].tsv >/dev/null \
+  && { echo "   no line that needs a file's bytes was expected from a dry run"; dry=1; }
+# every line but the content library's own is one of the golden file's: compare.py's own key
+# (triage, rule, kind, path without the host), the text left out: a dry run has none to show
+cat > /ws/dry/within.py <<'PY'
+import sys
+sys.path.insert(0, "/repo/lab/snaffle")
+import compare
+_, golden = compare.read_golden("/repo/lab/snaffle/golden.tsv")
+dry = compare.read_results(sys.argv[1])
+library = [k for k in dry if "FileLib" in k[3]]       # the library's stored files: reached by pointers in a full run
+outside = set(dry) - set(library)
+extra = sorted(outside - set(golden))
+for k in extra:
+    print("   a dry run's line that is not the golden file's:", compare.show(k))
+print("   of the dry run's %d lines, %d are the golden file's and %d is the content library's own" % (
+    len(dry), len(outside), len(library)))
+sys.exit(1 if extra or len(library) != 1 else 0)
+PY
+python /ws/dry/within.py /ws/dry/Snaffler_2*[0-9].tsv || { echo "   every line of a dry run but the library's one was expected to be the golden file's"; dry=1; }
+echo "-- the listing, by kind:"
+cat /ws/dry/Snaffler_filelist_*.tsv | cut -f1 | sort | uniq -c
+[ "$(cat /ws/dry/Snaffler_filelist_*.tsv | wc -l | tr -d ' ')" = "44" ] || { echo "   44 rows were expected in the listing"; dry=1; }
+[ "$(cat /ws/dry/Snaffler_filelist_*.tsv | cut -f1 | sort | uniq -c | tr '\n' ' ' | tr -s ' ')" = " 11 Dir 27 File 6 Share " ] \
+  || { echo "   6 shares, 11 folders and 27 files were expected in the listing"; dry=1; }
+sed 's/\t/<TAB>/g' /ws/dry/Snaffler_filelist_*.tsv | cut -c1-150
+# rows as they should be: a file with its size and time, the empty file, a folder the rules keep the
+# walk out of (listed all the same), the folder it cannot list, the library's pointers and its stored file
+cat /ws/dry/Snaffler_filelist_*.tsv | tr -d '\r' | awk -F'\t' '
+  $1 == "File" && $2 == "\\\\" HOST "\\scripts\\web.config" && $3 == "63" && $4 ~ /^20[0-9][0-9]-/ { a = 1 }
+  $1 == "File" && $2 == "\\\\" HOST "\\public\\empty.kdbx" && $3 == "0" { b = 1 }
+  $1 == "File" && $2 == "\\\\" HOST "\\public\\big.vmdk" && $3 == "10485761" { c = 1 }
+  $1 == "Dir" && $2 == "\\\\" HOST "\\public\\Windows" && $3 == "" && $4 == "" { d = 1 }
+  $1 == "Dir" && $2 == "\\\\" HOST "\\public\\locked" { e = 1 }
+  $1 == "File" && $2 == "\\\\" HOST "\\SCCMContentLib$\\DataLib\\LabApp\\Deploy.ps1.INI" { f = 1 }
+  $1 == "File" && $2 == "\\\\" HOST "\\SCCMContentLib$\\FileLib\\ABCD\\ABCDEF0123456789ABCDEF0123456789ABCDEF01" { g = 1 }
+  END { exit !(a && b && c && d && e && f && g) }' HOST="$TARGET" \
+  || { echo "   rows were expected for web.config, the empty keystore, the disk image, a folder not entered, the folder not listable, a pointer and a stored file"; dry=1; }
+cat /ws/dry/Snaffler_filelist_*.tsv | od -c | grep -q '\\r  \\n' || { echo "   the listing's lines were expected to end CRLF"; dry=1; }
+[ "$(find /ws/dry -name 'Snaffler_files_*.tsv' | wc -l | tr -d ' ')" = "0" ] || { echo "   no kept-files file was expected from a dry run"; dry=1; }
+[ "$(cat /ws/dry/Snaffler_error_*.tsv | wc -l | tr -d ' ')" = "1" ] && grep -q "could not list .*public.locked" /ws/dry/Snaffler_error_*.tsv \
+  || { echo "   one error line was expected, about the folder that cannot be listed (and none about a file)"; dry=1; }
+echo "-- refused at the command line: a dry run with -m"
+$OURS --dry-run -m /ws/dry/k "$URL" "$TARGET" 2>/ws/dry/refused; refused=$?
+echo "exit $refused"
+[ "$refused" = "2" ] || { echo "   exit 2 was expected from the refusal"; dry=1; }
+grep -q "dry-run opens no file, so it can keep none (-m)" /ws/dry/refused || { echo "   the refusal was expected to say a dry run opens no file"; dry=1; }
+[ -d /ws/dry/k ] && { echo "   no keeping directory was expected"; dry=1; }
+echo "exit $dry"
+
 echo "== through the runner's own job (lab/snaffle/plan.py)"
 cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD" "${NFSTARGET:-}"
 plan=$?
@@ -220,7 +290,7 @@ echo "plan exit $plan"
 # exit 0: every case shown and every line right. 1: a line differs, is missing or is extra, or a
 # job did not end as it should. 2: all of that is right, but a case could not be shown (the Samba
 # share list would not wake; the NFS server was not given).
-[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$plan" = 0 ] || exit 1
+[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$dry" = 0 ] && [ "$plan" = 0 ] || exit 1
 [ "$unshown" = 0 ] || { echo "== exit 2: right, but the listing case is NOT SHOWN in this run (run it again)"; exit 2; }
 [ -n "${NFSTARGET:-}" ] || { echo "== exit 2: right, but NFS is NOT SHOWN in this run (give NFSTARGET)"; exit 2; }
 echo "== exit 0: every case shown"

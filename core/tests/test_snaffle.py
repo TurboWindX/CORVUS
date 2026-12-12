@@ -1114,3 +1114,197 @@ def test_the_accounts_snaffler_looks_for_are_picked_from_the_collected_directory
     assert d.interesting_users(minimum=3)["users"][:2] == ["adm", "adsync"]
     empty = Directory(tmp_path / "second", EvidenceLog(tmp_path / "evidence.jsonl2", "lab"))
     assert empty.interesting_users() == {"users": [], "total": 0, "by": {}}
+
+
+# -- a dry run, a listing and a timeout, on the plan ----------------------------------------------------------------
+
+LISTED = [
+    ("Share", "\\\\" + HOSTS[0] + B + "public", "", "", "everyone may read"),
+    ("File", "\\\\" + HOSTS[0] + B + "public" + B + "notes.txt", "12", "2026-01-06T11:42:59", ""),
+    ("Dir", "\\\\" + HOSTS[0] + B + "public" + B + "backup", "", "", ""),
+    ("File", "\\\\" + HOSTS[0] + B + "public" + B + "backup" + B + "old.bak", "300", "2026-01-05T10:00:00", ""),
+    ("Share", "10.213.77.11:/srv/Users", "", "", ""),
+    ("File", "10.213.77.11:/srv/Users" + B + "a" + B + "v.vmdk", "10485761", "2026-01-04T09:00:00", ""),
+]
+OTHER = ("File", "\\\\" + "10.9.9.9" + B + "public" + B + "not-asked-for.txt", "1", "2026-01-04T09:00:00", "")
+
+
+def test_a_plan_can_ask_for_a_dry_run_a_listing_and_a_timeout(tmp_path):
+    asked = _req(dry_run=True, file_list=True, timeout_s=45)
+    argv = snaffle.build_argv(asked, out_dir="/ws/out", base="/ws/dl")
+    assert argv[argv.index("--timeout") + 1] == "45" and "--dry-run" in argv and "--filelist" in argv
+    shown = snaffle.render_command(asked)
+    assert "--chars-after-match 160 --timeout 45 --dry-run --filelist -b <workspace>/dl" in shown
+    # nothing asked: the timeout is still on the command, as it stands; the other two are not
+    plain = snaffle.build_argv(_req(), out_dir="/ws/out", base="/ws/dl")
+    assert plain[plain.index("--timeout") + 1] == "30" and not {"--dry-run", "--filelist"} & set(plain)
+    # a dry run opens no file: nothing to keep, no text for an account name
+    for bad in ({"keep_files": True}, {"user_names": ["svc_sql"]}):
+        with pytest.raises(ValidationError, match="dry_run opens no file"):
+            _req(dry_run=True, **bad)
+        with pytest.raises(ValidationError, match="dry_run opens no file"):
+            snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", dry_run=True, **bad)
+    assert _req(dry_run=True, file_list=True).dry_run and _req(file_list=True).dry_run is False
+    # the timeout's bounds
+    assert _req(timeout_s=5).timeout_s == 5 and _req(timeout_s=600).timeout_s == 600 and _req().timeout_s == 30
+    for outside in (4, 601, 0, -1):
+        with pytest.raises(ValidationError):
+            _req(timeout_s=outside)
+    # the spec keeps the three and passes them through
+    spec = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", dry_run=True, file_list=True, timeout_s=90)
+    request = spec.to_request(password="x")
+    assert (request.dry_run, request.file_list, request.timeout_s) == (True, True, 90)
+    # over NFS too: no file is opened there either, and nothing is refused for want of a login
+    assert _nfs(dry_run=True, file_list=True).url().startswith("nfs://")
+
+
+def test_one_row_of_the_listing_is_read_by_what_it_says(tmp_path):
+    row = snaffle.parse_listing_row(LISTED[1][0] + "\t" + "\t".join(LISTED[1][1:]) + "\r\n")
+    assert row == {"kind": "file", "host": HOSTS[0], "share": "public", "path": "notes.txt", "unc": LISTED[1][1],
+                   "size": "12", "last_write": "2026-01-06T11:42:59", "comment": ""}
+    share = snaffle.parse_listing_row("\t".join(LISTED[0]))
+    assert (share["kind"], share["path"], share["comment"], share["size"]) == ("share", "", "everyone may read", "0")
+    over_nfs = snaffle.parse_listing_row("\t".join(LISTED[5]))
+    assert (over_nfs["host"], over_nfs["share"], over_nfs["path"], over_nfs["size"]) == (
+        "10.213.77.11", "/srv/Users", "a" + B + "v.vmdk", "10485761")
+    cut = snaffle.parse_listing_row("Cut\t1000000\tthe listing stopped here: it is the most one run writes")
+    assert cut["kind"] == "cut" and cut["size"] == "1000000"
+    # not a row: a hit line, a kept-files row, a path that is neither form, an empty line
+    for not_a_row in (LINES[0], "\t".join(("KEPT", HIT_ONE, "25", "49152", "R", "a/b", "0" * 64, "")),
+                      "File\tC:" + B + "windows" + B + "win.ini\t1\t2026-01-01T00:00:00\t", "", "Cut"):
+        assert snaffle.parse_listing_row(not_a_row) is None
+    # a row with no size or time is read with none
+    bare = snaffle.parse_listing_row("File\t" + LISTED[1][1])
+    assert (bare["size"], bare["last_write"], bare["comment"]) == ("0", "", "")
+    # where the rows are read from: nothing there is nothing
+    assert snaffle.read_listing(Path("nowhere"), {host.lower() for host in HOSTS}) == {"listing": [], "shares": {}, "rows": 0, "cut": False}
+
+
+def _listing_dir(tmp_path: Path, rows: list[tuple], cut: bool = False) -> Path:
+    out = tmp_path / "out"
+    out.mkdir()
+    with open(out / "Snaffler_filelist_20260106_114259.tsv", "w", encoding="utf-8", newline="") as handle:
+        for row in rows:
+            handle.write("\t".join(row) + "\r\n")
+        handle.write("this is not a row\r\n")
+        if cut:
+            handle.write("Cut\t1000000\tthe listing stopped here: it is the most one run writes\r\n")
+    return out
+
+
+def test_the_listing_is_read_bounded_with_a_count_over_every_row(tmp_path):
+    out = _listing_dir(tmp_path, LISTED + [OTHER], cut=True)
+    hosts = {host.lower() for host in HOSTS}
+    found = snaffle.read_listing(out, hosts)
+    assert [row["kind"] for row in found["listing"]] == ["share", "file", "dir", "file", "share", "file"]
+    assert found["listing"][1] == {"kind": "file", "host": HOSTS[0], "share": "public", "path": "notes.txt",
+                                   "unc": LISTED[1][1], "size": "12", "last_write": "2026-01-06T11:42:59"}
+    assert "comment" not in found["listing"][0] and "not-asked-for" not in str(found)     # the other host's row is left out
+    assert found["rows"] == 6 and found["cut"] is True
+    assert found["shares"] == {
+        HOSTS[0] + B + "public": {"host": HOSTS[0], "share": "public", "files": 2, "folders": 1, "bytes": 312},
+        "10.213.77.11:/srv/Users": {"host": "10.213.77.11", "share": "/srv/Users", "files": 1, "folders": 0, "bytes": 10485761}}
+    # bounded: fewer rows come back, and every row is still counted
+    short = snaffle.read_listing(out, hosts, max_rows=2)
+    assert len(short["listing"]) == 2 and short["rows"] == 6 and short["cut"] is True and len(short["shares"]) == 2
+    assert snaffle.LISTING_ROWS == 1000
+    # the listing and the kept files' rows are not hit lines
+    lines, errors = snaffle.read_results(out)
+    assert lines == [] and errors == []
+
+
+class _Listed:
+    """An answer that writes what the classifier writes with --filelist --dry-run: its result file
+    (the hits a name alone gives), its listing, and its last line."""
+
+    def __init__(self, rows: list[tuple]) -> None:
+        self.rows = rows
+
+    def __call__(self, out_dir: Path) -> _Proc:
+        _wrote(_Proc(""))(out_dir)
+        with open(out_dir / "Snaffler_filelist_20260106_114259.tsv", "w", encoding="utf-8", newline="") as handle:
+            for row in self.rows:
+                handle.write("\t".join(row) + "\r\n")
+        return _Proc("Dry run: no file was opened. Files listed: 3. Hit by name or extension: 1. Would have been read for a rule: 0\n")
+
+
+def test_the_job_passes_the_three_to_the_classifier_and_returns_what_it_listed(settings, monkeypatch):
+    c, spawns = _runner(settings, monkeypatch, _Listed(LISTED))
+    state = _ran(c, _req(dry_run=True, file_list=True, timeout_s=20).model_dump(mode="json"))
+    assert state["status"] == "done", state.get("stderr")
+    argv = spawns[0]["argv"]
+    assert "--dry-run" in argv and "--filelist" in argv and argv[argv.index("--timeout") + 1] == "20"
+    result = state["snaffle"]
+    assert result["dry_run"] is True and len(result["hits"]) == 3          # the lines it wrote are read as ever
+    assert result["stats"] == "Dry run: no file was opened. Files listed: 3. Hit by name or extension: 1. Would have been read for a rule: 0"
+    assert result["listed"]["rows"] == 6 and result["listed"]["cut"] is False
+    assert [row["path"] for row in result["listed"]["listing"] if row["kind"] == "file" and row["host"] == HOSTS[0]] == [
+        "notes.txt", "backup" + B + "old.bak"]
+    assert "not-asked-for" not in str(state) and "P@ss" not in str(state) and not Path(spawns[0]["cwd"]).exists()
+    # a plan that asked for none of it: the timeout alone is on the command, and no listing comes back
+    c, spawns = _runner(settings, monkeypatch, _Listed(LISTED))
+    state = _ran(c, _req().model_dump(mode="json"))
+    assert state["snaffle"]["dry_run"] is False and "listed" not in state["snaffle"]
+    assert not {"--dry-run", "--filelist"} & set(spawns[0]["argv"]) and spawns[0]["argv"][spawns[0]["argv"].index("--timeout") + 1] == "30"
+    # what the runner app refuses before a job is made
+    body = _req().model_dump(mode="json")
+    _ran(c, {**body, "dry_run": True, "keep_files": True}, status=422)
+    _ran(c, {**body, "timeout_s": 601}, status=422)
+    assert len(spawns) == 1                                   # the one run above: the refusals made no job
+
+
+def test_the_plan_carries_the_listing_and_says_it_was_a_dry_run(settings, runner):
+    original = runner.run_snaffle
+
+    async def run_snaffle(request) -> dict:
+        base = await original(request)
+        if not request.dry_run:
+            return base
+        base["dry_run"] = True
+        base["listed"] = {"listing": [{"kind": "file", "host": HOSTS[0], "share": "public", "path": "notes.txt",
+                                       "unc": LISTED[1][1], "size": "12", "last_write": "2026-01-06T11:42:59"}],
+                          "shares": {HOSTS[0] + B + "public": {"host": HOSTS[0], "share": "public", "files": 1400, "folders": 12, "bytes": 9100}},
+                          "rows": 1401, "cut": False}
+        return base
+
+    runner.run_snaffle = run_snaffle
+    c = client(settings, runner)
+    credential = _ready(c)
+    body = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "credential_id": credential,
+            "dry_run": True, "file_list": True, "timeout_s": 120}
+    plan = c.post("/api/snaffle", json=body, headers=_h(c)).json()
+    assert plan["status"] == "pending_approval" and plan["action_class"] == "auth_traverse"
+    assert "--timeout 120 --dry-run --filelist -b <workspace>/dl" in plan["steps"][0]["command"]
+    made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert (made["dry_run"], made["file_list"], made["timeout_s"]) == (True, True, 120)
+    done = _run(c, **body)
+    assert done["status"] == "done", done["steps"][0].get("error")
+    asked = runner.snaffles[-1]
+    assert asked.dry_run and asked.file_list and asked.timeout_s == 120
+    result = done["steps"][0]["result"]
+    assert result["dry_run"] is True
+    assert result["listed"] == {"rows": 1401, "kept": 1, "cut": False, "shares": 1, "truncated": True}
+    assert result["listing"] == [{"kind": "file", "host": HOSTS[0], "share": "public", "path": "notes.txt",
+                                  "unc": LISTED[1][1], "size": "12", "last_write": "2026-01-06T11:42:59"}]
+    assert result["listing_shares"] == [{"host": HOSTS[0], "share": "public", "files": 1400, "folders": 12, "bytes": 9100}]
+    # the evidence log has the counts and not the names
+    log = (c.harness.dir / "evidence.jsonl").read_text(encoding="utf-8")
+    rows = [row for row in c.harness.evidence.read() if done["id"] in json.dumps(row) and "listed" in json.dumps(row)]
+    assert rows and "notes.txt" not in json.dumps(rows) and all(row["payload"]["listed"]["rows"] == 1401 for row in rows)
+    artifact = json.loads((c.harness.dir / "raw" / done["id"] / "snaffle.json").read_text(encoding="utf-8"))
+    assert artifact["dry_run"] is True and artifact["listing"][0]["path"] == "notes.txt" and artifact["listed"]["rows"] == 1401
+    # a plan that is not a dry run and lists nothing says neither
+    plain = _run(c, hosts=HOSTS, username="jdoe", domain="corp.example", credential_id=credential)
+    plain_result = plain["steps"][0]["result"]
+    assert "dry_run" not in plain_result and "listed" not in plain_result and "listing" not in plain_result
+    # what is refused when the plan is made
+    for bad in ({"keep_files": True}, {"user_names": ["svc_sql"]}, {"timeout_s": 4}):
+        refused = c.post("/api/snaffle", json={"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                               "credential_id": credential, "dry_run": True, **bad}, headers=_h(c))
+        assert refused.status_code == 422, bad
+    # the assistant can ask the same way
+    with client(settings, runner) as c:
+        asked = call(c, mcp_session(c), "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                                    "credential_id": credential, "dry_run": True, "file_list": True})
+        assert asked.get("plan_id"), asked
+        assert "--timeout 30 --dry-run --filelist" in c.harness.store.plans[asked["plan_id"]].steps[0].command

@@ -1074,14 +1074,16 @@ def build_mcp(
                       hostnames: dict[str, str] | None = None, protocol: str = "smb", nfs_uid: int = 0,
                       nfs_gid: int = 0, nfs_gids: list[int] | None = None, nfs_privport: bool = True,
                       keep_files: bool = False, keep_max_files: int = 20, user_names: list[str] | None = None,
-                      user_names_from_directory: bool = False) -> dict:
-        """Run Snaffler's classifiers over every readable share of one or more hosts and triage
-        the hits Black, Red, Yellow, Green (MITRE T1135, T1552). hosts: up to 16 target IPs.
-        credential_id (a depot password, NT hash or AES key) or ticket_id, or protocol nfs with
-        no login; a key or a ticket also needs domain_controller and hostnames (IP -> DNS name).
-        min_triage: the lowest kept. keep_files: also keep each hit's file in the depot, 48 KiB
-        at most (not 10 MB as Snaffler.exe). The text around a match is a file item in the depot.
-        Nothing runs until the operator approves (or a mandate covers it). playbook('snaffle')."""
+                      user_names_from_directory: bool = False, dry_run: bool = False, file_list: bool = False,
+                      timeout_s: int = 30) -> dict:
+        """Run Snaffler's classifiers over every readable share of hosts and triage the hits Black,
+        Red, Yellow, Green (T1135, T1552). hosts: up to 16 IPs. credential_id (a depot password, NT
+        hash or AES key) or ticket_id, or protocol nfs with no login; a key or a ticket also needs
+        domain_controller and hostnames (IP -> DNS name). min_triage: the lowest kept. keep_files:
+        also keep each hit's file in the depot, 48 KiB at most (Snaffler.exe keeps 10 MB). dry_run:
+        no file is opened (a file is judged by its name). file_list: a row for every file and folder.
+        The text around a match is a depot item. Nothing runs until the operator approves (or a
+        mandate covers it). playbook('snaffle')."""
         if protocol == "nfs" and (credential_id or ticket_id or username or domain):
             return {"error": "protocol nfs takes no login: leave credential_id, ticket_id, username and domain out"}
         if protocol != "nfs" and (credential_id is None) == (ticket_id is None):
@@ -1093,7 +1095,8 @@ def build_mcp(
                                   domain_controller=domain_controller, hostnames=hostnames, protocol=protocol,
                                   nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
                                   keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
-                                  user_names_from_directory=user_names_from_directory, requested_by="brain")
+                                  user_names_from_directory=user_names_from_directory, dry_run=dry_run,
+                                  file_list=file_list, timeout_s=timeout_s, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)

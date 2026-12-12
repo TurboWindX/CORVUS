@@ -155,6 +155,34 @@ on these files held in memory.
    job's result and goes into the depot as one item, and a depot item's value is at most 64 KiB
    (base64 makes 48 KiB into 64). That is less than Snaffler.exe keeps, and the tool's own help,
    the plan's text and the README say so.
+7. **A dry run and a listing**, with `--timeout 20 --dry-run --filelist` added to run 2's command
+   line. Neither is Snaffler.exe's: they are what the tool the plan ran before (pySnaffler) called
+   `-d/--dry-run` and `-l/--filelist`, and here they are long names only, since `-l` is Snaffler's
+   own (`-l` on this classifier is the largest file kept) and `-d` is Snaffler's `--domain`.
+   * **no file is opened.** The last line is "Dry run: no file was opened. Files listed: 27. Hit
+     by name or extension: 5. Would have been read for a rule: 19."
+   * 13 lines, each from a name, an extension or a path: six Green `ReadableShare`, Black
+     `KeepDollarShares` on `ADMIN$`, Yellow `KeepSCCMShares` on `SCCMContentLib$`, Black
+     `KeepPassMgrsByExtension` four times and Red `KeepVMDisksByExtension` once. No line names a
+     content rule or `RelayCertByExtension`, and none carries `#_as_#`. Twelve are lines of the
+     golden file's, by `compare.py`'s key; the thirteenth is the dry run's own: a content library
+     is walked like any directory when nothing is read, so `FileLib\ZZZZ\unpointed.kdbx` is judged
+     by its stored name -- a file no pointer names, which a full run never reaches.
+   * the error file has one line, the folder that cannot be listed (`public\locked`); a file is
+     never an error in a dry run, since none is opened.
+   * **the listing**, `Snaffler_filelist_<time>.tsv`, 44 rows ending CRLF: 6 `Share`, 11 `Dir`, 27
+     `File`. Each row is kind, path, size, last write, comment. Checked row by row: `web.config`
+     with 63 and a time, `empty.kdbx` with 0, `big.vmdk` with 10485761, `public\Windows` (a folder
+     the rules keep the walk out of: listed all the same), `public\locked` (listed, not entered),
+     the library's pointers `DataLib\LabApp\Deploy.ps1.INI` and its stored file
+     `FileLib\ABCD\ABCDEF...` (the stored files are listed by their own names here, where a full
+     run lists the pointers and reaches the stored file through them).
+   * no kept-files file is written; `--dry-run` with `-m` ends with exit 2 and "shareclass:
+     --dry-run opens no file, so it can keep none (-m) ...", before anything is asked of the host.
+
+   pySnaffler's dry run was "enumeration only" and still said what it would have downloaded; this
+   one opens nothing, and says how many files a rule would have read (19 here: the scripts, the
+   config, the certificates).
 
 `check.sh` is run in a fresh container each time and refuses to run twice in one: nothing of an
 earlier run may be read as this one's, and the script removes no directory.
@@ -174,9 +202,20 @@ hits; the command carries `-m <workspace>/dl -l 49152 --keep-count 20 --users
 base64, each with the size and the digest its row gave; 23 hits say `file_kept: true` (17 files,
 some hit by two rules) and one says `file_kept: false` with the disk image's reason; `file_counts`
 is 17 kept and 1 too big over 18 rows; no workspace is left on the disk. `plan.py` names each
-check that does not hold (`NOT SO: ...`).
+check that does not hold (`NOT SO: ...`). And once more as a dry run with a listing
+(`dry_run`, `file_list`, `timeout_s: 20`): the command carries `--timeout 20 --dry-run --filelist`
+and no `-m`; the job ends `done` with 7 hits (the 13 lines less the six Green share lines); the
+result says `dry_run` and its stats line is the
+dry run's; `listed` holds 44 rows, 6 shares counted, the listing's first rows as the classifier
+wrote them (`web.config`, 63 bytes).
 
 Seen on the real server (2026-12-12), and what it showed:
+* run 7 and the plan's dry run, three runs, the third with every case shown (exit 0): the classifier's
+  side held each time -- 13 lines, 12 of them the golden file's and one the library's own; 44 rows,
+  6 shares, 11 folders, 27 files; the refusal at exit 2. What failed in between was the check's
+  own text twice: its test of "the library's own lines" took the share's two lines for the
+  library's (their path is the library's), and the plan's check looked for `--timeout 20 --dry-run`
+  as neighbours, where the plan's command line puts `--shares` between them.
 * run 6 and the plan's keeping run, four runs: exit 0 on the fourth, with every case shown (the
   share list woken from the host by `wake.sh` first). The classifier's side held each time -- 32
   lines, the 31 and the account's; 17 rows `KEPT` and 1 `TOO BIG`; the kept `web.config` with the

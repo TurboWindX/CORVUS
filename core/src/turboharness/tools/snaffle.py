@@ -89,6 +89,24 @@ is the authority for what it does):
     expires, no pre-authentication, delegation, or a service-like name). They are written into a
     file in the job's workspace (too many for a command line), and found names are Red hits under
     the rule KeepDomainUserNames.
+  * A DRY RUN (`dry_run`; --dry-run). No file is opened, so no byte of any file leaves the host:
+    the shares are listed and walked, and every file is judged by its name, extension and path
+    alone. The hit lines are the ones a full run writes without reading: no content rule and no
+    certificate line. Three things differ from a full run by necessity -- a file the login could
+    not open is reported like any other; a content library is walked like any directory, by its
+    stored names; and nothing is kept and no account name is looked for (`keep_files` and
+    `user_names` are refused with `dry_run`). The result says `dry_run: true`. Neither Snaffler.exe
+    nor pySnaffler's dry run is this: that one still downloaded what it would have checked.
+  * A LISTING (`file_list`; --filelist). The classifier writes a row for every share, folder and
+    file the walk saw, hit or not (kind, path, size, last write). The job reads it back into the
+    result as `listed`: `listing`, the first 1000 rows (LISTING_ROWS: names, sizes and times,
+    which the hit lines carry too, so they are the plan's and not the depot's), `shares`, a count
+    of files, folders and bytes over EVERY row of each share (so a share too large to list whole
+    is still measured), `rows`, and `cut` when the classifier stopped at its own bound (a million
+    rows). The plan keeps `listing` and `listing_shares`; the evidence log gets the counts.
+  * THE TIMEOUT (`timeout_s`; --timeout). The seconds any one wait on a connection may last, for
+    every request over SMB and over NFS: 30 by default, 5 to 600. It is a wait for an answer,
+    not a limit on the run (the job has its own). It is passed as it stands, so the command shows it.
   * Kerberos, on the convention of tools/fileread.py and tools/secretsdump.py: a password or an
     NT hash is an NTLM login; an AES key (a depot `key`) or a ticket (a depot `ticket`) is a
     Kerberos login, and then the plan also carries `domain_controller` (the DC's address: the job
@@ -169,7 +187,8 @@ from .logins import sam
 from ..policy.scope import ActionClass
 
 ACTION_CLASS = ActionClass.auth_traverse  # an authenticated read: nothing is changed on the host (a kept
-                                              # file is read off it, as read_files reads, and sealed in the depot)
+                                              # file is read off it, as read_files reads, and sealed in the depot; a
+                                              # dry run reads nothing at all, and keeps the class: it lists the same shares)
 # NFS keeps the SMB plan's class. AUTH_SYS asserts a uid and authenticates nothing, which reads
 # like enumeration; but an anonymous read of an export exposes the same files as a logged-in read
 # over SMB, and the lower class would let autonomy approve it where it does not approve the SMB
@@ -204,6 +223,13 @@ USER_NAME = re.compile(r"^[^\x00-\x1f\x7f]{1,256}$")
 # the first column of the kept-files file: what became of a file a rule hit
 FILE_STATUSES = ("KEPT", "TOO_BIG", "LIMIT", "UNREADABLE", "NOT_WRITTEN", "CHANGED", "NOT_FOUND")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# A dry run and a listing (neither is Snaffler.exe's: the tool this plan ran before had them). A dry
+# run opens no file, so no byte of any file leaves the host: a listing of the shares with every
+# file judged by its name. A listing is a row for every share, folder and file the walk saw.
+TIMEOUT_S = 30               # seconds a wait on one connection may last; the classifier's own default
+TIMEOUT_MIN, TIMEOUT_MAX = 5, 600
+LISTING_ROWS = 1000          # the most listing rows a plan's result carries; every row is still counted
+LISTING_KINDS = ("Share", "Dir", "File", "Cut")
 
 # Snaffler's triage, most urgent first. A hit is kept when its triage is at or above `min_triage`.
 TRIAGE = ("black", "red", "yellow", "green", "gray")
@@ -289,6 +315,15 @@ def _check_user_names(value: list[str] | None) -> list[str] | None:
     return out or None
 
 
+def _check_dry(spec) -> None:
+    """Called from each model's _coherent, for either protocol: a dry run opens no file, so it has
+    nothing to keep and no text to look for an account name in."""
+    if spec.dry_run and spec.keep_files:
+        raise ValueError("dry_run opens no file, so it keeps none: leave keep_files out")
+    if spec.dry_run and spec.user_names:
+        raise ValueError("dry_run opens no file, so no text is read: leave user_names out")
+
+
 def _check_nfs(spec) -> None:
     """Called from each model's _coherent: what goes with NFS, and what must be left at its default
     for SMB. NFS has no login here: AUTH_SYS asserts a uid and gids and proves nothing."""
@@ -347,6 +382,9 @@ class SnaffleSpec(BaseModel):
     keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, 48 KiB each)
     keep_max_files: int = Field(default=KEEP_FILES, ge=1, le=KEEP_FILES_MAX)
     user_names: list[str] | None = Field(default=None, max_length=MAX_USER_NAMES)   # to look for in files' text
+    dry_run: bool = False        # open no file: the shares are walked and every file judged by its name alone
+    file_list: bool = False      # a row for every share, folder and file the walk saw, hit or not
+    timeout_s: int = Field(default=TIMEOUT_S, ge=TIMEOUT_MIN, le=TIMEOUT_MAX)   # a wait on one connection, in seconds
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
@@ -379,6 +417,7 @@ class SnaffleSpec(BaseModel):
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleSpec:
+        _check_dry(self)
         _check_nfs(self)
         if self.protocol == "nfs":
             if self.credential_id is not None or self.ticket_id is not None or self.domain is not None:
@@ -412,7 +451,8 @@ class SnaffleSpec(BaseModel):
             shares=self.shares, domain_controller=self.domain_controller, hostnames=self.hostnames,
             protocol=self.protocol, nfs_uid=self.nfs_uid, nfs_gid=self.nfs_gid, nfs_gids=self.nfs_gids or [],
             nfs_privport=self.nfs_privport, keep_files=self.keep_files, keep_max_files=self.keep_max_files,
-            user_names=self.user_names, **secret,
+            user_names=self.user_names, dry_run=self.dry_run, file_list=self.file_list, timeout_s=self.timeout_s,
+            **secret,
         )
 
 
@@ -442,6 +482,9 @@ class SnaffleRequest(TicketLogin, BaseModel):
     keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, 48 KiB each)
     keep_max_files: int = Field(default=KEEP_FILES, ge=1, le=KEEP_FILES_MAX)
     user_names: list[str] | None = Field(default=None, max_length=MAX_USER_NAMES)   # to look for in files' text
+    dry_run: bool = False        # open no file: the shares are walked and every file judged by its name alone
+    file_list: bool = False      # a row for every share, folder and file the walk saw, hit or not
+    timeout_s: int = Field(default=TIMEOUT_S, ge=TIMEOUT_MIN, le=TIMEOUT_MAX)   # a wait on one connection, in seconds
     max_hits: int = Field(default=MAX_HITS, ge=1, le=1000)
     # exactly one login over SMB, none over NFS (ccache_b64 comes with TicketLogin)
     password: str | None = None
@@ -466,6 +509,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleRequest:
+        _check_dry(self)
         _check_nfs(self)
         kinds = [self.password is not None, self.nt_hash is not None, self.aes_key is not None, self.use_ccache]
         if self.protocol == "nfs":
@@ -548,7 +592,9 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     `shares`, only those are walked, asked for by name; without it the host's own list is. With
     `keep_files`, the files a rule hit are copied under `base` (the job's workspace, shredded with
     it), 48 KiB each and at most keep_max_files of them; with `user_names`, they are read from
-    `users_file`, which the job wrote into its workspace (they are too many for a command line)."""
+    `users_file`, which the job wrote into its workspace (they are too many for a command line).
+    `dry_run` passes --dry-run (no file is opened), `file_list` --filelist, and `timeout_s` is the
+    wait on one connection (--timeout), passed as it stands so the command shows it."""
     if req.user_names and not users_file:
         raise ValueError("user_names need users_file: the job writes them into its workspace")
     named = ",".join(req.shares) if req.shares else None
@@ -558,7 +604,10 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         "-w", str(WORKERS), "--dl-total", str(DOWNLOADS_TOTAL), "--dl-per-machine", str(DOWNLOADS_PER_HOST),
         "--maxfile", str(MAX_FILE_BYTES),
         "--chars-before-match", str(CONTEXT_CHARS), "--chars-after-match", str(CONTEXT_CHARS),
+        "--timeout", str(req.timeout_s),
         *(["--shares", named] if named else []),
+        *(["--dry-run"] if req.dry_run else []),
+        *(["--filelist"] if req.file_list else []),
         # a Kerberos login: the KDC by address, and each host by the name its ticket is for
         *(["--dc", req.domain_controller, "--hostnames", req.named()] if req.kerberos() else []),
         *(["-m", base, "-l", str(KEEP_BYTES), "--keep-count", str(req.keep_max_files)] if req.keep_files else []),
@@ -639,13 +688,15 @@ def wanted(hit: dict, min_triage: str) -> bool:
 
 def read_results(out_dir: Path) -> tuple[list[str], list[str]]:
     """(the result lines, the error lines) under the directory the tool was given. Both files are
-    named with the run's start time, so they are found by what they are called after `Snaffler`."""
+    named with the run's start time, so they are found by what they are called after `Snaffler`.
+    The classifier's other two files, the kept files' rows and the listing, are read where they
+    are used (read_file_rows, read_listing) and are not lines."""
     lines: list[str] = []
     errors: list[str] = []
     if not out_dir.is_dir():
         return lines, errors
     for path in sorted(out_dir.iterdir()):
-        if not path.is_file() or not path.name.endswith(".tsv"):
+        if not path.is_file() or not path.name.endswith(".tsv") or "_files_" in path.name or "_filelist_" in path.name:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if "_error_" in path.name:
@@ -782,3 +833,73 @@ def tie_files(hits: list[dict], rows: list[dict]) -> dict:
         hit["file_kept"] = row["status"] == "KEPT"
         hit["file_why"] = "" if hit["file_kept"] else (row["why"] or row["status"].lower())
     return {"file_counts": counts, "file_rows": len(rows)}
+
+
+# -- the listing: the classifier's fourth file, and what the job returns ---------------------------------------------
+
+
+def parse_listing_row(row: str) -> dict | None:
+    """One row of the listing (Snaffler_filelist_<time>.tsv) as the classifier writes it, or None
+    for a row that is not one: {kind, host, share, path, unc, size, last_write, comment}. A Cut row
+    says the listing stopped at its bound; it has the count in place of a size and no path."""
+    parts = row.rstrip("\r\n").split("\t")
+    if not parts or parts[0] not in LISTING_KINDS:
+        return None
+    if parts[0] == "Cut":
+        if len(parts) < 2 or not parts[1].isdigit():
+            return None
+        return {"kind": "cut", "unc": "", "size": parts[1],
+                "last_write": "", "comment": "", "host": "", "share": "", "path": ""}
+    unc = parts[1]
+    found = _UNC.match(unc) or _NFS_PATH.match(unc)
+    if found is None:
+        return None
+    return {
+        "kind": parts[0].lower(),   # share | dir | file
+        "host": found.group("host"),
+        "share": found.group("share"),
+        "path": found.group("path") or "",
+        "unc": unc[:500],
+        "size": parts[2] if len(parts) > 2 and parts[2].isdigit() else "0",
+        "last_write": _clean(parts[3], 40) if len(parts) > 3 else "",
+        "comment": _clean(parts[4], 200) if len(parts) > 4 else "",
+    }
+
+
+def read_listing(out_dir: Path, hosts: set[str], max_rows: int = LISTING_ROWS) -> dict:
+    """What the classifier listed, with `--filelist`: {listing, shares, rows, cut}.
+
+    `listing` is the first max_rows rows, each {kind, host, share, path, unc, size, last_write}, for
+    the plan: names, sizes and times, which the hit lines carry too. `shares` counts every row over
+    every share walked -- files, folders and their bytes -- so a share too large to be listed whole
+    is still measured: {<host and share>: {host, share, files, folders, bytes}}. `rows` is the
+    count of every row, `cut` true when the classifier stopped at its own bound. Only the hosts
+    asked for are read, as with the hit lines (`hosts`, lower-cased). A row that is not shaped as
+    the classifier writes one is left out.
+    """
+    listing: list[dict] = []
+    shares: dict[str, dict] = {}
+    rows, cut = 0, False
+    if not out_dir.is_dir():
+        return {"listing": listing, "shares": shares, "rows": 0, "cut": False}
+    for path in sorted(out_dir.glob("Snaffler_filelist_*.tsv")):
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            row = parse_listing_row(raw)
+            if row is None:
+                continue
+            if row["kind"] == "cut":
+                cut = True
+                continue
+            if row["host"].lower() not in hosts:
+                continue
+            rows += 1
+            key = row["host"] + (chr(92) if _UNC.match(row["unc"]) else ":") + row["share"]
+            share = shares.setdefault(key, {"host": row["host"], "share": row["share"], "files": 0, "folders": 0, "bytes": 0})
+            if row["kind"] == "file":
+                share["files"] += 1
+                share["bytes"] += int(row["size"])
+            elif row["kind"] == "dir":
+                share["folders"] += 1
+            if len(listing) < max_rows:
+                listing.append({name: row[name] for name in ("kind", "host", "share", "path", "unc", "size", "last_write")})
+    return {"listing": listing, "shares": shares, "rows": rows, "cut": cut}

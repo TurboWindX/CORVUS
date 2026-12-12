@@ -21,6 +21,10 @@ And over SMB once more, with the plan asking to keep the files a rule hit and na
 (the lab's svc_web) to look for in what is read: 26 hits (the 25, and reset.ps1 once more for the
 account), 17 files in the job's result for the depot, each as small as its row says and with the
 digest the classifier wrote down, and the disk image saying it is over the size limit.
+
+And once more as a dry run with a listing (dry_run, file_list, timeout_s 20): no file is opened,
+so the plan has the 7 hits a name gives and none that needs a file's bytes, the result says it was
+a dry run, and it carries the listing -- 44 rows over six shares: 27 files, 11 folders.
 """
 
 from __future__ import annotations
@@ -176,6 +180,39 @@ def main() -> int:
                 and len(without) == 1 and without[0]["path"] == "big.vmdk" and "over the size limit" in without[0]["file_why"],
             "the command keeps to 49152 bytes, 20 files, and reads the account from a file": "-m " in command
                 and " -l 49152 --keep-count 20 --users " in command and " --user-min-len 6 " in command,
+        }
+        for name, holds in checks.items():
+            if not holds:
+                print("   NOT SO:", name)
+        good = good and all(checks.values())
+        # a dry run with a listing: no file is opened, so the hits are the ones a name, an extension
+        # or a path gives (the 13 lines of lab/snaffle/check.sh's run 7, less the six Green share lines)
+        sixth = run(settings, network, interface, {**smb, "shares": SHARES.split(","), "dry_run": True,
+                                                    "file_list": True, "timeout_s": 20})
+        named = said(sixth, "== the plan as a dry run with a listing (no file is opened)")
+        found = sixth.get("snaffle") or {}
+        listed = found.get("listed") or {}
+        rows = listed.get("listing") or []
+        over = listed.get("shares") or {}
+        command = sixth["argv"]
+        print("   the command the plan ran (its paths are the job's workspace):",
+              command[command.index(" --timeout "):command.index(" -b ", command.index(" --timeout ")) + 9]
+              if " --timeout " in command else command[:200])
+        web = [row for row in rows if row.get("path") == "web.config"]
+        checks = {
+            "the job ended done": sixth["status"] == "done",
+            "7 hits, each by a name, an extension or a path": len(named) == 7 and {rule for _, rule, _ in named} == {
+                "KeepDollarShares", "KeepSCCMShares", "KeepPassMgrsByExtension", "KeepVMDisksByExtension"},
+            "the command says --timeout 20, --dry-run and --filelist, and keeps nothing": " --timeout 20 " in command
+                and " --dry-run --filelist -b " in command and " -m " not in command,
+            "the result says dry_run, and its last line is the dry run's": found.get("dry_run") is True
+                and str(found.get("stats") or "").startswith("Dry run: no file was opened. Files listed: 27."),
+            "44 rows over six shares: 27 files, 11 folders, and no file kept": listed.get("rows") == 44 and len(over) == 6
+                and sum(share["files"] for share in over.values()) == 27 and sum(share["folders"] for share in over.values()) == 11
+                and "files" not in found and listed.get("cut") is False,
+            "the rows are as the classifier wrote them": len(rows) == 44 and rows[0]["kind"] == "share"
+                and rows[0]["share"] == "scripts" and web and web[0]["kind"] == "file" and web[0]["size"] == "63"
+                and str(web[0].get("last_write") or "").startswith("20"),
         }
         for name, holds in checks.items():
             if not holds:

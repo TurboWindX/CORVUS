@@ -455,17 +455,18 @@ class Host:
 
     protocol = "nfs"
 
-    def __init__(self, host: str, options: dict, make_entry) -> None:
+    def __init__(self, host: str, options: dict, make_entry, timeout: float = 30.0) -> None:
         self.host = host
         self.options = options
         self.make_entry = make_entry                # the walk's Entry class
+        self.timeout = max(timeout, 1.0)            # seconds a wait on any of its connections may last
         self.handles: dict[tuple[str, str], bytes] = {}
         self.mounted: list[str] = []
         self.mountd = self.nfsd = None
 
     def _rpc_options(self) -> dict:
         return {"uid": self.options["uid"], "gid": self.options["gid"], "gids": self.options["gids"],
-                "privileged": self.options["privport"]}
+                "privileged": self.options["privport"], "timeout": self.timeout}
 
     def connect(self) -> None:
         ports = {}

@@ -339,7 +339,12 @@ RUN cd /tmp \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import parse_url, kerberos_arguments; assert kerberos_arguments({**parse_url('smb2+kerberos+ccache://CORP' + chr(92) + 'u@10.0.0.5'), 'dc': '10.0.0.1'}) == {'password': '', 'kdcHost': '10.0.0.1', 'useCache': True}" \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.shareclass as s; assert s.user_names(['svc_web', 'adm', 'svc_web', 'x']) == ['svc_web']; assert s.user_patterns(['svc_web'], 6) == ['(| |' + chr(39) + '|\")(?:svc_web)(| |' + chr(39) + '|\")']; assert (s.KEEP_LIMIT, s.KEEP_COUNT) == (10485760, 20); r = s.RuleSet.load().with_users(['svc_web']); assert r.added and r.added[0].name == 'KeepDomainUserNames' and r.added[0].matches('as CORP' + chr(92) + 'svc_web here') and not r.added[0].matches('the adm account')" \
     && python -c "from turboharness.tools.snaffle import KEEP_BYTES, KEEP_FILES, KEEP_FILES_MAX; assert (KEEP_BYTES, KEEP_FILES, KEEP_FILES_MAX) == (49152, 20, 50); from turboharness.depot import MAX_VALUE; assert 4 * KEEP_BYTES <= 3 * MAX_VALUE" \
-    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--keep-count"
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--keep-count" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--dry-run" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--filelist" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dry-run -m /tmp/k 'smb2+ntlm-password://a:b@10.0.0.5' 10.0.0.5 2>&1 | grep -q "dry-run opens no file" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.shareclass as s; assert s.TIMEOUT == 30 and s.FILELIST_MAX == 1000000; o = s.Options(dry_run=True, filelist=True); assert o.dry_run and o.filelist and o.listed == 0" \
+    && python -c "from turboharness.tools import snaffle; from turboharness.shareclass import TIMEOUT; assert snaffle.TIMEOUT_S == TIMEOUT == 30 and snaffle.LISTING_ROWS == 1000; assert (snaffle.TIMEOUT_MIN, snaffle.TIMEOUT_MAX) == (5, 600)"
 # The mount point of the pivot-ssh control volume, owned by the uid that service runs as: a new
 # named volume takes the ownership of the directory the image has there (the service cannot make
 # the socket in a directory root owns, and it holds no capability to take one).
