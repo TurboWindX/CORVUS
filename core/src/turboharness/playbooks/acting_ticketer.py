@@ -1,16 +1,23 @@
-"""Kerberos ticket forging (ticketer.py) acting config — golden/silver ticket offline forge.
+"""Kerberos ticket forging (ticketer.py) acting config — golden/silver/trust and diamond/sapphire.
 
-With a stolen signing key (krbtgt NT for golden, service-account key for silver), forge a ticket
-offline and deposit the ccache in the depot as a `ticket` loot item. Offline: no network round-trip,
-but classified intrusive (it creates usable credentials). dc_ip is a policy-only field — it gates
-scope/egress but ticketer.py never sends packets.
+With a stolen signing key (krbtgt NT for golden, service-account key for silver, a trust key for
+trust), forge a ticket and deposit the ccache in the depot as a `ticket` loot item. Those three are
+offline: no network round-trip, and dc_ip is a policy-only field — it gates scope/egress but
+ticketer.py never sends packets.
+
+Diamond and sapphire are the request-based kinds (impacket -request): a valid account's real ticket
+is asked of the KDC first (so dc_ip is also the -dc-ip the tool contacts), then its PAC is replaced
+and re-signed with the signing key. Sapphire takes the PAC of a powerful account through
+S4U2self+U2U (-impersonate) and needs both the NT hash and the AES key. Classified intrusive either
+way (it creates usable credentials).
 
 HYGIENE, structural:
-  * The signing key (KEY MATERIAL INPUT) is revealed at run time, masked in every logged command,
-    and passed verbatim only to exec — never on disk outside the subprocess argv.
+  * The signing key(s) and, for diamond/sapphire, the requester's login (KEY MATERIAL INPUT) are
+    revealed at run time, masked in every logged command, and passed verbatim only to exec — never
+    on disk outside the subprocess argv.
   * The forged ccache (KEY MATERIAL OUTPUT) is read by the runner, base64-encoded, returned to the
     core for the depot, then SHREDDED from the workdir. Only the ticket name and kind reach the
-    artifact and evidence log — never the ccache bytes or the signing key.
+    artifact and evidence log — never the ccache bytes or a secret.
 """
 
 from __future__ import annotations
@@ -67,14 +74,17 @@ acting.register(Acting(
     tool="ticketer.py",
     mode="ticketer",
     coverage_check="ticketer",
-    reveal=True,
+    reveal=False,
+    reveal_many=True,  # the online kinds name up to three items: the signing key(s) and the login
     needs_directory=False,
     spec_of=lambda step: ticketer.TicketerSpec(**step.acting),
-    build_request=lambda spec, **secret: spec.to_request(**secret),
+    build_request=lambda spec, revealed: ticketer.from_depot(spec, revealed),
     masked_command=lambda request: ticketer.render_command(request),
     started_extra=lambda spec, request: {
         "argv": ticketer.build_argv(request, mask=True),
         "credential_id": spec.credential_id,
+        "key_ids": list(spec.key_ids),
+        "login_id": spec.login_id,
         "kind": spec.kind.value,
         "username": spec.username,
     },
@@ -89,8 +99,12 @@ def create_ticketer(
     domain: str,
     domain_sid: str,
     username: str,
-    credential_id: str,
+    credential_id: str | None = None,
     *,
+    key_ids: list[str] | None = None,
+    login_id: str | None = None,
+    auth_user: str | None = None,
+    impersonate: str | None = None,
     spn: str | None = None,
     extra_sid: str | None = None,
     groups: list[str] | None = None,
@@ -98,9 +112,11 @@ def create_ticketer(
     dc_ip: str | None = None,
     requested_by: str = "brain",
 ) -> Plan:
-    """Forge a Kerberos ticket (golden/silver/trust) as a plan. The signing key is revealed at run time;
-    the forged ccache goes to the depot. dc_ip is the policy target (scope + egress check it);
-    ticketer.py itself is offline. Intrusive; operator-initiated."""
+    """Forge a Kerberos ticket as a plan. Offline kinds (golden/silver/trust) name one signing-key
+    item as credential_id. Diamond/sapphire name their signing key(s) as key_ids and the valid
+    login they request a real ticket with as login_id; their dc_ip is also the controller contacted.
+    Secrets are revealed at run time; the forged ccache goes to the depot. Intrusive;
+    operator-initiated."""
     from .engine import PlaybookError
 
     if "ticketer" not in engine.playbooks:
@@ -108,8 +124,10 @@ def create_ticketer(
     try:
         spec = ticketer.TicketerSpec(
             kind=kind, domain=domain, domain_sid=domain_sid, username=username,
+            credential_id=credential_id, key_ids=list(key_ids or []), login_id=login_id,
+            auth_user=auth_user, impersonate=impersonate,
             spn=spn, extra_sid=extra_sid, groups=list(groups or []), user_id=user_id,
-            credential_id=credential_id, dc_ip=dc_ip,
+            dc_ip=dc_ip,
         )
     except ValueError as exc:
         raise PlaybookError(str(exc)) from exc

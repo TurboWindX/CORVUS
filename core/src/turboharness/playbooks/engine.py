@@ -1246,7 +1246,9 @@ class PlaybookEngine:
             try:
                 request = desc.build_request(spec, revealed)
             except ValueError as exc:
-                raise PlaybookError(self._refusal(kind, None, exc)) from None
+                # name the item when the plan names exactly one; the tool's own reason otherwise
+                named = revealed[0]["id"] if len(revealed) == 1 else None
+                raise PlaybookError(self._refusal(kind, named, exc)) from None
         else:
             stand_in = self._stand_in(kind, credential_id)
             if getattr(spec, "certificate_id", None):

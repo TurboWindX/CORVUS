@@ -1,34 +1,45 @@
 id: ticketer
-title: Forge Kerberos ticket (golden/silver/trust)
+title: Forge Kerberos ticket (golden/silver/trust/diamond/sapphire)
 description: >
   With a stolen signing key (krbtgt NT for golden, a service account's key for silver, a trust
-  key for an inter-realm ticket), forge a ticket offline and deposit the ccache in the depot as a
-  ticket loot item. A golden or a trust ticket can carry a group of another domain (extra_sid). No network round-trip; the
-  signing key is revealed at run time, masked in every logged command, and passed only to the
-  subprocess. Intrusive (creates usable credentials); operator-initiated.
+  key for an inter-realm ticket), forge a ticket and deposit the ccache in the depot as a
+  ticket loot item. Diamond and sapphire ask the KDC for a real ticket as a valid account first
+  (-request), then replace its PAC and re-sign it: diamond with a PAC built from the supplied
+  groups, sapphire with the PAC of a powerful account taken through S4U2self+U2U. A golden, trust
+  or diamond ticket can carry a group of another domain (extra_sid). Offline kinds never touch
+  the network; diamond/sapphire contact the DC named by dc_ip. Secrets are revealed at run time,
+  masked in every logged command, and passed only to the subprocess. Intrusive (creates usable
+  credentials); operator-initiated.
 action_class: intrusive
 # The when, the how and the what-next, served to the assistant by the playbook tool.
 tradecraft:
   when: >
     When the depot holds a signing key and a ticket would go where a password cannot: the krbtgt
     hash of a domain (kind golden), or the key of the account a service runs as, a computer's
-    machine account for the file sharing on it (kind silver). Nothing is asked of the domain
-    controller, so a forged ticket also keeps access after that account's password is changed.
+    machine account for the file sharing on it (kind silver). If the environment watches for
+    tickets with no preceding KRB_AS_REQ/KRB_TGS_REQ, or a golden/silver PAC is refused, kind
+    diamond or sapphire requests a real ticket first and only replaces its PAC. All kinds need
+    the target service or domain long-term key. Unlike golden/silver, diamond and sapphire are
+    online: they authenticate to the KDC.
   prerequisites:
-    - "The signing key as a depot item (credential_id): an NT hash or an AES key, never a password. For golden it is the krbtgt account's (loot_list, search krbtgt): dcsync, secretsdump on a domain controller and trust_abuse put it there. For silver it is the service or computer account's."
+    - "Offline kinds (golden/silver/trust) name ONE signing key as credential_id: an NT hash (hash/nt) or an AES key (key), never a password. For golden it is krbtgt's (loot_list, search krbtgt): dcsync, secretsdump and trust_abuse put it there. For silver it is the service or computer account's."
+    - "Diamond/sapphire name their signing key(s) as key_ids and the valid account they request the real ticket as: login_id (an NT hash or password depot item) plus auth_user (DOMAIN/username or username). Sapphire needs TWO key_ids (krbtgt's NT hash and AES key), the login's PASSWORD (not its hash), and user_id."
     - "domain and domain_sid: the domain's FQDN and its SID, which is any of its accounts' SID without the last number (directory_object shows an account's SID)."
     - "username: an account that exists in the domain. Since the November 2021 updates a forged ticket for a name that is not in the directory is refused."
-    - "dc_ip is optional: it only names the plan's policy target, for the scope check. Left out, the domain name is the target."
+    - "dc_ip is the plan's policy target, for the scope check; left out, the domain name is the target. Diamond and sapphire REQUIRE it: it is also the controller ticketer.py contacts (-dc-ip)."
   selection:
     - "kind golden forges a ticket-granting ticket with the krbtgt key: the domain accepts it for any service. spn must be left out."
     - "kind silver forges a service ticket with a service account's or a computer's key, for one service on one host: spn is required (service/host, for example cifs/dc01.corp.example for file sharing and most remote execution; host, ldap, http, rpcss for others)."
     - "kind trust forges the inter-realm ticket: a service ticket for krbtgt/<the other domain's full name> signed with the key of the account that domain has in this one (SEVENKINGDOMS$ in a child, ESSOS$ across a forest). dcsync with just_user set to that name puts its NT hash in the depot; domain and domain_sid are this domain's, the one that holds the key."
-    - "extra_sid (golden and trust) puts one more SID in the ticket: a group of the other domain, by its full SID. Across a parent-child trust, the parent's SID with -519 is its Enterprise Admins. Across a forest trust with SID history enabled, every RID up to 1000 is filtered out: name a group above (the author's GOAD uses DragonRider, RID 1132)."
-    - "groups (by relative id) and user_id change what the ticket claims for this domain. The forged ticket otherwise claims the well-known administrator groups (513, 512, 520, 518, 519) whatever the account really belongs to. The lifetime is not adjustable."
-    - "A silver ticket takes none of the three: it has no PAC."
+    - "kind diamond asks the KDC for a real TGT (or the TGS named by spn) as auth_user, then replaces its PAC and re-signs it with the key. It takes groups, user_id and extra_sid like golden. It needs a live DC and a login; note that impacket 0.13.1 replaces the PAC wholesale rather than editing it, so a patched KDC can refuse the result (KDC_ERR_TGT_REVOKED)."
+    - "kind sapphire is diamond with the PAC of another, powerful account (impersonate) obtained through S4U2self+U2U. Its key material is both the krbtgt NT hash and AES key, and its login must be a password. groups, extra_sid and spn are refused (impacket ignores them). user_id is the impersonated account's RID: the PAC's Requestor structure is built from it."
+    - "extra_sid (golden, trust and diamond) puts one more SID in the ticket: a group of the other domain, by its full SID. Across a parent-child trust, the parent's SID with -519 is its Enterprise Admins. Across a forest trust with SID history enabled, every RID up to 1000 is filtered out: name a group above (the author's GOAD uses DragonRider, RID 1132)."
+    - "groups (by relative id) and user_id change what the ticket claims for this domain (golden, trust, diamond). The forged ticket otherwise claims the well-known administrator groups (513, 512, 520, 518, 519) whatever the account really belongs to. The lifetime is not adjustable."
+    - "A silver ticket takes none of the three PAC additions: it has no PAC. A sapphire ticket takes neither groups nor extra_sid."
   chain:
     - "The ticket lands in the depot as a ticket item for username in that domain (loot_list, kind ticket). Use it by ticket_id with remote_exec, secretsdump or read_files, with dc_ip and hostname."
     - "A golden ticket as a domain admin, where that account is local administrator: secretsdump, lsass or remote_exec on that host. Then objective_status."
+    - "A diamond or sapphire ticket is used the same way; it is a TGT for the username (sapphire's PAC, and so its groups, are the impersonated account's)."
     - "A ticket is not consumed by use, and another can be forged at any time while the key is held."
     - "Child to parent: trust_abuse (raiseChild.py) does the whole thing in one run and dumps the parent's Administrator. Hand-made, it is a ticket that outlives that run: dcsync with just_user krbtgt of the child, then kind golden with extra_sid set to the parent's SID with -519; or dcsync with just_user the parent's name with $ as the child holds it, then kind trust with spn krbtgt/<parent>. A golden ticket is used as it is (secretsdump, remote_exec or read_files by ticket_id on the parent's controller). A trust ticket is a ticket to the parent's KDC, not to a service: ask a service ticket with it first (delegation, operation request), then use that one."
     - "Forest to forest with SID history: dcsync with just_user the other forest's name with $ as this one holds it (its hash is the trust key), then kind trust with spn krbtgt/<that forest> and extra_sid a group of it above RID 1000 that is administrator on the target. Then delegation (operation request) for a service on the target's controller, and secretsdump or remote_exec by ticket_id there."
@@ -37,6 +48,7 @@ tradecraft:
     - "A silver ticket is for one service and one target: a refused login usually means the spn was wrong for what was asked, not that the ticket is bad."
     - "A golden ticket moves sideways from a position already held, since the krbtgt key takes domain admin to get: it is not an escalation."
     - "A trust ticket is only as good as the trust: without SID history a forest trust strips the extra SID, and a ticket for a group the trust filters is refused. Say which trust settings were assumed."
+    - "Diamond and sapphire send Kerberos traffic to the DC named by dc_ip and need a valid login; the login is a secret revealed at run time, like the signing key. Impacket 0.13.1's diamond path builds a fresh PAC rather than editing the requested one, and sapphire's S4U2self+U2U PAC lacks the Requestor/Attributes structures patched TGTs require: a KDC_ERR_TGT_REVOKED means the KDC enforces KB5020009, not that the key is wrong."
     - "A forged ticket is usable credentials that outlive the account's password. Say in the report which keys were used to forge one and which tickets are in the depot."
 steps:
   - id: ticketer

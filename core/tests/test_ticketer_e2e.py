@@ -145,3 +145,57 @@ def test_tool_stderr_echoing_the_secret_is_redacted(settings, runner):
     key = "aabbccddaabbccddaabbccddaabbccdd"
     for shown in (key, key.upper()):
         assert shown not in _stored(c, done)
+
+
+# -- diamond and sapphire: the online kinds, with their requester login -----------------------------
+
+LOGIN_PW = "Pr0be-Diamond-Login-77"
+AES = "c" * 64
+
+
+def _login(c):
+    return c.post("/api/loot", json={"kind": "password", "value": LOGIN_PW, "account": "alice",
+                                     "realm": "corp.example"}, headers=_h(c)).json()["id"]
+
+
+def _aes(c):
+    return c.post("/api/loot", json={"kind": "key", "value": AES, "account": "krbtgt",
+                                     "realm": "corp.example"}, headers=_h(c)).json()["id"]
+
+
+def _online_body(c, **extra):
+    return {"kind": "diamond", "domain": "corp.example", "domain_sid": "S-1-5-21-1-2-3",
+            "username": "Administrator", "key_ids": [_key(c)], "login_id": _login(c),
+            "auth_user": "CORP/alice", "dc_ip": "10.213.77.20", **extra}
+
+
+def test_diamond_ticket_requests_a_real_ticket_and_masks_the_login(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    done = _run(c, _online_body(c))
+    assert done["status"] == "done", done.get("note") or done["steps"][0].get("error")
+    assert done["steps"][0]["result"]["kind"] == "diamond" and done["steps"][0]["result"]["saved"]
+    request = runner.ticketers[-1]
+    assert request.kind.value == "diamond" and request.auth_user == "CORP/alice"
+    assert request.password == LOGIN_PW and request.dc_ip == "10.213.77.20"
+    assert "-request" in done["steps"][0]["command"]
+    stored = _stored(c, done)
+    assert LOGIN_PW not in stored and "aabbccddaabbccddaabbccddaabbccdd" not in stored
+
+
+def test_sapphire_ticket_needs_both_keys_and_the_password(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    body = _online_body(c, kind="sapphire", impersonate="Administrator", user_id=500)
+    refused = c.post("/api/ticketer", json=body, headers=_h(c))
+    assert refused.status_code == 422 and "two signing-key" in refused.text
+    body = {**body, "key_ids": [*body["key_ids"], _aes(c)]}
+    done = _run(c, body)
+    assert done["status"] == "done", done.get("note") or done["steps"][0].get("error")
+    request = runner.ticketers[-1]
+    assert request.kind.value == "sapphire" and request.impersonate == "Administrator"
+    assert request.nthash and request.aes_key == AES and request.user_id == 500
+    assert request.password == LOGIN_PW
+    assert AES not in _stored(c, done)

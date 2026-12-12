@@ -681,11 +681,15 @@ class DpapiBody(BaseModel):
 
 
 class TicketerBody(BaseModel):
-    kind: str               # golden | silver | trust
+    kind: str               # golden | silver | trust | diamond | sapphire
     domain: str
     domain_sid: str
     username: str           # principal to forge for
-    credential_id: str      # depot item holding the signing key
+    credential_id: str | None = None  # golden/silver/trust: depot item holding the signing key
+    key_ids: list[str] | None = None  # diamond/sapphire: signing key(s): NT hash and/or AES key
+    login_id: str | None = None       # diamond/sapphire: depot item with the requester's login
+    auth_user: str | None = None      # diamond/sapphire: the valid account requesting the real ticket
+    impersonate: str | None = None    # sapphire: the powerful account whose PAC is used
     spn: str | None = None  # silver: the service; trust: krbtgt/<the other domain>
     extra_sid: str | None = None   # golden, trust: a SID of another domain in the PAC
     groups: list[str] | None = None  # golden, trust: groups by relative id
@@ -1577,8 +1581,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             created = create_ticketer(
                 harness.playbooks, kind=body.kind, domain=body.domain,
                 domain_sid=body.domain_sid, username=body.username,
-                credential_id=body.credential_id, spn=body.spn, dc_ip=body.dc_ip,
-                requested_by=who,
+                credential_id=body.credential_id, key_ids=body.key_ids, login_id=body.login_id,
+                auth_user=body.auth_user, impersonate=body.impersonate,
+                spn=body.spn, extra_sid=body.extra_sid, groups=body.groups, user_id=body.user_id,
+                dc_ip=body.dc_ip, requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -2271,12 +2277,16 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             raise HTTPException(400, "empty message")
         if harness.store.kill_switch:
             raise HTTPException(409, "kill switch engaged: release it before talking to the assistant")
+        if proposer:
+            proposer.resume_from_operator()
         result = await assistant_call("POST", "/turn", json={"text": text})
         harness.evidence.append("assistant_prompt", {"text": text[:4000], "length": len(text)}, operator=who)
         return result
 
     @app.post("/api/assistant/stop")
     async def assistant_stop(who: str = Depends(operator)) -> dict:
+        if proposer:
+            proposer.pause_on_stop()
         result = await assistant_call("POST", "/stop")
         harness.evidence.append("assistant_stopped", {}, operator=who)
         return result
@@ -2689,6 +2699,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     @app.post("/api/killswitch")
     async def killswitch(body: KillBody, who: str = Depends(operator)) -> dict:
         if body.engaged:
+            if proposer:
+                proposer.pause_on_stop()
             await harness.kill(who)
             if settings.assistant_url:  # a turn or murder in progress ends too
                 with contextlib.suppress(HTTPException):

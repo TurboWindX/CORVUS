@@ -1191,8 +1191,9 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     async def run_ticketer(job: dict, workdir: Path, req: ticketer.TicketerRequest, lock: dict) -> None:
-        """Forge a Kerberos ticket offline (ticketer.py). The signing key is in the argv only. The
-        forged ccache is KEY MATERIAL: read it, base64-encode, return for the depot, then SHRED."""
+        """Forge a Kerberos ticket (ticketer.py). Secrets (signing key(s); for diamond/sapphire the
+        requester's login) are in the argv only. The forged ccache is KEY MATERIAL: read it,
+        base64-encode, return for the depot, then SHRED."""
         try:
             out = await _exec(job, ["ticketer.py", *ticketer.build_argv(req)], workdir=workdir)
             if out is None:
@@ -2594,8 +2595,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         return [_address(req.host, "dpapi needs the host")]
 
     def _ticketer_targets(req: ticketer.TicketerRequest) -> list[str]:
-        """Ticketer is offline, but the plan still has a policy target -- the realm's DC -- so that
-        scope, autonomy and the egress lock govern it like every other acting plan."""
+        """The plan's policy target is the realm's DC. The offline kinds only gate scope, autonomy
+        and the egress lock with it; diamond/sapphire also send Kerberos traffic to it."""
         return [_address(req.dc_ip, "ticketer needs dc_ip")]
 
     def _trust_abuse_targets(req: trust_abuse.TrustAbuseRequest) -> list[str]:
