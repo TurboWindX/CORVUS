@@ -400,6 +400,9 @@ class Harness:
         ad = self.directory
         computers: dict[str, str] = {}  # computer object -> the host node it is
         active_pivots = [p for p in self.pivots.list() if p.status is PivotStatus.active and p.targets]
+        by_id = {p.id: p for p in active_pivots}
+        # A pivot reached over the egress adapter hangs off the runner; a hop past the first hangs
+        # off the pivot it rides, so a chain reads as one.
         pivot_nets: list[tuple[str, list]] = []
         for p in active_pivots:
             pnode_id = f"pivot:{p.id}"
@@ -410,6 +413,7 @@ class Harness:
                 "interface": p.interface,
                 "agent_addr": p.agent_addr,
                 "cidrs": list(p.targets),
+                "via_pivot": p.via_pivot or None,
             })
             nets = []
             for cidr in p.targets:
@@ -441,10 +445,10 @@ class Harness:
             )
             addr_obj = ipaddress.ip_address(address)
             vantage_parent = "vantage:runner"
-            for pnode_id, nets in pivot_nets:
-                if any(addr_obj.version == n.version and addr_obj in n for n in nets):
-                    vantage_parent = pnode_id
-                    break
+            holders = [pnode_id for pnode_id, nets in pivot_nets
+                       if any(addr_obj.version == n.version and addr_obj in n for n in nets)]
+            if holders:
+                vantage_parent = holders[-1]
             edges.append({"source": vantage_parent, "target": host_id})
             for key, port in sorted(host.get("ports", {}).items(), key=lambda kv: kv[1]["port"]):
                 if port.get("state") != "open":
@@ -465,8 +469,13 @@ class Harness:
         known = {node["id"] for node in nodes}
         for p in active_pivots:
             pnode_id = f"pivot:{p.id}"
-            hop_src = f"host:{p.agent_addr}" if f"host:{p.agent_addr}" in known else "vantage:runner"
-            edges.append({"source": hop_src, "target": pnode_id})
+            if p.via_pivot and p.via_pivot in by_id:
+                # a hop past the first: its jump host is not a host the runner saw, it is an address
+                # of the pivot it rides
+                edges.append({"source": f"pivot:{p.via_pivot}", "target": pnode_id})
+            else:
+                hop_src = f"host:{p.agent_addr}" if f"host:{p.agent_addr}" in known else "vantage:runner"
+                edges.append({"source": hop_src, "target": pnode_id})
         for finding in self.store.findings.values():
             if finding.status is FindingStatus.dismissed:
                 continue

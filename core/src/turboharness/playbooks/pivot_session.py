@@ -30,12 +30,16 @@ from datetime import datetime, timezone
 
 from ..gate_client import GateClientError
 from ..pivot_models import (
+    DEFAULT_PIVOT_PORT,
+    MAX_HOPS,
     PivotKind,
     PivotSession,
     PivotStatus,
+    agent_fingerprint_problem,
     normalize_cidrs,
     normalize_host_ip,
     playbook_id,
+    pivot_port_problem,
 )
 from ..policy.scope import ActionClass, Verdict
 
@@ -84,7 +88,7 @@ async def propose_pivot(
     *,
     agent_addr: str,
     cidrs: list[str],
-    listen_port: int = 11601,
+    listen_port: int = DEFAULT_PIVOT_PORT,
     reconnect: bool = False,
     route_context: str = "",
     agent_path: str = "",
@@ -92,10 +96,12 @@ async def propose_pivot(
     ssh_user: str = "",
     ssh_port: int = 22,
     credential_id: str = "",
+    via_pivot: str = "",
     requested_by: str = "brain",
 ) -> PivotSession:
     """Propose a governed pivot (a ligolo-ng agent, or an SSH tunnel). Always waits for the
-    operator's approval."""
+    operator's approval. `via_pivot` makes it a hop past the first: the pivot it rides, whose
+    approved CIDRs have to reach this one's jump host."""
     from .engine import PlaybookError
 
     try:
@@ -108,8 +114,10 @@ async def propose_pivot(
     kind = PivotKind(transport)
     if not req_cidrs:
         raise PlaybookError("provide at least one destination CIDR to route through the pivot")
-    if kind is PivotKind.ligolo and not 1024 <= int(listen_port) <= 65535:
-        raise PlaybookError("listen_port must be between 1024 and 65535")
+    problem = pivot_port_problem(listen_port, "listen_port")
+    if kind is PivotKind.ligolo and problem:
+        raise PlaybookError(problem)
+    parent = _parent_of(harness, via_pivot, agent_ip)
     host_keys: list[dict] = []
     if kind is PivotKind.ssh:
         host_keys = await _ssh_preflight(harness, agent_ip, ssh_user, ssh_port, credential_id)
@@ -146,7 +154,8 @@ async def propose_pivot(
         carrier=carrier,
         agent_addr=agent_ip,
         listen_addr=listen_addr,
-        listen_port=int(listen_port) if kind is PivotKind.ligolo else 11601,  # an ssh pivot has no listener
+        listen_port=int(listen_port) if kind is PivotKind.ligolo else 22,  # an ssh pivot has no listener
+        via_pivot=via_pivot,
         fingerprint=fingerprint,
         reconnect=bool(reconnect),
         ssh_user=ssh_user,
@@ -181,6 +190,7 @@ async def propose_pivot(
             "reconnect": session.reconnect,
             "fingerprint": session.fingerprint,
             "transport": session.kind.value,
+            "via_pivot": session.via_pivot or None,
             "ssh": ({"user": session.ssh_user, "port": session.ssh_port, "credential_id": session.credential_id,
                      "host_keys": [key["fingerprint"] for key in session.host_keys]} if session.kind is PivotKind.ssh else None),
             "requested_by": requested_by,
@@ -188,6 +198,41 @@ async def propose_pivot(
         operator=requested_by,
     )
     return session
+
+
+def _chain(harness, session: PivotSession):
+    """The pivots a hop rides, nearest first (the session itself is not among them)."""
+    seen, at = set(), session.via_pivot
+    while at and at not in seen:
+        seen.add(at)
+        parent = harness.pivots.get(at)
+        if parent is None:
+            return
+        yield parent
+        at = parent.via_pivot
+
+
+def _parent_of(harness, via_pivot: str, agent_ip: str) -> PivotSession | None:
+    """The pivot a hop rides, after checking it may: it is up and carrying, the chain is not
+    longer than MAX_HOPS, and its approved CIDRs reach this hop's jump host (the jump host is
+    where the agent listens or the SSH server is: through the pivot before, or not at all)."""
+    from .engine import PlaybookError
+
+    if not via_pivot:
+        return None
+    parent = harness.pivots.get(via_pivot)
+    if parent is None:
+        raise PlaybookError(f"unknown pivot: {via_pivot} (via_pivot names the pivot this hop rides)")
+    if parent.status is not PivotStatus.active:
+        raise PlaybookError(
+            f"pivot {via_pivot} is {parent.status.value.replace('_', ' ')}: a hop rides a pivot whose tunnel is carrying")
+    if 1 + sum(1 for _ in _chain(harness, parent)) >= MAX_HOPS:
+        raise PlaybookError(f"at most {MAX_HOPS} pivots in a chain")
+    if not any(ipaddress.ip_address(agent_ip) in ipaddress.ip_network(net) for net in parent.targets):
+        raise PlaybookError(
+            f"the jump host {agent_ip} is not reached through pivot {via_pivot} ({', '.join(parent.targets)}): "
+            "a hop's jump host is an address of the pivot it rides")
+    return parent
 
 
 async def _ssh_preflight(harness, agent_ip: str, ssh_user: str, ssh_port: int, credential_id: str) -> list[dict]:
@@ -200,6 +245,9 @@ async def _ssh_preflight(harness, agent_ip: str, ssh_user: str, ssh_port: int, c
         raise PlaybookError("an ssh pivot names ssh_user: the account on the jump host")
     if not 1 <= int(ssh_port) <= 65535:
         raise PlaybookError("ssh_port must be between 1 and 65535")
+    problem = pivot_port_problem(int(ssh_port), "ssh_port")
+    if problem:
+        raise PlaybookError(problem)  # before anything is sent to a port no firewall passes
     credential_id = str(credential_id).strip()
     if not getattr(harness, "pivot_ssh", None) or not getattr(harness.settings, "pivot_ctl_sock", None):
         raise PlaybookError("the pivot-ssh service is not configured (TH_PIVOT_CTL_SOCK): only ligolo pivots can be made")
@@ -226,10 +274,12 @@ async def approve_pivot(
     *,
     agent_path: str | None = None,
     host_key: str | None = None,
+    agent_fingerprint: str | None = None,
 ) -> PivotSession:
     """Operator approval: re-validate scope and bring up the pivot (proxy + TUN + rules on gate;
     for the ssh transport, the tunnel in pivot-ssh). `host_key` is the fingerprint of the jump
-    host's key the operator confirmed: an ssh pivot is pinned to it."""
+    host's key the operator confirmed: an ssh pivot is pinned to it. `agent_fingerprint` is what
+    the agent of a later hop printed where it started: the proxy calls that agent and nothing else."""
     from .engine import PlaybookError
 
     session = harness.pivots.get(pivot_id)
@@ -241,6 +291,18 @@ async def approve_pivot(
         return await _approve_ssh(harness, session, operator, host_key)
     if harness.store.kill_switch:
         raise PlaybookError("kill switch is engaged; release it before starting a pivot")
+    if session.hop and not (agent_fingerprint or "").strip():
+        raise PlaybookError(
+            "approve with agent_fingerprint: the certificate fingerprint the agent printed where it "
+            "started on the jump host. The proxy calls that agent through the pivot before, and takes "
+            "it for that fingerprint and nothing else")
+    if session.hop:
+        # checked before it is set: a model's validators do not run on assignment, and a bad value
+        # kept in the record would stop the core from starting next time
+        problem = agent_fingerprint_problem(agent_fingerprint)
+        if problem:
+            raise PlaybookError(problem)  # the session stays pending, to be approved with the right one
+        session.agent_fingerprint = agent_fingerprint.strip().lower().replace(":", "")
 
     # Re-evaluate scope at approval time (never grandfather stale approvals).
     scope = harness.scope()
@@ -269,6 +331,8 @@ async def approve_pivot(
             cidrs=session.targets,
             listen_port=session.listen_port,
             lease_ttl_s=DEFAULT_LEASE_TTL_S,
+            via_pivot=session.via_pivot,
+            agent_fingerprint=session.agent_fingerprint,
         )
     except GateClientError as exc:
         session.status = PivotStatus.failed
@@ -291,7 +355,8 @@ async def approve_pivot(
     session.approved_by = operator
     session.decided_by = operator
     session.started_at = _now()
-    session.note = "Proxy listening on gate; start the rendered agent command on the jump host."
+    session.note = ("Start the rendered agent command on the jump host." if session.hop
+                    else "Proxy listening on gate; start the rendered agent command on the jump host.")
     harness.pivots.save()
     harness.evidence.append(
         "pivot_started",
@@ -299,6 +364,8 @@ async def approve_pivot(
             "pivot": session.id,
             "interface": session.interface,
             "carrier": session.carrier,
+            "via_pivot": session.via_pivot or None,
+            "hop": 1 + sum(1 for _ in _chain(harness, session)) if session.hop else 1,
             "agent_addr": session.agent_addr,
             "listen_addr": session.listen_addr,
             "listen_port": session.listen_port,
@@ -308,6 +375,44 @@ async def approve_pivot(
         },
         operator=operator,
     )
+    if session.hop:
+        return await _await_called_agent(harness, session, operator)
+    return session
+
+
+async def _await_called_agent(harness, session: PivotSession, operator: str, seconds: float = 12.0) -> PivotSession:
+    """For a hop past the first: the proxy calls its agent now. When the agent is already running
+    there and is not the one the operator pinned, that is known at once, and the approval fails
+    with the reason instead of reporting a tunnel that drops a moment later. An agent that has not
+    been started yet is not a failure: the proxy keeps calling, and the session waits."""
+    import time
+
+    from .engine import PlaybookError
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        live = next((p for p in await harness.gate.list_pivots() if str(p.get("id")) == session.id), None)
+        if live is None:
+            session.status = PivotStatus.lost
+            session.stopped_at = _now()
+            session.note = ("the proxy ended the tunnel as soon as it was started: the agent that answered is "
+                            "not the one the operator pinned (the proxy refuses its certificate), or the proxy "
+                            "itself did not run")
+            harness.pivots.save()
+            harness.evidence.append("pivot_failed", {"pivot": session.id, "reason": session.note, "via_pivot": session.via_pivot},
+                                   operator=operator)
+            raise PlaybookError(f"the agent that answered is not the one the operator pinned (the proxy refused "
+                                f"the certificate): paste the fingerprint it printed where it started on {session.agent_addr}")
+        if live.get("state") == "active":
+            session.status = PivotStatus.active
+            session.note = (f"Tunnel active on {session.interface}; traffic to {', '.join(session.targets)} goes "
+                            f"through {session.connection()}, riding {session.via_pivot}.")
+            harness.pivots.save()
+            harness.evidence.append("pivot_connected", {"pivot": session.id, "interface": session.interface,
+                                                        "via_pivot": session.via_pivot, "agent_addr": session.agent_addr},
+                                   operator="gate")
+            return session
+        await asyncio.sleep(0.5)
     return session
 
 
@@ -353,7 +458,8 @@ async def _approve_ssh(harness, session: PivotSession, operator: str, host_key: 
     try:
         live = await harness.gate.start_pivot(
             pivot_id=session.id, agent_addr=session.agent_addr, cidrs=session.targets,
-            listen_port=0, lease_ttl_s=DEFAULT_LEASE_TTL_S, transport="ssh",
+            listen_port=session.ssh_port, lease_ttl_s=DEFAULT_LEASE_TTL_S, transport="ssh",  # what its ssh dials
+            via_pivot=session.via_pivot,
         )
         await harness.pivot_ssh.start(
             pivot_id=session.id, interface=str(live.get("interface") or ""), socks_port=int(live.get("socks_port") or 0),
@@ -412,6 +518,7 @@ async def _approve_ssh(harness, session: PivotSession, operator: str, host_key: 
     harness.evidence.append(
         "pivot_started",
         {"pivot": session.id, "transport": "ssh", "interface": session.interface, "carrier": session.carrier,
+         "via_pivot": session.via_pivot or None,
          "via": f"{session.ssh_user}@{session.agent_addr}:{session.ssh_port}", "credential_id": session.credential_id,
          "host_key": confirmed["fingerprint"], "cidrs": session.targets, "excluded_cidrs": session.excluded_cidrs},
         operator=operator,
@@ -454,6 +561,9 @@ async def stop_pivot(harness, pivot_id: str, operator: str, reason: str = "stopp
     session = harness.pivots.get(pivot_id)
     if session is None:
         raise PlaybookError(f"unknown pivot: {pivot_id}")
+    # what rides this pivot is reached only through it: stopped first, and on its own record
+    for rider in [s for s in harness.pivots.live() if s.via_pivot == pivot_id]:
+        await stop_pivot(harness, rider.id, operator, reason=f"the pivot it rides ({pivot_id}) was stopped")
     with contextlib.suppress(GateClientError):
         await harness.pivot_ssh.stop(pivot_id)  # the session on the jump host ends first
     with contextlib.suppress(GateClientError):

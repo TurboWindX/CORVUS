@@ -56,6 +56,7 @@ from ..playbooks.acting_secretsdump import create_secretsdump
 from ..playbooks.acting_crack import create_crack
 from ..playbooks.acting_fileread import create_read_files
 from ..playbooks.acting_snaffle import create_snaffle
+from ..pivot_models import DEFAULT_PIVOT_PORT
 from ..playbooks.acting_resolve import create_resolve
 from ..playbooks import pivot_session, relay_session
 from ..playbooks.engine import PlaybookError
@@ -78,7 +79,7 @@ class PivotProposeBody(BaseModel):
 
     agent_addr: str
     cidrs: list[str] = Field(min_length=1, max_length=64)
-    listen_port: int = Field(default=11601, ge=1024, le=65535)
+    listen_port: int = Field(default=DEFAULT_PIVOT_PORT, ge=1, le=65535)  # one of the ports firewalls pass
     reconnect: bool = False
     route_context: str = Field(default="", max_length=4000)
     agent_path: str = Field(default="", max_length=300)
@@ -88,6 +89,7 @@ class PivotProposeBody(BaseModel):
     ssh_user: str = Field(default="", max_length=64)
     ssh_port: int = Field(default=22, ge=1, le=65535)
     credential_id: str = Field(default="", max_length=64)
+    via_pivot: str = Field(default="", max_length=64)  # a hop past the first: the pivot it rides
 
 
 class PivotApproveBody(BaseModel):
@@ -96,6 +98,8 @@ class PivotApproveBody(BaseModel):
     agent_path: str | None = Field(default=None, max_length=300)
     # an ssh pivot: the SHA256 fingerprint of the jump host's key the operator confirmed
     host_key: str | None = Field(default=None, max_length=200)
+    # a ligolo agent on a later hop: the certificate fingerprint it printed where it started
+    agent_fingerprint: str | None = Field(default=None, max_length=128)
 
 
 class PivotRejectBody(BaseModel):
@@ -1769,10 +1773,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 ssh_user=body.ssh_user,
                 ssh_port=body.ssh_port,
                 credential_id=body.credential_id,
+                via_pivot=body.via_pivot,
                 requested_by=who,
             )
-        except PlaybookError as exc:
-            raise HTTPException(422, str(exc)) from exc
+        except (PlaybookError, ValueError) as exc:
+            raise HTTPException(422, str(exc).replace("Value error, ", "")) from exc
         return pivot_session.session_view(session)
 
     @app.post("/api/pivots/{pivot_id}/approve")
@@ -1788,6 +1793,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 who,
                 agent_path=body.agent_path if body else None,
                 host_key=body.host_key if body else None,
+                agent_fingerprint=body.agent_fingerprint if body else None,
             )
         except PlaybookError as exc:
             raise HTTPException(409, str(exc)) from exc

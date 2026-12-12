@@ -49,6 +49,7 @@ services:
     # SETUID and SETGID: a pivot's tunnel proxy runs under the unprivileged uid that owns its TUN
     cap_add: [NET_ADMIN, SETUID, SETGID]
     devices: ["/dev/net/tun"]
+    sysctls: { net.ipv4.ip_unprivileged_port_start: "0" }  # the tunnel server of a pivot listens on 443, unprivileged
     networks:
       control: { ipv4_address: 10.214.250.3 }
       uplink: { ipv4_address: 10.214.1.2 }

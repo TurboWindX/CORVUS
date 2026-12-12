@@ -1425,7 +1425,7 @@ def build_mcp(
     async def pivot_propose(
         agent_addr: str,
         cidrs: list[str],
-        listen_port: int = 11601,
+        listen_port: int = 443,
         reconnect: bool = False,
         route_context: str = "",
         agent_path: str = "",
@@ -1433,14 +1433,17 @@ def build_mcp(
         ssh_user: str = "",
         ssh_port: int = 22,
         credential_id: str = "",
+        via_pivot: str = "",
     ) -> dict:
         """Propose a governed TUN pivot through a jump host (agent_addr) to reach isolated in-scope
         cidrs. Always waits for the operator (never auto-runs under a mandate). transport:
         "ligolo" (default; the operator starts an agent on the jump host; the card carries the
-        rendered command) or "ssh" (an SSH session the harness opens: give ssh_user and
-        credential_id, a depot password or private key; the card carries the jump host's host key
-        fingerprints for the operator to confirm; nothing is put on the jump host). Excluded CIDRs
-        are trimmed against scope.yaml. Then pivot_status."""
+        rendered command) or "ssh" (the harness opens the session: ssh_user, credential_id, a depot
+        password or private key; the operator confirms the jump host's host key; nothing is put on
+        the jump host). via_pivot: a hop past the first, the pivot it rides (its jump host must be
+        one of that pivot's CIDRs). listen_port and ssh_port: ports firewalls pass (22, 443, 8443,
+        ...). Excluded CIDRs are trimmed against scope.yaml. Then pivot_status.
+        """
         try:
             session = await pivot_session.propose_pivot(
                 harness,
@@ -1454,10 +1457,11 @@ def build_mcp(
                 ssh_user=ssh_user,
                 ssh_port=ssh_port,
                 credential_id=credential_id,
+                via_pivot=via_pivot,
                 requested_by="brain",
             )
-        except PlaybookError as exc:
-            return {"error": str(exc)}
+        except (PlaybookError, ValueError) as exc:
+            return {"error": str(exc).replace("Value error, ", "")}
         return {"pivot": pivot_session.session_view(session), "review_url": gui_url}
 
     @tool

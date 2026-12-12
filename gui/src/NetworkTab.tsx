@@ -39,15 +39,19 @@ export function NetworkTab({
   const pivotsPoll = usePoll<{ pivots: PivotSession[] }>("/pivots", 3000);
   const [agentAddr, setAgentAddr] = useState("");
   const [cidrsText, setCidrsText] = useState("");
-  const [listenPort, setListenPort] = useState("11601");
+  const [listenPort, setListenPort] = useState("443");
   const [agentPath, setAgentPath] = useState("");
   const [reconnect, setReconnect] = useState(false);
   const [transport, setTransport] = useState<"ligolo" | "ssh">("ligolo");
   const [sshUser, setSshUser] = useState("");
   const [sshPort, setSshPort] = useState("22");
   const [credentialId, setCredentialId] = useState("");
+  const [viaPivot, setViaPivot] = useState("");
   // per pivot id: the host key fingerprint the operator confirmed for it (an SSH pivot is pinned to it)
   const [confirmed, setConfirmed] = useState<Record<string, string>>({});
+  // ... and the certificate fingerprint its agent printed where it started (a ligolo agent on a
+  // hop past the first: the proxy calls it, and takes it for that and nothing else)
+  const [agentPrints, setAgentPrints] = useState<Record<string, string>>({});
   const isSsh = transport === "ssh";
 
   if (error) return <div className="banner error">{error}</div>;
@@ -57,6 +61,7 @@ export function NetworkTab({
   const lock = vantage.egress;
   const sealed = !data.egress.problem;
   const pivots = pivotsPoll.data?.pivots ?? [];
+  const livePivots = pivots.filter((p) => p.status === "active");
 
   const proposePivot = () => {
     if (!act) return;
@@ -70,9 +75,10 @@ export function NetworkTab({
         body: JSON.stringify({
           agent_addr: agentAddr.trim(),
           cidrs,
-          listen_port: Number(listenPort) || 11601,
+          listen_port: Number(listenPort) || 443,
           reconnect,
           agent_path: agentPath.trim(),
+          via_pivot: viaPivot,
           ...(isSsh ? { transport: "ssh", ssh_user: sshUser.trim(), ssh_port: Number(sshPort) || 22, credential_id: credentialId.trim() } : {}),
         }),
       });
@@ -81,6 +87,7 @@ export function NetworkTab({
       setAgentPath("");
       setSshUser("");
       setCredentialId("");
+      setViaPivot("");
       await pivotsPoll.refresh();
     });
   };
@@ -209,7 +216,8 @@ export function NetworkTab({
                   </strong>
                   <span className="badge kind">{p.status.replace(/_/g, " ")}</span>
                   <span className="muted">
-                    {p.id} · {p.kind === "ssh" ? `ssh ${p.ssh_user}@${p.agent_addr}:${p.ssh_port ?? 22}` : `ligolo · port ${p.listen_port}`}
+                    {p.id} · {p.via_pivot ? `through ${pivots.find((q) => q.id === p.via_pivot)?.interface ?? 'a pivot that is gone'} · ` : ''}
+                    {p.kind === "ssh" ? `ssh ${p.ssh_user}@${p.agent_addr}:${p.ssh_port ?? 22}` : `ligolo · port ${p.listen_port}`}
                     {p.requested_by ? ` · by ${p.requested_by}` : ""}
                   </span>
                   {signedIn && act && p.status === "pending_approval" && (
@@ -217,19 +225,34 @@ export function NetworkTab({
                       <button
                         type="button"
                         className="primary"
-                        disabled={p.kind === "ssh" && !confirmed[p.id]}
-                        title={p.kind === "ssh" && !confirmed[p.id] ? "Confirm one of the jump host's keys first" : undefined}
+                        disabled={
+                          (p.kind === "ssh" && !confirmed[p.id]) ||
+                          (!!p.via_pivot && p.kind !== "ssh" && !(agentPrints[p.id] ?? "").trim())
+                        }
+                        title={
+                          p.kind === "ssh" && !confirmed[p.id]
+                            ? "Confirm one of the jump host's keys first"
+                            : p.via_pivot && p.kind !== "ssh" && !(agentPrints[p.id] ?? "").trim()
+                              ? "Paste the fingerprint the agent printed where it started"
+                              : undefined
+                        }
                         onClick={() =>
                           void act(async () => {
                             await api(`/pivots/${p.id}/approve`, {
                               method: "POST",
-                              body: JSON.stringify(p.kind === "ssh" ? { host_key: confirmed[p.id] } : {}),
+                              body: JSON.stringify(
+                                p.kind === "ssh"
+                                  ? { host_key: confirmed[p.id] }
+                                  : p.via_pivot
+                                    ? { agent_fingerprint: agentPrints[p.id] }
+                                    : {},
+                              ),
                             });
                             await pivotsPoll.refresh();
                           })
                         }
                       >
-                        {p.kind === "ssh" ? "Approve & log in" : "Approve & Start"}
+                        {p.kind === "ssh" ? "Approve & log in" : p.via_pivot ? "Approve & call the agent" : "Approve & Start"}
                       </button>
                       <button
                         type="button"
@@ -315,6 +338,23 @@ export function NetworkTab({
                         </td>
                       </tr>
                     )}
+                    {p.via_pivot && p.status === "pending_approval" && p.kind !== "ssh" && (
+                      <tr>
+                        <th>
+                          Agent's fingerprint
+                          <br />
+                          <span className="muted">the agent prints it where it starts (TLS Certificate fingerprint is: …)</span>
+                        </th>
+                        <td>
+                          <input
+                            type="text"
+                            placeholder="Paste that line's fingerprint"
+                            value={agentPrints[p.id] ?? ""}
+                            onChange={(e) => setAgentPrints((old) => ({ ...old, [p.id]: e.target.value }))}
+                          />
+                        </td>
+                      </tr>
+                    )}
                     {p.fingerprint && (
                       <tr>
                         <th>Gate TLS fingerprint</th>
@@ -390,6 +430,18 @@ export function NetworkTab({
                 value={cidrsText}
                 onChange={(e) => setCidrsText(e.target.value)}
               />
+              <select
+                value={viaPivot}
+                onChange={(e) => setViaPivot(e.target.value)}
+                title="A hop past the first rides another pivot: its jump host must be one of that pivot's addresses"
+              >
+                <option value="">over the egress adapter</option>
+                {livePivots.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    through {p.interface} ({p.agent_addr})
+                  </option>
+                ))}
+              </select>
               <select value={transport} onChange={(e) => setTransport(e.target.value as "ligolo" | "ssh")} title="How the tunnel is carried">
                 <option value="ligolo">ligolo agent on the jump host</option>
                 <option value="ssh">SSH login from the harness</option>
@@ -417,6 +469,7 @@ export function NetworkTab({
                     type="number"
                     style={{ width: "6.5rem" }}
                     placeholder="Port"
+                    title="Where the agent calls in (or, on a later hop, listens): a port firewalls pass"
                     value={listenPort}
                     onChange={(e) => setListenPort(e.target.value)}
                   />
@@ -440,6 +493,9 @@ export function NetworkTab({
                   Allow 5 min agent reconnect (off by default for immediate kill-switch exit)
                 </label>
               )}
+              <span className="muted">
+                A pivot's own traffic uses ports firewalls pass (22, 443, 8443, 3389, …), never one at random.
+              </span>
               <button
                 type="button"
                 className="primary"

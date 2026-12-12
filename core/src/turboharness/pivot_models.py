@@ -23,6 +23,23 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .policy.scope import ActionClass, Partition
 
 PLAYBOOK_PREFIX = "pivot"
+MAX_HOPS = 4  # a chain of pivots, each reached through the one before
+
+# The ports a pivot's OWN traffic may use: the port an agent calls in on, the port a later
+# hop's agent listens on, the SSH port of a jump host. These cross the client's firewalls (the
+# engagement VPN, the segment between two jump hosts), which pass the usual services and drop a
+# port chosen at random -- the first default here was 11601, which is exactly that. The ports the
+# tools then reach THROUGH a pivot are not limited: scanning them is what the pivot is for.
+PIVOT_PORTS = (21, 22, 53, 80, 443, 88, 135, 139, 389, 445, 464, 636, 3268, 3269, 3389, 5985, 5986, 8080, 8443)
+DEFAULT_PIVOT_PORT = 443  # what an agent calls in on when the operator names no port
+
+
+def pivot_port_problem(port: int, what: str) -> str:
+    """Why a port may not carry a pivot's own traffic, or '' when it may."""
+    if int(port) in PIVOT_PORTS:
+        return ""
+    return (f"{what} {port}: a pivot's own traffic uses one of {', '.join(map(str, PIVOT_PORTS))} -- the ports "
+            "firewalls pass -- not a port chosen at random")
 
 
 def _now() -> datetime:
@@ -97,6 +114,16 @@ def manual_cleanup_hint(agent_addr: str, agent_path: str = "") -> str:
     return f"Stop any running ligolo-ng agent process and delete the agent binary{where} on {agent_addr}."
 
 
+def agent_fingerprint_problem(value: str) -> str:
+    """Why `value` is not an agent's certificate fingerprint, or an empty string. Used wherever one
+    is set on a session: a model's validators do not run on assignment, and a bad value stored in
+    one session would stop the core from starting on its next run."""
+    value = value.strip()
+    if value and not re.fullmatch(r"[0-9a-fA-F]{64}", value.replace(":", "")):
+        return "agent_fingerprint: 64 hex characters, as the agent printed them (colons optional)"
+    return ""
+
+
 class PivotSession(BaseModel):
     """One governed pivot session. Persisted as metadata only (no credentials)."""
 
@@ -112,7 +139,10 @@ class PivotSession(BaseModel):
     carrier: str = ""                   # primary egress adapter or upstream pivot interface
     agent_addr: str                     # approved source IP of the connecting agent
     listen_addr: str = ""               # gate carrier IP bound by ligolo-proxy (never 0.0.0.0)
-    listen_port: int = Field(default=11601, ge=1024, le=65535)
+    listen_port: int = Field(default=DEFAULT_PIVOT_PORT, ge=1, le=65535)  # where the agent calls in, or listens
+    # The ports firewalls pass are enforced where a pivot is asked for (the playbook, the gate),
+    # not on a stored session: sessions are kept as history, and the ones stored before the list
+    # existed say 11601. A record that no longer validates would stop the core from starting.
     fingerprint: str = ""               # gate TLS cert SHA-256 hex fingerprint (lowercase)
     reconnect: bool = False             # off by default for immediate kill-switch exit
 
@@ -141,41 +171,41 @@ class PivotSession(BaseModel):
     ssh_user: str = Field(default="", max_length=64)
     ssh_port: int = Field(default=22, ge=1, le=65535)
     credential_id: str = ""             # the depot item the tunnel logs in with (no secret here)
+    # A hop past the first: the pivot it rides (its id), and -- for a ligolo agent on such a
+    # hop, which the proxy calls instead of being called by -- the fingerprint of the certificate
+    # `agent -bind` printed where it started. The proxy takes the agent for that and nothing else.
+    via_pivot: str = Field(default="", max_length=64)
+    agent_fingerprint: str = Field(default="", max_length=128)
     # The jump host's public host keys as a scan found them (type, key, fingerprint): public
     # material, on the approval card for the operator to confirm one against what they know.
     host_keys: list[dict] = Field(default_factory=list, max_length=8)
     host_key: dict = Field(default_factory=dict)  # the one the operator confirmed: the tunnel is pinned to it
 
-    @field_validator("ssh_user")
+    @field_validator("agent_fingerprint")
     @classmethod
-    def _ssh_user(cls, value: str) -> str:
-        value = value.strip()
-        if value and not re.match(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$", value):
-            raise ValueError("ssh_user: a user name (letters, digits, '_', '.', '-')")
-        return value
+    def _agent_fingerprint(cls, value: str) -> str:
+        problem = agent_fingerprint_problem(value)
+        if problem:
+            raise ValueError(problem)
+        return value.replace(":", "")
 
-    @model_validator(mode="after")
-    def _transport(self) -> PivotSession:
-        if self.kind is PivotKind.ssh:
-            if not (self.ssh_user and self.credential_id):
-                raise ValueError("an ssh pivot names ssh_user and credential_id")
-            if self.started_at is not None and not self.host_key.get("key"):
-                raise ValueError("an ssh pivot that was started is pinned to the host key the operator confirmed")
-        return self
-
-    @field_validator("agent_addr")
-    @classmethod
-    def _agent_addr(cls, value: str) -> str:
-        return normalize_host_ip(value)
-
-    @field_validator("requested_cidrs", "targets", "excluded_cidrs")
-    @classmethod
-    def _cidrs(cls, values: list[str]) -> list[str]:
-        return normalize_cidrs(values)
+    @property
+    def hop(self) -> bool:
+        """True for a pivot reached through another pivot."""
+        return bool(self.via_pivot)
 
     def agent_commands(self) -> dict[str, str]:
+        """What to start on the jump host, for the approval card. A later hop's ligolo agent
+        listens for the proxy instead of calling it (it has no way to the proxy: the pivot before
+        is its only route out), and prints the fingerprint approving this pivot needs."""
         if self.kind is PivotKind.ssh:
             return {}  # nothing to start on the jump host: the tunnel is an SSH session from here
+        if self.hop:
+            note = ("it prints its certificate fingerprint when it starts (the line "
+                    "'TLS Certificate fingerprint is: ...'): paste that as agent_fingerprint to approve "
+                    "this pivot")
+            return {"linux": f"./agent -bind 0.0.0.0:{self.listen_port}", "windows": f".\\agent.exe -bind 0.0.0.0:{self.listen_port}",
+                    "note": note}
         if not self.listen_addr or not self.fingerprint:
             return {}
         return render_agent_commands(
@@ -189,6 +219,10 @@ class PivotSession(BaseModel):
         if self.kind is PivotKind.ssh:
             return (f"Nothing is left on {self.agent_addr}: the tunnel was an SSH session "
                     f"({self.ssh_user}@{self.agent_addr}:{self.ssh_port}), and it is closed.")
+        if self.hop:
+            return (f"Stop the ligolo-ng agent on {self.agent_addr} (it is still listening on port "
+                    f"{self.listen_port} for a proxy) and delete the binary"
+                    + (f" at {self.agent_path}" if self.agent_path else "") + ".")
         return manual_cleanup_hint(self.agent_addr, self.agent_path)
 
     def connection(self) -> str:
@@ -196,4 +230,6 @@ class PivotSession(BaseModel):
         if self.kind is PivotKind.ssh:
             where = f"{self.ssh_user}@{self.agent_addr}" + (f":{self.ssh_port}" if self.ssh_port != 22 else "")
             return f"ssh {where} (host key {self.host_key.get('fingerprint', 'not confirmed')})"
+        if self.hop:
+            return f"ligolo-ng agent on {self.agent_addr}, listening on {self.listen_port}, called by the proxy"
         return f"ligolo-ng agent on {self.agent_addr}, calling {self.listen_addr}:{self.listen_port}"

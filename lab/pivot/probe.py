@@ -104,7 +104,7 @@ def main() -> None:
         print(json.dumps({
             "interface": state.get("interface"), "problem": state.get("problem"),
             "blocked_packets": state.get("blocked_packets"),
-            "pivots": [{**{k: p.get(k) for k in ("id", "interface", "state", "problem", "cidrs", "fingerprint")},
+            "pivots": [{**{k: p.get(k) for k in ("id", "interface", "state", "problem", "cidrs", "fingerprint", "hop", "via_pivot", "carrier", "transport")},
                       "agent_info": p.get("agent_info"), "log": [l for l in (p.get("log") or []) if l.strip()]}
                      for p in state.get("pivots") or []],
         }, indent=1))

@@ -370,6 +370,8 @@ export interface PivotSession {
   credential_id?: string;
   host_keys?: { type: string; key: string; fingerprint: string }[];
   host_key?: { type?: string; key?: string; fingerprint?: string };
+  via_pivot?: string;
+  agent_fingerprint?: string;
 }
 
 export interface Mandate extends CoreMandate {

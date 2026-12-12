@@ -38,8 +38,9 @@ from pathlib import Path
 from typing import Callable
 
 from .policy.scope import ActionClass, ScopeEngine, Verdict
+from .pivot_models import pivot_port_problem
 
-MAX_PIVOTS = 1
+MAX_PIVOTS = 4   # pivots at once, and so the most hops in a chain (each hop rides the one before)
 # The uid (and gid) the proxy runs under, and the only one that may open a pivot TUN. 65534 is
 # "nobody" in the image; it owns nothing there and belongs to no group.
 PROXY_UID = 65534
@@ -48,6 +49,7 @@ PROXY_GID = 65534
 # (`ssh_tun`). Its own uid, so that the one proxy can never use what is admitted to the other: the
 # SOCKS port on the loopback is this uid's alone, and its way out is the jump host alone.
 SSH_PROXY_UID = 65533
+CALL_WAIT_S = 150.0   # how long one call may take: the proxy's own dial has no timeout, and an address nothing answers stays pending
 SOCKS_BASE_PORT = 10800  # ssh listens here for pivot-tun: pivot0 on 10800, pivot1 on 10801, ...
 SSH_TUN_ADDRESS = "198.18.0.1/30"  # the gate's own address on an SSH pivot's TUN: packets need a source
 SSH_TUN_MTU = 60000  # the tunnel is a stream inside SSH: big packets mean few of them for pivot-tun
@@ -60,10 +62,22 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # A line of the proxy's output that says something: a logrus tag, a logrus timestamp, or an
 # agent or a tunnel being mentioned. The rest is the prompt being redrawn.
-_SAYS_SOMETHING = re.compile(r"\b(?:ERRO|WARN|INFO|DEBU|FATA|TRAC)\b\[|^\d{4}/\d\d/\d\d |Agent joined|tunnel", re.I)
-_AGENT_JOIN_RE = re.compile(r'Agent joined\.\s+id=(\S+)\s+name=(\S+)\s+remote="([^"]+)"')
+# ... or what its command line refuses (`error: ...`: found in the lab, where the watcher dropped
+# exactly the line that said the agent was not the pinned one)
+_SAYS_SOMETHING = re.compile(
+    r"\b(?:ERRO|WARN|INFO|DEBU|FATA|TRAC)\b\[|^\d{4}/\d\d/\d\d |Agent (?:joined|connected)|tunnel|^error: ", re.I)
+# What the proxy prints (v0.9.3) with an agent's name and address: "Agent joined." when one
+# called in, "Agent connected." when the proxy called one (connect_agent: a hop past the first).
+_AGENT_JOIN_RE = re.compile(r'Agent (?:joined|connected)\.\s+id=(\S+)\s+name=(\S+)\s+remote="([^"]+)"')
 # What the proxy prints (v0.9.3) when an agent's connection ends, in either direction.
 _AGENT_GONE = ("Agent dropped", "Lost tunnel connection with agent")
+# What connect_agent prints (v0.9.3) when the agent it called is not the one the operator pinned.
+_WRONG_AGENT_CERT = "certificate does not match fingerprint"
+# ... and when nothing answered where the agent should be listening: the operator may not have
+# started it yet, so the proxy is told to call again.
+_DIAL_RETRY = ("dial tcp", "connect: connection refused", "no route to host", "i/o timeout", "connection timed out")
+_HEX_FP = re.compile(r"^[0-9a-f]{64}$")
+DIAL_PORT_BASE = 12000  # a proxy that calls its agent still opens a listener: on loopback, port 12000 + n, closed to all
 # The proxy's own configuration: no API, no Web UI, on any address.
 CONFIG = "web:\n  enabled: false\n  enableui: false\n"
 
@@ -83,6 +97,8 @@ class PivotRuleSpec:
     cidrs: tuple[str, ...]
     transport: str = "ligolo"  # ligolo: an input rule admits the agent. ssh: the SOCKS port is one uid's
     socks_port: int = 0
+    parent_interface: str = ""  # a hop past the first: the TUN it rides
+    dial_port: int = 0          # ligolo, riding another pivot: its proxy's listener, closed to all
 
 
 def drop_all_caps_and_nnp() -> None:
@@ -297,8 +313,28 @@ class GateCert:
         return self._fingerprint
 
 
+@dataclass(frozen=True)
+class Dial:
+    """A hop past the first: the proxy calls a bind-mode agent on the jump host, through the TUN
+    of the hop before, and takes it for what the operator pinned (the fingerprint of the
+    certificate the agent generated when it started: `agent -bind` prints it)."""
+
+    host: str
+    port: int
+    fingerprint: str
+
+
 class LigoloProcess:
-    """Manages one zero-capability ligolo-ng v0.9.x proxy process over a PTY."""
+    """Manages one zero-capability ligolo-ng v0.9.x proxy process over a PTY.
+
+    One proxy per hop. The first hop's proxy listens for its agent to call in. A later hop's
+    proxy calls its agent (connect_agent), which is a plain TCP connection from the proxy through
+    the kernel -- so through the TUN of the hop before, where the jump host's address is routed --
+    and pins the agent's certificate by the fingerprint the operator supplied. (The proxy's own
+    `session` command picks an agent from a list whose order is a Go map's, so a proxy that held
+    two agents could not be driven reliably from a terminal; with one agent each, it is the same
+    three typed commands for every hop.)
+    """
 
     def __init__(
         self,
@@ -309,7 +345,9 @@ class LigoloProcess:
         listen_addr: str,
         listen_port: int,
         tun_name: str,
+        dial: Dial | None = None,
     ) -> None:
+        self.dial = dial
         self.binary = binary
         self.work_dir = work_dir
         self.cert_path = cert_path
@@ -326,6 +364,8 @@ class LigoloProcess:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._attached = False
+        self._wrong_agent: str | None = None  # what the proxy said when the agent was not the pinned one
+        self._call_failed = False             # the proxy said its call did not get through (so another is due)
 
     def start(self) -> None:
         if not Path(self.binary).is_file():
@@ -365,6 +405,41 @@ class LigoloProcess:
         self.state = "waiting_agent"
         self._thread = threading.Thread(target=self._watch, name=f"ligolo-{self.tun_name}", daemon=True)
         self._thread.start()
+        if self.dial is not None:
+            threading.Thread(target=self._send_dial, daemon=True).start()
+
+    def _send_dial(self) -> None:
+        """Type the call to the agent, and type it again until something answers.
+
+        The agent is started by the operator, by hand, on a host the tunnel has only just begun
+        to reach; a call that nothing answers yet is not a failure, so it is typed again until
+        the proxy logs the agent: soon when the proxy says the call failed, otherwise when the
+        call has had its time. It goes on for as long as the pivot lives (its lease, which the
+        core renews while the operator starts the agent). An agent that is there and is not the
+        one the operator pinned is a failure, and the watcher ends the tunnel for it."""
+        target = f"{self.dial.host}:{self.dial.port}"
+        unanswered = 0
+        while True:
+            if self.fd is None or self._stop_event.is_set() or self.state != "waiting_agent" or self._attached:
+                return
+            try:
+                os.write(self.fd, f"connect_agent --ip {target} --accept-fingerprint {self.dial.fingerprint}\n".encode("ascii"))
+            except OSError:
+                return
+            deadline = time.monotonic() + CALL_WAIT_S
+            while time.monotonic() < deadline and self.state == "waiting_agent" and not self._attached:
+                if self._stop_event.is_set() or self._wrong_agent is not None or self._call_failed:
+                    break
+                time.sleep(0.3)
+            if self._attached or self._wrong_agent is not None or self._stop_event.is_set():
+                return
+            # only the proxy's own word that the call failed gets another one typed soon: while a
+            # call is still pending its command line is busy, and what is typed now waits behind it
+            failed, self._call_failed = self._call_failed, False
+            time.sleep(5.0 if failed else 0.0)
+            unanswered += 1
+            if unanswered % 8 == 1:
+                self.log.append(f"[gate] nothing has answered at {target} yet: is the agent started there, in bind mode?")
 
     def _send_attach(self) -> None:
         """Select the joined session and start tunneling on the pre-created TUN interface.
@@ -441,6 +516,13 @@ class LigoloProcess:
                     threading.Thread(target=self._send_attach, daemon=True).start()
                 elif "Starting tunnel to" in clean and self.state != "stopped":
                     self.state = "active"
+                elif _WRONG_AGENT_CERT in clean:
+                    self._wrong_agent = clean[:200]
+                    self.state = "lost"
+                    self.log.append("[gate] the agent that answered is not the one the operator pinned")
+                elif self.dial is not None and any(mark in clean for mark in _DIAL_RETRY) and not self._attached:
+                    self._call_failed = True
+                    self.log.append("[gate] nothing answered where the agent should be; calling again")
                 elif any(mark in clean for mark in _AGENT_GONE) and self.state == "active":
                     self.state = "lost"
                     self.log.append("[gate] agent disconnected")
@@ -520,6 +602,12 @@ class LivePivot:
     started_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
     transport: str = "ligolo"
     socks_port: int = 0
+    # A hop past the first: the id of the pivot it rides. Its carrier is that pivot's TUN, its
+    # jump host has to be one of that pivot's addresses, and it goes when that pivot goes.
+    parent: str = ""
+    hop: int = 1        # 1 for a pivot reached over the egress adapter, one more for each pivot it rides
+    dial_port: int = 0   # ligolo, riding another pivot: the listener the proxy opens and nobody may reach
+
 
 
 class PivotManager:
@@ -532,8 +620,10 @@ class PivotManager:
         run_fn: Callable[..., tuple[int, str, str]] = _default_run,
         process_factory: Callable[..., LigoloProcess] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        low_port_start: int | None = None,
     ) -> None:
         self.run_dir = run_dir
+        self.low_port_start = low_port_start  # None: read the namespace's ip_unprivileged_port_start
         self.proxy_bin = proxy_bin
         self._run = run_fn
         self._process_factory = process_factory or LigoloProcess
@@ -558,6 +648,23 @@ class PivotManager:
                 gone = pid
             if gone == pid:
                 self.stubborn.remove(pid)
+
+    def _low_port_problem(self, port: int) -> str:
+        """Why the proxy cannot bind `port`, or ''. The proxy is unprivileged, so a port below
+        the namespace's ip_unprivileged_port_start is not its to take: compose.yaml sets that to 0
+        for the gate's namespace, because a pivot's own traffic uses the ports firewalls pass
+        (443, 80, 53 ...), and those are all below 1024."""
+        if self.low_port_start is not None:
+            start = self.low_port_start
+        else:
+            try:
+                start = int(Path("/proc/sys/net/ipv4/ip_unprivileged_port_start").read_text().strip())
+            except (OSError, ValueError):
+                start = 1024
+        if port >= start:
+            return ""
+        return (f"the proxy runs without privileges and cannot bind port {port}: set "
+                "net.ipv4.ip_unprivileged_port_start=0 for the gate's namespace (compose.yaml: sysctls)")
 
     def _allocate_interface(self) -> str:
         used = {p.interface for p in self._pivots.values()}
@@ -614,6 +721,8 @@ class PivotManager:
         lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
         on_before_start: Callable[[], None] | None = None,
         transport: str = "ligolo",
+        via_pivot: str = "",
+        agent_fingerprint: str = "",
     ) -> dict:
         """Make the TUN, its routes and its place in the rules; for a ligolo pivot, start the proxy.
 
@@ -634,10 +743,36 @@ class PivotManager:
             except ValueError as exc:
                 raise PivotGateError(f"invalid agent_addr: {exc}") from exc
             agent_norm = str(agent_ip)
-            if transport == "ligolo" and not 1024 <= int(listen_port) <= 65535:
-                raise PivotGateError(f"listen_port must be 1024..65535, got {listen_port}")
-            if transport == "ssh" and not carrier:
+            if transport == "ligolo":
+                if not 1 <= int(listen_port) <= 65535:
+                    raise PivotGateError(f"listen_port must be 1..65535, got {listen_port}")
+                problem = pivot_port_problem(int(listen_port), "listen_port")
+                if problem:
+                    raise PivotGateError(problem)
+                if via_pivot == "" and (problem := self._low_port_problem(int(listen_port))):
+                    raise PivotGateError(problem)
+            if transport == "ssh":
+                listen_port = int(listen_port) or 22  # 0 here meant "no listener": ssh dials its own port
+                if problem := pivot_port_problem(listen_port, "ssh_port"):
+                    raise PivotGateError(problem)
+            if transport == "ssh" and not carrier and not via_pivot:
                 raise PivotGateError("an ssh pivot needs the egress adapter: ssh reaches the jump host through it")
+            # 5. A hop past the first rides another pivot: that pivot carries, its jump host is one
+            #    of its addresses, and (ligolo) the agent it calls is the one the operator pinned.
+            parent = self._pivots.get(via_pivot) if via_pivot else None
+            if via_pivot and parent is None:
+                raise PivotGateError(f"pivot {via_pivot} is not on the gate: a hop rides a pivot that is up")
+            if parent is not None and parent.state != "active":
+                raise PivotGateError(f"pivot {via_pivot} is {parent.state.replace('_', ' ')}: a hop rides a pivot whose tunnel is carrying")
+            agent_fp = agent_fingerprint.strip().lower().replace(":", "")
+            if parent is not None:
+                if not any(ipaddress.ip_address(agent_norm) in ipaddress.ip_network(net) for net in parent.cidrs):
+                    raise PivotGateError(
+                        f"the jump host {agent_norm} is not reached through pivot {via_pivot} "
+                        f"({', '.join(parent.cidrs)}): a hop's jump host is an address of the pivot it rides")
+                if transport == "ligolo" and not _HEX_FP.match(agent_fp):
+                    raise PivotGateError("a ligolo agent on a later hop is called by the proxy, and has to be the one the "
+                                         "operator pinned: give agent_fingerprint (what `agent -bind` printed where it started)")
 
             # 1. Re-check scope.yaml directly in gate (trim exclusions, refuse if empty).
             allowed, excluded = filter_scope_cidrs(cidrs, scope)
@@ -658,10 +793,12 @@ class PivotManager:
                 raise PivotGateError(f"carrier adapter {carrier!r} has no IPv{agent_ip.version} address")
 
             interface = self._allocate_interface()
-            socks_port = SOCKS_BASE_PORT + int(interface[len(_PIVOT_PREFIX):])
+            number = int(interface[len(_PIVOT_PREFIX):])
+            socks_port = SOCKS_BASE_PORT + number
             cert_path = key_path = fingerprint = ""
             if transport == "ligolo":
                 cert_path, key_path, fingerprint = self.cert.ensure()
+            carrier = parent.interface if parent is not None else carrier
             self._create_tun_and_routes(interface, allowed, transport)
 
             ttl = max(MIN_LEASE_TTL_S, min(MAX_LEASE_TTL_S, float(lease_ttl_s)))
@@ -681,6 +818,9 @@ class PivotManager:
                 state="waiting_agent",
                 transport=transport,
                 socks_port=socks_port if transport == "ssh" else 0,
+                parent=via_pivot,
+                hop=parent.hop + 1 if parent is not None else 1,
+                dial_port=DIAL_PORT_BASE + number if (transport == "ligolo" and parent is not None) else 0,
             )
             self._pivots[pivot_id] = live
             if transport == "ssh":
@@ -695,9 +835,12 @@ class PivotManager:
                     work_dir=self.run_dir / f"pivot-{pivot_id}",
                     cert_path=cert_path,
                     key_path=key_path,
-                    listen_addr=listen_addr,
-                    listen_port=int(listen_port),
+                    # a later hop's proxy opens its listener on loopback only (the firewall closes
+                    # the port): its agent does not call in, it calls the agent
+                    listen_addr=listen_addr if parent is None else "127.0.0.1",
+                    listen_port=int(listen_port) if parent is None else int(live.dial_port),
                     tun_name=interface,
+                    dial=Dial(agent_norm, int(listen_port), agent_fp) if parent is not None else None,
                 )
                 proc.start()
                 live.process = proc
@@ -739,7 +882,11 @@ class PivotManager:
             return self._view(live, [])
 
     def stop_pivot(self, pivot_id: str) -> dict:
+        """Take a pivot down, and with it every pivot that rides it: their jump hosts are reached
+        only through it, so without it their tunnels go nowhere (the farthest hop first)."""
         with self._lock:
+            for rider in [other.id for other in self._pivots.values() if other.parent == pivot_id]:
+                self.stop_pivot(rider)
             live = self._pivots.pop(pivot_id, None)
             if live is None:
                 return {"id": pivot_id, "stopped": False}
@@ -785,7 +932,11 @@ class PivotManager:
                         live.state = proc_state
                         changed = True
                     if live.state == "lost":
+                        if getattr(live.process, "_wrong_agent", None):
+                            live.problem = "the agent that answered is not the one the operator pinned"
                         live.problem = live.problem or "agent disconnected or proxy exited"
+                        for rider in [other.id for other in self._pivots.values() if other.parent == pid]:
+                            self.stop_pivot(rider)  # reached only through this one: nowhere to go
                         self._teardown_tun(live.interface, live.cidrs)
                         live.process.stop()
                         del self._pivots[pid]
@@ -798,6 +949,19 @@ class PivotManager:
                     self.stop_pivot(pid)
                     changed = True
                     continue
+
+                # 3b. A hop's jump host is reached through the pivot it rides: when that pivot no
+                #     longer carries the jump host's address (a parent lost, its scope shrank), the
+                #     hop has nowhere to go.
+                if live.parent:
+                    ride = self._pivots.get(live.parent)
+                    if ride is None or ride.state != "active" or not any(
+                            ipaddress.ip_address(live.agent_addr) in ipaddress.ip_network(net) for net in ride.cidrs):
+                        live.problem = (f"the pivot it rides ({live.parent}) no longer reaches its jump host "
+                                        f"{live.agent_addr}")
+                        self.stop_pivot(pid)
+                        changed = True
+                        continue
 
                 # 4. Re-check scope.yaml: if a CIDR became excluded, remove BOTH route AND rule!
                 #    (and add a route back for one that is allowed again: the route and the rule
@@ -838,6 +1002,8 @@ class PivotManager:
                     cidrs=tuple(p.cidrs),
                     transport=p.transport,
                     socks_port=p.socks_port,
+                    parent_interface=next((q.interface for q in self._pivots.values() if q.id == p.parent), ""),
+                    dial_port=p.dial_port,
                 )
                 for p in self._pivots.values()
                 if p.state in ("waiting_agent", "active") and p.cidrs
@@ -865,6 +1031,8 @@ class PivotManager:
             "problem": live.problem,
             "transport": live.transport,
             "socks_port": live.socks_port or None,
+            "via_pivot": live.parent or None,
+            "hop": live.hop,
             "started_at": live.started_at,
             "lease_remaining_s": max(0, int(live.lease_expires - self._clock())),
             "agent_info": agent_info,

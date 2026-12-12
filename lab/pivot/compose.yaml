@@ -1,8 +1,12 @@
 # Governed pivot lab. Proves the Phase 1 tunnel with a real ligolo-ng proxy and agent:
 #
-#   gate/runner --(lab)--> jump [10.215.77.20] --(inner)--> target 10.215.120.10
-#                                                      \-> witness 10.215.120.200 (reachable from
-#                                                           the jump host, outside the approved CIDRs)
+#   gate/runner --(lab)--> jump [10.215.77.20] --(inner)--> target 10.215.120.10, jump2 [10.215.120.15]
+#                                   |                               \-> witness 10.215.120.200 (outside the
+#                                   |                                   approved half of the segment)
+#                                   |                        jump2 --(deep)--> target2 10.215.140.10
+#                                   |                                        \-> witness2 10.215.140.200
+#   One pivot reaches the inner segment through jump; a second pivot, riding the first, reaches the
+#   deep segment through jump2. Either transport on either hop.
 #
 # Two ways through the same jump host, both ending in a TUN the gate made (pivot0):
 #   ligolo: an agent on the jump host calls the ligolo-ng proxy the gate runs (without privileges);
@@ -15,7 +19,7 @@
 #   docker build -f lab/pivot/Dockerfile -t th-pivotlab-jump .
 #   python lab/pivot/selftest.py          (std-lib only; brings the lab up and tears it down)
 #
-# GUI of this lab: http://127.0.0.1:8798
+# GUI of this lab: the port `docker compose port core 8787` prints (loopback only)
 
 name: th-pivotlab
 
@@ -33,7 +37,8 @@ services:
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
       TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
     volumes: ["./engagement:/engagement:ro", "data:/data", "gate-ctl:/run/corvus-gate", "pivot-ctl:/run/corvus-pivot"]
-    ports: ["127.0.0.1:8798:8787"]
+    # loopback only, on a host port Docker picks: a fixed one collided with something else twice
+    ports: ["127.0.0.1::8787"]
     networks:
       edge: {}
       control: { ipv4_address: 10.215.250.2 }
@@ -49,6 +54,9 @@ services:
     # is started under the unprivileged uid that owns the TUN, never as root.
     cap_add: [NET_ADMIN, SETUID, SETGID]
     devices: ["/dev/net/tun"]
+    # in this namespace alone, low ports need no privilege: a pivot's tunnel server listens on
+    # 443 without any
+    sysctls: { net.ipv4.ip_unprivileged_port_start: "0" }
     networks:
       control: { ipv4_address: 10.215.250.3 }
       lab: { ipv4_address: 10.215.77.2 }
@@ -98,6 +106,16 @@ services:
       lab: { ipv4_address: 10.215.77.20 }
       inner: { ipv4_address: 10.215.120.254 }  # .1 is the bridge's own gateway address
 
+  # A host on the inner segment that also sits on a deeper one: the jump host of a second hop. It
+  # runs an SSH server, and the self-test starts a bind-mode agent on it.
+  jump2:
+    image: th-pivotlab-jump
+    command: ["sh", "/lab/jump.sh"]
+    volumes: [".:/lab:ro"]
+    networks:
+      inner: { ipv4_address: 10.215.120.15 }
+      deep: { ipv4_address: 10.215.140.254 }  # .1 is the bridge's own gateway address
+
   # Another host on the client segment running the same agent: its address is not the admitted
   # one, so the gate drops it before the proxy ever sees it.
   decoy:
@@ -135,6 +153,20 @@ services:
     image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
     networks: { inner: { ipv4_address: 10.215.120.200 } }
 
+  # The deeper segment: what a second hop reaches. Same kinds of hosts as the inner one.
+  target2:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    networks: { deep: { ipv4_address: 10.215.140.10 } }
+
+  idle2:
+    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    command: ["sleep", "infinity"]
+    networks: { deep: { ipv4_address: 10.215.140.11 } }
+
+  witness2:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    networks: { deep: { ipv4_address: 10.215.140.200 } }
+
 volumes:
   data: {}
   gate-ctl: {}
@@ -153,3 +185,7 @@ networks:
   inner:
     internal: true
     ipam: { config: [{ subnet: 10.215.120.0/24 }] }
+  # The segment only the second jump host reaches.
+  deep:
+    internal: true
+    ipam: { config: [{ subnet: 10.215.140.0/24 }] }

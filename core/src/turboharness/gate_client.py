@@ -25,10 +25,12 @@ class GateClient(Protocol):
         pivot_id: str,
         agent_addr: str,
         cidrs: list[str],
-        listen_port: int = 11601,
+        listen_port: int = 443,
         lease_ttl_s: float = 60.0,
         carrier: str | None = None,
         transport: str = "ligolo",
+        via_pivot: str = "",
+        agent_fingerprint: str = "",
     ) -> dict: ...
     async def report_state(self, pivot_id: str, state: str) -> dict: ...
     async def renew_pivot(self, pivot_id: str, *, lease_ttl_s: float = 60.0) -> dict: ...
@@ -83,10 +85,12 @@ class UnixGateClient:
         pivot_id: str,
         agent_addr: str,
         cidrs: list[str],
-        listen_port: int = 11601,
+        listen_port: int = 443,
         lease_ttl_s: float = 60.0,
         carrier: str | None = None,
         transport: str = "ligolo",
+        via_pivot: str = "",
+        agent_fingerprint: str = "",
     ) -> dict:
         body: dict = {
             "pivot_id": pivot_id,
@@ -95,6 +99,8 @@ class UnixGateClient:
             "listen_port": int(listen_port),
             "lease_ttl_s": float(lease_ttl_s),
             "transport": transport,
+            "via_pivot": via_pivot,
+            "agent_fingerprint": agent_fingerprint,
         }
         if carrier:
             body["carrier"] = carrier

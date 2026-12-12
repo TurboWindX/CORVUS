@@ -2,10 +2,12 @@
 jump host, and checks each promise of Phase 1 against the live containers. Standard library only.
 
     python lab/pivot/selftest.py            build if needed, run, tear down
-    python lab/pivot/selftest.py --keep     leave the lab up afterwards (GUI: 127.0.0.1:8798)
+    python lab/pivot/selftest.py --keep     leave the lab up afterwards (GUI: the port compose prints)
     python lab/pivot/selftest.py --no-build skip the image builds
     python lab/pivot/selftest.py --keep --no-build --only-ssh
                                          only part B (the ssh transport), on a lab left up by --keep
+    python lab/pivot/selftest.py --keep --no-build --only-hops
+                                         only part C (a pivot riding another pivot), likewise
 
 It fails at the first broken promise and prints what it saw. lab/pivot/compose.yaml says what
 stands for what.
@@ -17,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import re
 import time
 import urllib.error
 import urllib.request
@@ -24,8 +27,8 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 COMPOSE = ["docker", "compose", "-f", str(HERE / "compose.yaml")]
-CORE = "http://127.0.0.1:8798"
-PROXY = "10.215.77.2:11601"
+CORE = "http://127.0.0.1:0"  # set once the lab is up: the port Docker picked for the core
+PROXY = "10.215.77.2:443"
 JUMP, DECOY = "10.215.77.20", "10.215.77.21"
 SLICE = "10.215.120.0/24"  # asked for; the scope cuts it to 10.215.120.0/25
 SCOPE = HERE / "engagement" / "scope.yaml"
@@ -96,7 +99,7 @@ def runner_job(mode: str, *targets: str, ports: list[int] | None = None) -> tupl
     return first.strip(), None
 
 
-def start_agent(service: str, fingerprint: str, label: str) -> None:
+def start_agent(service: str, fingerprint: str, label: str, pivot_id: str | None = None) -> None:
     """Start the ligolo agent on `service` and wait until its tunnel is active.
 
     The agent is started with no reconnect (it exits as soon as its one attempt fails), and an
@@ -106,7 +109,8 @@ def start_agent(service: str, fingerprint: str, label: str) -> None:
     for attempt in range(3):
         compose("exec", "-d", service, "sh", "/lab/agent.sh", "start", PROXY, fingerprint)
         try:
-            wait_for(label, lambda: json.loads(inside("runner", "python", "/lab/probe.py", "status"))["pivots"][0]["state"],
+            wait_for(label, lambda: (pivot_state(pivot_id) if pivot_id else
+                                     json.loads(inside("runner", "python", "/lab/probe.py", "status"))["pivots"][0]["state"]),
                      lambda s: s == "active", 15)
             return
         except SystemExit:
@@ -143,10 +147,15 @@ def main() -> int:
         print("== up")
         compose("down", "-v", check=False)  # a former run's pivot must not be there to answer for this one
         compose("up", "-d", "--no-build", "--wait")
+        _bind_core_port()
         seen = wait_for("the primary egress lock", lambda: inside("runner", "python", "/lab/probe.py", "wait", check=False), lambda s: '"problem": ""' in s, 120)
         print("    ", seen.strip())
         if "--only-ssh" in sys.argv:
             ssh_part()
+            print("\nall checks passed")
+            return 0
+        if "--only-hops" in sys.argv:
+            hops_part()
             print("\nall checks passed")
             return 0
 
@@ -198,11 +207,11 @@ def main() -> int:
         file_caps = inside("gate", "python", "-c", "import os\nfound=[]\nfor root in ('/usr','/opt','/bin','/sbin','/etc','/app'):\n    for d,_,f in os.walk(root):\n        for n in f:\n            p=os.path.join(d,n)\n            try:\n                if 'security.capability' in os.listxattr(p): found.append(p)\n            except OSError: pass\nprint(' '.join(found))").strip()
         check("   and no binary in the gate's image carries file capabilities", file_caps == "", file_caps)
         rules = inside("gate", "nft", "list", "table", "inet", "th_egress")
-        check("   the rules admit one source on the proxy port and drop the rest", f"ip saddr {JUMP} tcp dport 11601 accept" in rules and "tcp dport 11601 drop" in rules, rules)
+        check("   the rules admit one source on the proxy port (443) and drop the rest", f"ip saddr {JUMP} tcp dport 443 accept" in rules and "tcp dport 443 drop" in rules, rules)
         check("   the tunnel carries only the approved CIDR", 'oifname "pivot0" ip daddr 10.215.120.0/25 accept' in rules)
         routes = inside("gate", "ip", "route")
         check("   with the route to match", "10.215.120.0/25 dev pivot0" in routes and "10.215.120.128" not in routes, routes)
-        reachable = inside("runner", "python", "/lab/probe.py", "tcp", PROXY, "127.0.0.1:11601", "127.0.0.1:8080")
+        reachable = inside("runner", "python", "/lab/probe.py", "tcp", PROXY, "127.0.0.1:443", "127.0.0.1:8080")
         check("   nothing in the runner reaches the proxy port, nor a web/API port on loopback", reachable.count("CONNECTED") == 0, reachable.strip())
 
         # -- 6. the decoy
@@ -291,9 +300,14 @@ def main() -> int:
         gone = wait_for("the lease to run out", lambda: json.loads(inside("runner", "python", "/lab/probe.py", "status"))["pivots"], lambda p: p == [], 120)
         check("   the core gone: the gate tears the pivot down by itself", gone == [])
         compose("start", "core")
+        _bind_core_port()  # the lab core's port on the host is Docker's to choose: a restarted container gets another
         # -- B. the second transport: an SSH session the harness opens to the jump host --------------------------
         print("== B. the ssh transport")
         ssh_part()
+
+        # -- C. two hops: a pivot that rides another pivot, either transport on either hop --------------------------
+        print("== C. two hops")
+        hops_part()
         print("\nall checks passed")
         return 0
     finally:
@@ -301,6 +315,263 @@ def main() -> int:
             print("== down")
             compose("down", "-v", check=False)
         SCOPE.write_text(original_scope, encoding="utf-8")
+
+
+JUMP2, DEEP, TARGET2 = "10.215.120.15", "10.215.140.0/24", "10.215.140.10"
+CLOSED_PORTS = ["22", "80", "443", "445", "3306", "3389", "9999"]  # on the targets only 80 is open
+
+
+def pivot_state(pivot_id: str) -> str:
+    """What the core says about one pivot."""
+    pivots = api("GET", "/api/pivots")[1]["pivots"]
+    return str(next((p.get("status") for p in pivots if p["id"] == pivot_id), "gone"))
+
+
+def wait_pivot(pivot_id: str, state: str, label: str, seconds: int = 60) -> None:
+    wait_for(label, lambda: pivot_state(pivot_id), lambda s: s == state, seconds)
+
+
+def gate_view(pivot_id: str) -> dict:
+    return next((p for p in gate_pivots() if p["id"] == pivot_id), {})
+
+
+def gate_pivots() -> list:
+    return json.loads(inside("runner", "python", "/lab/probe.py", "status"))["pivots"]
+
+
+def tunnel_uids_pinned(*ifaces: str) -> list[str]:
+    """The interfaces of those named on which some tunnel uid (the ligolo proxy's 65534, the ssh
+    transport's 65533) has no line of its own at all, and so meets only the line that takes the
+    interface for every process."""
+    rules = inside("gate", "nft", "list", "table", "inet", "th_egress")
+    return [f"{name}/uid {uid}" for name in ifaces for uid in (65534, 65533) if f'oifname "{name}" meta skuid {uid} ' not in rules]
+
+
+def egress_ifname() -> str:
+    """The gate's name for the egress adapter: Docker numbers the gate's interfaces, and not the
+    same way on every run, so it is read from the rules (the line that takes the adapter for the
+    engagement's address) rather than assumed."""
+    rules = inside("gate", "nft", "list", "table", "inet", "th_egress")
+    found = re.findall(r'oifname "(\S+)" ip saddr 10\.215\.77\.0/24 accept', rules)
+    return found[0] if found else "eth?"
+
+
+def tun_count() -> str:
+    return inside("gate", "sh", "-c", "ip -o link | grep -c pivot; true").strip().splitlines()[-1]
+
+
+def through_is_honest(where: str, label: str) -> None:
+    """A scan through a tunnel says of its target only what is true: one port open, closed ports
+    closed, dead addresses down, the witness out of reach."""
+    ports = [int(p) for p in CLOSED_PORTS]
+    refusal, state = runner_job("port_scan", TARGET2, ports=ports)
+    check(f"   {label}: a port scan through {where} reports only port 80",
+          state is not None and f"{TARGET2} up open=80 |" in state["line"] + " |", refusal or (state or {}).get("line", ""))
+    refusal, state = runner_job("host_discovery", "10.215.140.10", "10.215.140.11", "10.215.140.12", "10.215.140.13")
+    line = (state or {}).get("line", "")
+    check(f"   {label}: host discovery names the two live hosts and neither dead one",
+          "10.215.140.10 up" in line and "10.215.140.11 up" in line and "10.215.140.12" not in line
+          and "10.215.140.13" not in line, refusal or line)
+    refusal, state = runner_job("port_scan", "10.215.140.200", ports=[80])
+    check(f"   {label}: the witness on the excluded half is refused with its reason",
+          state is None and "10.215.140.200" in refusal and ("excluded" in refusal or "no route" in refusal), refusal)
+    probe = inside("runner", "python", "/lab/probe.py", "tcp", "10.215.140.10:445").strip()
+    check(f"   {label}: a closed port refuses the connection itself", "ConnectionRefusedError" in probe, probe)
+
+
+def hops_part() -> None:
+    wait_for("the core to answer", lambda: api("GET", "/api/health")[0], lambda code: code == 200, 90)
+    api("POST", "/api/setup", {"setup_token": token_from_logs(), "passphrase": PASSPHRASE})  # a fresh lab, when run alone
+    token = api("POST", "/api/login", {"passphrase": PASSPHRASE})[1]["token"]
+    api("POST", "/api/killswitch", {"engaged": False}, token)
+
+    def loot(value: str) -> str:
+        code, item = api("POST", "/api/loot", {"kind": "password", "value": value, "account": "jdoe", "realm": "jump-lab"}, token)
+        assert code == 200, item
+        return item["id"]
+
+    def propose(**body):
+        return api("POST", "/api/pivots", {"agent_addr": JUMP2, "cidrs": [DEEP], **body}, token)
+
+    def approve(pivot_id: str, **body):
+        return api("POST", f"/api/pivots/{pivot_id}/approve", body, token)
+
+    def stop(pivot_id: str):
+        return api("POST", f"/api/pivots/{pivot_id}/stop", token=token)
+
+    def first_ligolo() -> tuple[str, str]:
+        """A ligolo pivot over the egress adapter, up: (its id, the agent command's fingerprint)."""
+        code, card = api("POST", "/api/pivots", {"agent_addr": JUMP, "cidrs": [SLICE], "listen_port": 443}, token)
+        assert code == 200, card
+        code, body = approve(card["id"])
+        start_agent("jump", body["fingerprint"], "the first hop", pivot_id=card["id"])
+        return card["id"], body["fingerprint"]
+
+    def agent_print() -> str:
+        """Start the bind-mode agent on the second jump host and return the fingerprint it printed."""
+        inside("jump2", "sh", "/lab/agent.sh", "stop")
+        inside("jump2", "sh", "/lab/agent.sh", "bind", "start", "8443")
+        return wait_for("the agent's fingerprint", lambda: inside("jump2", "sh", "/lab/agent.sh", "fingerprint", check=False).strip(),
+                        lambda text: len(text) == 64, 20)
+
+    password = loot(JUMP_PASSWORD)
+    reach = inside("runner", "python", "/lab/probe.py", "tcp", f"{JUMP2}:22", "10.215.140.10:80")
+    check("C0. before any pivot, the second jump host and the deeper segment are not there", reach.count("CONNECTED") == 0, reach.strip())
+
+    # C1: refusals, on top of a first hop that listens on 443
+    code, first = api("POST", "/api/pivots", {"agent_addr": JUMP, "cidrs": [SLICE], "listen_port": 443}, token)
+    check("C1. the first hop listens on 443 (a port firewalls pass), bound by a proxy with no privileges",
+          code == 200 and first["listen_port"] == 443 and "-connect 10.215.77.2:443" in first["agent_commands"]["linux"], str(first)[:200])
+    parent = first["id"]
+    code, body = approve(parent)
+    start_agent("jump", body["fingerprint"], "the first hop", pivot_id=parent)
+    for label, bad, words in (
+        ("a second hop whose jump host is not reached through the first", propose(via_pivot=parent, agent_addr="10.215.120.200"), "not reached through pivot"),
+        ("one that names a pivot that does not exist", propose(via_pivot="pivot-nope"), "unknown pivot"),
+        ("a tunnel on a port no firewall passes (11601, the old default)", propose(via_pivot=parent, listen_port=11601), "ports firewalls pass"),
+        ("an SSH tunnel to such a port", propose(via_pivot=parent, transport="ssh", ssh_user="jdoe", credential_id=password, ssh_port=11601), "ports firewalls pass"),
+    ):
+        check(f"   {label} is refused", bad[0] == 422 and words in bad[1]["detail"], bad[1]["detail"][:200])
+    code, overlap = api("POST", "/api/pivots", {"agent_addr": JUMP2, "cidrs": [DEEP, "10.215.120.64/26"], "via_pivot": parent, "listen_port": 8443}, token)
+    refused = approve(overlap["id"], agent_fingerprint="ab" * 32)
+    check("   and the gate refuses CIDRs that overlap the pivot it rides", refused[0] == 409 and "overlaps active pivot" in refused[1]["detail"],
+          refused[1]["detail"][:200])
+    code, loop = api("POST", "/api/pivots", {"agent_addr": JUMP2, "cidrs": ["10.215.120.0/25"], "via_pivot": parent, "listen_port": 8443}, token)
+    refused = approve(loop["id"], agent_fingerprint="ab" * 32)
+    check("   and CIDRs that contain the hop's own jump host", refused[0] == 409 and "contains the pivot jump host itself" in refused[1]["detail"],
+          refused[1]["detail"][:200])
+    stop(overlap["id"])
+
+    # C2: ligolo over ligolo. The second agent listens on the second jump host; the first hop's
+    # TUN is the only way to it, so the proxy calls it.
+    code, second = propose(via_pivot=parent, listen_port=8443)
+    check("C2. a ligolo hop is proposed on top of the first: its card says to start the agent in bind mode, and to paste its fingerprint",
+          code == 200 and second["agent_commands"]["linux"] == "./agent -bind 0.0.0.0:8443" and second["via_pivot"] == parent,
+          str(second.get("agent_commands"))[:200])
+    hop = second["id"]
+    refused = approve(hop)
+    check("   approving without the agent's fingerprint is refused", refused[0] == 409 and "agent_fingerprint" in refused[1]["detail"], refused[1]["detail"][:200])
+    printed = agent_print()
+    code, body = approve(hop, agent_fingerprint="ab" * 32)
+    check("   approving for an agent that is not the one there fails at once, with the reason, and leaves nothing",
+          code == 409 and "not the one the operator pinned" in body["detail"] and hop not in [p["id"] for p in gate_pivots()],
+          body["detail"][:260])
+    code, second = propose(via_pivot=parent, listen_port=8443)
+    hop = second["id"]
+    code, body = approve(hop, agent_fingerprint=printed.upper())
+    check("   with the fingerprint the agent printed (as it printed it, upper case), the proxy calls it through the first hop: active",
+          code == 200 and body.get("status") == "active", f"{code} {str(body)[:240]}")
+    view = gate_view(hop)
+    check("   the gate holds it as the second hop, riding the first",
+          view.get("interface") == "pivot1" and view.get("hop") == 2 and view.get("via_pivot") == parent and view.get("carrier") == "pivot0",
+          json.dumps({k: view.get(k) for k in ("interface", "hop", "via_pivot", "carrier", "state")}))
+    routes = inside("gate", "ip", "route")
+    check("   with the deeper segment routed into the second TUN, and the first hop's segment into the first",
+          "10.215.140.0/25 dev pivot1" in routes and "10.215.120.0/25 dev pivot0" in routes,
+          "\n".join(l for l in routes.splitlines() if "pivot" in l))
+    rules = inside("gate", "nft", "list", "table", "inet", "th_egress")
+    flat = " ".join(rules.split())
+    check("   the second hop's proxy may reach exactly the second jump host on port 8443 through the first TUN",
+          'oifname "pivot0" meta skuid 65534 ip daddr != 10.215.120.15 drop' in flat
+          and 'oifname "pivot0" meta skuid 65534 tcp dport != 8443 drop' in flat
+          and 'oifname "lo" tcp dport 12001 drop' in flat,
+          "\n".join(l for l in rules.splitlines() if "65534" in l or "12001" in l))
+    check("   and both lines come before the first TUN admits its CIDRs; the first hop's proxy sends only the other half of its agent's connections",
+          flat.index("meta skuid 65534 ip daddr != 10.215.120.15") < flat.index('oifname "pivot0" ip daddr 10.215.120.0/25 accept')
+          and flat.index('meta skuid 65534 ct direction reply accept') < flat.index("ip saddr 10.215.77.0/24 accept")
+          and 'meta skuid 65534 drop' in flat)
+    check("   neither tunnel process has an interface left that takes it for everyone: the calling proxy has the egress adapter closed, "
+          "the listening one the second TUN, and the ssh transport both TUNs",
+          tunnel_uids_pinned(egress_ifname(), "pivot0", "pivot1") == []
+          and f'oifname "{egress_ifname()}" meta skuid 65534 drop' in flat and 'oifname "pivot1" meta skuid 65534 drop' in flat
+          and 'oifname "pivot0" meta skuid 65533 drop' in flat,
+          "\n".join(l for l in rules.splitlines() if "skuid" in l))
+    inbound = inside("gate", "nft", "list", "chain", "inet", "th_egress", "input")
+    check("   only the first hop's agent may call in (on 443): the second hop's proxy has no listener anyone may reach",
+          "tcp dport 443 accept" in inbound and "12001" not in inbound and "8443" not in inbound, " ".join(inbound.split()))
+    through_is_honest("two ligolo hops", "ligolo over ligolo")
+    check("   the second jump host's SSH answers now, through the first hop only",
+          "CONNECTED" in inside("runner", "python", "/lab/probe.py", "tcp", f"{JUMP2}:22").strip().splitlines()[-1])
+    check("   the proxy of the second hop runs as the same unprivileged uid, with no capability",
+          inside("gate", "sh", "-c", 'for d in /proc/[0-9]*; do c=$(tr "\\0" " " < $d/cmdline 2>/dev/null); case "$c" in */ligolo-proxy*) grep -E "^(Uid|CapEff)" $d/status;; esac; done; true'
+                 ).count("Uid:\t65534") == 2)
+
+    # C7: losing the first hop loses the second
+    inside("jump", "sh", "/lab/agent.sh", "stop")
+    wait_pivot(parent, "lost", "the first hop to be lost", 40)
+    wait_pivot(hop, "lost", "the second hop to go with it", 40)
+    check("C7. when the first hop's tunnel is lost, the hop that rode it is lost too, and both TUNs are gone",
+          gate_pivots() == [] and tun_count() == "0", f"gate: {json.dumps(gate_pivots())[:120]} | TUNs: {tun_count()}")
+    notes = {p["id"]: p["note"] for p in api("GET", "/api/pivots")[1]["pivots"]}
+    print("   the first hop says:", notes.get(parent, "")[:150], "| the second:", notes.get(hop, "")[:150])
+
+    # C3: ssh over ligolo. A fresh first hop; the second is an SSH session opened through it.
+    parent, _ = first_ligolo()
+    code, second = propose(via_pivot=parent, transport="ssh", ssh_user="jdoe", credential_id=password)
+    check("C3. an ssh hop is proposed on top of a ligolo hop: its host keys come from a scan that went through the first hop",
+          code == 200 and len(second.get("host_keys") or []) >= 1, f"{code} {str(second)[:200]}")
+    hop = second["id"]
+    key = next(k for k in second["host_keys"] if k["type"] == "ssh-ed25519")
+    code, body = approve(hop, host_key=key["fingerprint"])
+    check("   and it comes up through the first hop", code == 200 and body.get("status") == "active", f"{code} {str(body)[:240]}")
+    flat = " ".join(inside("gate", "nft", "list", "table", "inet", "th_egress").split())
+    check("   the second ssh session may reach exactly the second jump host on port 22 through the first TUN; its SOCKS port is 10801",
+          'oifname "pivot0" meta skuid 65533 ip daddr != 10.215.120.15 drop' in flat
+          and 'oifname "pivot0" meta skuid 65533 tcp dport != 22 drop' in flat
+          and 'oifname "lo" tcp dport 10801 meta skuid 65533 accept' in flat)
+    through_is_honest("ligolo then ssh", "ssh over ligolo")
+    procs = tunnel_processes()
+    check("   one ssh and one stack in pivot-ssh, both without capability",
+          procs.count("/usr/bin/ssh") == 1 and procs.count("pivot_tun") == 1 and procs.count("CapEff:\t0000000000000000") == 2, procs.strip()[:300])
+    leaked = password_nowhere([JUMP_PASSWORD])
+    check("   and the password is in no log", leaked == "", leaked)
+
+    # C6: stopping the first hop stops the second
+    stop(hop)
+    wait_pivot(hop, "stopped", "the second hop to be stopped", 20)
+    check("C6. stopping the second hop leaves the first", pivot_state(parent) == "active" and tun_count() == "1", f"{pivot_state(parent)} | TUNs: {tun_count()}")
+    code, second = propose(via_pivot=parent, transport="ssh", ssh_user="jdoe", credential_id=password)
+    hop = second["id"]
+    approve(hop, host_key=key["fingerprint"])
+    wait_pivot(hop, "active", "the second hop", 40)
+    stop(parent)
+    wait_pivot(hop, "stopped", "the second hop to be stopped with the first", 30)
+    ended = wait_for("pivot-ssh to end its session", tunnel_processes, lambda p: "ssh" not in p and "pivot_tun" not in p, 20)
+    check("   stopping the first stops the hop that rode it: its SSH session ends, and both TUNs go",
+          "ssh" not in ended and gate_pivots() == [] and tun_count() == "0")
+
+    # C4: ligolo over ssh. The first hop is an SSH session; the second hop's proxy calls its agent
+    # through that.
+    code, first = api("POST", "/api/pivots", {"agent_addr": JUMP, "cidrs": [SLICE], "transport": "ssh", "ssh_user": "jdoe", "credential_id": password}, token)
+    parent = first["id"]
+    approve(parent, host_key=next(k["fingerprint"] for k in first["host_keys"] if k["type"] == "ssh-ed25519"))
+    wait_pivot(parent, "active", "the first hop (ssh)", 40)
+    code, second = propose(via_pivot=parent, listen_port=8443)
+    hop = second["id"]
+    code, body = approve(hop, agent_fingerprint=agent_print())
+    check("C4. a ligolo hop rides an ssh hop: the proxy calls its agent through the SSH tunnel", code == 200 and body.get("status") == "active",
+          f"{code} {str(body)[:240]}")
+    check("   the calling proxy has the egress adapter closed to it, and the ssh client the segment the proxy opened",
+          tunnel_uids_pinned(egress_ifname(), "pivot0", "pivot1") == [] and f'oifname "{egress_ifname()}" meta skuid 65534 drop' in inside("gate", "nft", "list", "table", "inet", "th_egress"),
+          "\n".join(l for l in inside("gate", "nft", "list", "table", "inet", "th_egress").splitlines() if "65534" in l))
+    through_is_honest("ssh then ligolo", "ligolo over ssh")
+
+    # C5: ssh over ssh: two sessions, the second dialled through the first
+    stop(hop)
+    code, second = propose(via_pivot=parent, transport="ssh", ssh_user="jdoe", credential_id=password)
+    hop = second["id"]
+    code, body = approve(hop, host_key=next(k["fingerprint"] for k in second["host_keys"] if k["type"] == "ssh-ed25519"))
+    check("C5. an ssh hop rides an ssh hop", code == 200 and body.get("status") == "active", f"{code} {str(body)[:260]}")
+    through_is_honest("two ssh hops", "ssh over ssh")
+    procs = tunnel_processes()
+    check("   two ssh sessions and two stacks in pivot-ssh", procs.count("/usr/bin/ssh") == 2 and procs.count("pivot_tun") == 2, procs.strip()[:300])
+    check("   and neither ssh client sends into the other's segment, nor the egress adapter's proxy-less uid anywhere",
+          tunnel_uids_pinned(egress_ifname(), "pivot0", "pivot1") == [] and 'oifname "pivot1" meta skuid 65533 drop' in inside("gate", "nft", "list", "table", "inet", "th_egress"))
+    api("POST", "/api/killswitch", {"engaged": True}, token)
+    wait_for("the gate to drop every pivot", gate_pivots, lambda p: p == [], 20)
+    ended = wait_for("pivot-ssh to end its sessions", tunnel_processes, lambda p: "ssh" not in p and "pivot_tun" not in p, 20)
+    check("   the kill switch ends both sessions and both TUNs", "ssh" not in ended and tun_count() == "0")
+    api("POST", "/api/killswitch", {"engaged": False}, token)
 
 
 JUMP_PASSWORD = "Jump-P@ss-9"
@@ -459,6 +730,7 @@ def ssh_part() -> None:
     check("   and keeps the tunnel on show as lost, with the reason, until the core has read it (then it is forgotten)",
           len(left) == 1 and left[0]["state"] == "lost" and "gone" in left[0]["problem"], json.dumps(left)[:200])
     compose("start", "core")
+    _bind_core_port()  # a restarted container gets another port on the host
     wait_for("the core", lambda: api("GET", "/api/health")[0], lambda code: code == 200, 60)
     token = api("POST", "/api/login", {"passphrase": PASSPHRASE})[1]["token"]
     api("POST", "/api/killswitch", {"engaged": False}, token)
@@ -501,6 +773,16 @@ def ssh_part() -> None:
     wait_for("pivot-ssh to end its SSH session", tunnel_processes, lambda p: "ssh" not in p and "pivot_tun" not in p, 20)
     left = inside("pivot-ssh", "sh", "-c", "ls /dev/shm 2>/dev/null; find /dev/shm -type f 2>/dev/null | wc -l")
     check("   and the key's file is gone from pivot-ssh's memory when the pivot is stopped", left.strip().endswith("0"), left.strip()[:120])
+
+
+def _bind_core_port() -> None:
+    """Point the self-test at the lab's core, on the loopback port Docker chose for it."""
+    global CORE
+    answer = compose("port", "core", "8787", check=False).strip().splitlines()
+    host_port = answer[-1].rsplit(":", 1)[-1] if answer else ""
+    if not host_port.isdigit():
+        raise SystemExit(f"could not find the lab core's port: {answer}")
+    CORE = f"http://127.0.0.1:{host_port}"
 
 
 def token_from_logs() -> str:

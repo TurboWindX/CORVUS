@@ -54,11 +54,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .engagements import resolve_engagement_dir
+from .pivot_models import DEFAULT_PIVOT_PORT, pivot_port_problem
 from .pivot_gate import (
     DEFAULT_LEASE_TTL_S,
+    PROXY_UID,
     SSH_PROXY_UID,
     PivotGateError,
     PivotManager,
@@ -122,6 +124,83 @@ def _ifname(name: str) -> str:
     return name
 
 
+def _set(values: list) -> str:
+    return f"{{ {', '.join(values)} }}" if len(values) > 1 else values[0]
+
+
+def _own_traffic(pivots, iface: str) -> list[str]:
+    """What the tunnel processes may send into `iface`, as themselves, before the line that takes
+    the interface for every other process.
+
+    A pivot's own traffic is one TCP connection: an ssh client to its jump host's SSH port, or a
+    later hop's proxy to its agent's port on the jump host. On the interface a pivot crosses, its
+    tunnel uid gets lines that admit exactly that -- the jump hosts and ports of the pivots of that
+    uid -- and drop the rest: not another address, not another port on the right address, not
+    another protocol. A proxy that listens for its agent sends nothing but the other half of the
+    connections its agent opens to it.
+
+    A tunnel uid with no pivot on an interface gets one line there: drop, and so does a tunnel uid
+    with no pivot at all (a transport not in use, or a process that outlived its pivot: its lines
+    would otherwise vanish with it). That closes the two ways
+    out that the lines per pivot left: onto the egress adapter (a proxy that calls a later agent
+    opens connections itself, and would otherwise reach any host the client segment has from the
+    engagement's own address), and into the segment of another pivot (a sibling's, or a deeper
+    one's) that nobody approved it for. A tunnel process reaches its own TUN by writing to the
+    device, never with a socket over it, so the drop is right there too.
+
+    One set per uid for all the pivots that share it, since one line each would refuse each
+    other's jump host; two pivots of one transport on one interface can therefore reach each
+    other's jump host on the same port. Nothing here is a port chosen at random: the ports were
+    checked against the ones firewalls pass when each pivot was proposed."""
+    out: list[str] = []
+    where = f'oifname "{_ifname(iface)}"'
+    clients: dict[int, set[str]] = {}
+    listeners: set[int] = set()
+    used: set[int] = {SSH_PROXY_UID, PROXY_UID}  # both, always: a uid with no pivot is dropped everywhere
+    ports: dict[int, set[str]] = {}
+    for pivot in pivots:
+        uid = SSH_PROXY_UID if pivot.transport == "ssh" else PROXY_UID
+        pass
+        if pivot.transport == "ssh" or pivot.dial_port:  # the ports dialled on; a listener's is not one of them
+            ports.setdefault(uid, set()).add(str(int(pivot.listen_port)))
+        if pivot.parent_interface:  # a later hop: it crosses the TUN it rides
+            crosses = pivot.parent_interface == iface
+        else:  # a first hop: the egress adapter
+            crosses = pivot.carrier == iface
+        if not crosses:
+            continue
+        if pivot.transport == "ssh" or pivot.dial_port:  # an ssh client, or a proxy that calls its agent
+            clients.setdefault(uid, set()).add(pivot.agent_addr)
+        else:  # the proxy of a first hop, called by its agent
+            listeners.add(uid)
+    for uid in sorted(used):
+        head = f"    {where} meta skuid {uid}"
+        if uid not in clients and uid not in listeners:
+            out.append(f"{head} drop")
+            continue
+        if uid in clients:
+            v4 = sorted(h for h in clients[uid] if ipaddress.ip_address(h).version == 4)
+            v6 = sorted(h for h in clients[uid] if ipaddress.ip_address(h).version == 6)
+            if v4:
+                out.append(f"{head} ip daddr != {_set(v4)} drop")
+            else:
+                out.append(f"{head} meta nfproto ipv4 drop")
+            if v6:
+                out.append(f"{head} ip6 daddr != {_set(v6)} drop")
+            else:
+                out.append(f"{head} meta nfproto ipv6 drop")
+            out.append(f"{head} meta l4proto != tcp drop")
+            out.append(f"{head} tcp dport != {_set(sorted(ports[uid]))} drop")
+        if uid in listeners:
+            # what a listening proxy sends is the other half of connections its agent opened. The
+            # SYN-ACK is not "established" yet (the lab's trace showed this line dropping it), so
+            # the reply DIRECTION is what admits it; then everything else of that uid is dropped.
+            out.append(f"{head} ct state established,related accept")
+            out.append(f"{head} ct direction reply accept")
+            out.append(f"{head} drop")
+    return out
+
+
 def ruleset(
     interface: str | None,
     control_net: str | None,
@@ -148,10 +227,17 @@ def ruleset(
         "  chain output {",
         "    type filter hook output priority filter; policy drop;",
     ]
+    ssh_pivots = [p for p in pivots if p.transport == "ssh"]
+    # The listener a later hop's ligolo proxy opens on loopback is nobody's (it calls its agent;
+    # nothing calls in): closed before the line that takes loopback for everyone.
+    for port in sorted({int(p.dial_port) for p in pivots if p.dial_port}):
+        if not 1024 <= port <= 65535:
+            raise ValueError(f"bad pivot listener port: {port}")
+        lines.append(f'    oifname "lo" tcp dport {port} drop')
     # An SSH pivot's SOCKS port is on the loopback the whole namespace shares, and is what turns
     # any connection into one from the jump host: it is the pivot-ssh uid's alone, and this comes
     # BEFORE the line that accepts loopback for everyone.
-    for pivot in (p for p in pivots if p.transport == "ssh"):
+    for pivot in ssh_pivots:
         port = int(pivot.socks_port)
         if not 1024 <= port <= 65535:
             raise ValueError(f"bad pivot SOCKS port: {port}")
@@ -160,13 +246,6 @@ def ruleset(
             f'    oifname "lo" tcp dport {port} drop',
         ]
     lines.append('    oifname "lo" accept')
-    # ... and that uid's own way out is the jump host and nothing else, BEFORE the line that
-    # accepts the egress adapter for every process.
-    for pivot in (p for p in pivots if p.transport == "ssh"):
-        if pivot.carrier:
-            addr = ipaddress.ip_address(pivot.agent_addr)
-            family = "ip" if addr.version == 4 else "ip6"
-            lines.append(f'    oifname "{_ifname(pivot.carrier)}" meta skuid {SSH_PROXY_UID} {family} daddr != {addr} drop')
     names = ", ".join(f'"{_ifname(name)}"' for name in tunnels)
     for carrier, address, port, proto in carriers:
         ip = ipaddress.ip_address(address)
@@ -180,9 +259,15 @@ def ruleset(
         if source_net:
             net = ipaddress.ip_network(source_net, strict=False)
             source = f" {'ip' if net.version == 4 else 'ip6'} saddr {net}"
+        # What the tunnel processes may do with it, BEFORE the line that takes it for every other
+        # process: those of the pivots over it reach their one jump host on their one port, a
+        # listening proxy sends nothing but the replies to its own agent, and the rest are dropped.
+        lines += _own_traffic(pivots, interface)
         lines.append(f'    oifname "{interface}"{source} accept')
-    for pivot in pivots:
+    for pivot in sorted(pivots, key=lambda p: _ifname(p.interface)):
         piface = _ifname(pivot.interface)
+        # ... and the same, for the pivots that ride this TUN, before the TUN's own line
+        lines += _own_traffic(pivots, pivot.interface)
         v4 = [str(ipaddress.ip_network(c, strict=False)) for c in pivot.cidrs if ipaddress.ip_network(c, strict=False).version == 4]
         v6 = [str(ipaddress.ip_network(c, strict=False)) for c in pivot.cidrs if ipaddress.ip_network(c, strict=False).version == 6]
         if v4:
@@ -203,13 +288,16 @@ def ruleset(
         "    type filter hook forward priority filter; policy drop;",
         "  }",
     ]
-    if any(p.transport == "ligolo" for p in pivots):
+    callers = [p for p in pivots if p.transport == "ligolo" and not p.parent_interface]
+    if callers:
         lines += [
             "  chain input {",
             "    type filter hook input priority filter; policy accept;",
         ]
         ports_seen: list[int] = []
-        for pivot in (p for p in pivots if p.transport == "ligolo"):  # only an agent calls in; an SSH pivot dials out
+        # only the agent of a pivot over the egress adapter calls in: an SSH pivot dials out, and
+        # the proxy of a later hop calls its agent through the pivot it rides
+        for pivot in callers:
             carrier = _ifname(pivot.carrier)
             addr = ipaddress.ip_address(pivot.agent_addr)
             port = int(pivot.listen_port)
@@ -1021,10 +1109,12 @@ class Gate:
         pivot_id: str,
         agent_addr: str,
         cidrs: list[str],
-        listen_port: int = 11601,
+        listen_port: int = DEFAULT_PIVOT_PORT,
         lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
         carrier: str | None = None,
         transport: str = "ligolo",
+        via_pivot: str = "",
+        agent_fingerprint: str = "",
     ) -> dict:
         with self._lock:
             state = self._refresh()
@@ -1040,6 +1130,8 @@ class Gate:
                 carrier=chosen_carrier,
                 listen_port=listen_port,
                 transport=transport,
+                via_pivot=via_pivot,
+                agent_fingerprint=agent_fingerprint,
                 scope=scope_engine,
                 interfaces=interfaces,
                 control_net=self.control_net,
@@ -1083,15 +1175,31 @@ class _PivotStartBody(BaseModel):
     pivot_id: str = Field(min_length=3, max_length=64)
     agent_addr: str
     cidrs: list[str] = Field(min_length=1, max_length=64)
-    listen_port: int = Field(default=11601, ge=0, le=65535)  # 0: no listener (the ssh transport dials out)
+    listen_port: int = Field(default=DEFAULT_PIVOT_PORT, ge=0, le=65535)  # 0: no listener (the ssh transport dials out)
     lease_ttl_s: float = Field(default=DEFAULT_LEASE_TTL_S, ge=15.0, le=300.0)
     carrier: str | None = None
     transport: str = Field(default="ligolo", pattern=r"^(ligolo|ssh)$")
+    via_pivot: str = Field(default="", max_length=64)  # a hop past the first: the pivot it rides
+    # ... and, for a ligolo agent on such a hop, the fingerprint of the certificate `agent -bind`
+    # printed where it started: the proxy takes the agent for that and nothing else
+    agent_fingerprint: str = Field(default="", max_length=128)
+
+    @field_validator("agent_fingerprint")
+    @classmethod
+    def _fingerprint(cls, value: str) -> str:
+        value = value.strip().lower().replace(":", "")
+        if value and not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("agent_fingerprint: 64 hex characters, as the agent printed it (colons optional)")
+        return value
 
     @model_validator(mode="after")
     def _port_for_the_transport(self) -> "_PivotStartBody":
-        if self.transport == "ligolo" and not 1024 <= self.listen_port <= 65535:
-            raise ValueError("listen_port must be 1024..65535 for a ligolo pivot")
+        if self.transport == "ligolo":
+            if not 1 <= self.listen_port <= 65535:
+                raise ValueError(f"listen_port must be 1..65535 for a ligolo pivot, got {self.listen_port}")
+            problem = pivot_port_problem(self.listen_port, "listen_port")
+            if problem:
+                raise ValueError(problem)
         return self
 
 
@@ -1135,6 +1243,8 @@ def create_gate_ctl_app(gate: Gate) -> FastAPI:
                 lease_ttl_s=body.lease_ttl_s,
                 carrier=body.carrier,
                 transport=body.transport,
+                via_pivot=body.via_pivot,
+                agent_fingerprint=body.agent_fingerprint,
             )
         except PivotGateError as exc:
             raise HTTPException(409, str(exc)) from exc

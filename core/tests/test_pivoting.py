@@ -26,7 +26,15 @@ from turboharness.pivot_gate import (
     check_pivot_collisions,
     filter_scope_cidrs,
 )
-from turboharness.pivot_models import PivotSession, PivotStatus, render_agent_commands
+from turboharness.pivot_models import (
+    MAX_HOPS,
+    PivotKind,
+    PivotSession,
+    PivotStatus,
+    agent_fingerprint_problem,
+    pivot_port_problem,
+    render_agent_commands,
+)
 from turboharness.pivot_ssh import HostKey, KeyscanRequest, StartBody, fingerprint, keyscan_argv, parse_keyscan
 from pydantic import ValidationError
 from turboharness.playbooks import pivot_session
@@ -69,6 +77,9 @@ class FakeGateClient:
         self.renews: list[str] = []
         self.stop_all_calls = 0
         self.starts: list[dict] = []
+        self.stops: list[str] = []  # the ids stop_pivot was asked for, in order
+        self.hop_state = "waiting_agent"  # what a later hop's proxy has found when its pivot is started
+        self.on_start = ""  # a refusal the gate makes when a pivot is started
         self.reports: list[tuple[str, str]] = []
 
     async def report_state(self, pivot_id: str, state: str) -> dict:
@@ -98,14 +109,18 @@ class FakeGateClient:
         pivot_id: str,
         agent_addr: str,
         cidrs: list[str],
-        listen_port: int = 11601,
+        listen_port: int = 443,
         lease_ttl_s: float = 60.0,
         carrier: str | None = None,
         transport: str = "ligolo",
+        via_pivot: str = "",
+        agent_fingerprint: str = "",
     ) -> dict:
-        if len(self.live) >= 1:
-            raise GateClientError("maximum active pivots (1) reached")
-        self.starts.append({"id": pivot_id, "transport": transport})
+        if via_pivot and (via_pivot not in self.live or self.live[via_pivot]["state"] != "active"):
+            raise GateClientError(f"pivot {via_pivot} is not carrying: a hop rides a pivot whose tunnel is carrying")
+        if self.on_start:
+            raise GateClientError(self.on_start)
+        self.starts.append({"id": pivot_id, "transport": transport, "via_pivot": via_pivot})
         rec = {
             "id": pivot_id,
             "interface": "pivot0",
@@ -120,8 +135,12 @@ class FakeGateClient:
             "agent_info": {},
             "transport": transport,
             "socks_port": 10800 if transport == "ssh" else None,
+            "hop": 2 if via_pivot else 1,
+            "via_pivot": via_pivot or None,
+            **({"state": self.hop_state} if via_pivot else {}),
         }
-        self.live[pivot_id] = rec
+        if not (via_pivot and self.hop_state == "refused"):
+            self.live[pivot_id] = rec  # a refused agent: the proxy ends the tunnel, and the gate drops the pivot
         return rec
 
     async def renew_pivot(self, pivot_id: str, *, lease_ttl_s: float = 60.0) -> dict:
@@ -131,6 +150,7 @@ class FakeGateClient:
         return self.live[pivot_id]
 
     async def stop_pivot(self, pivot_id: str) -> dict:
+        self.stops.append(pivot_id)
         existed = pivot_id in self.live
         self.live.pop(pivot_id, None)
         return {"id": pivot_id, "stopped": existed}
@@ -219,13 +239,13 @@ def test_crow_cannot_propose_or_stop_pivots():
 
 
 def test_agent_command_renders_reconnect_false_by_default():
-    cmds = render_agent_commands("10.213.77.2", 11601, "AABBCC", reconnect=False)
-    assert "-connect 10.213.77.2:11601" in cmds["linux"]
+    cmds = render_agent_commands("10.213.77.2", 443, "AABBCC", reconnect=False)
+    assert "-connect 10.213.77.2:443" in cmds["linux"]
     assert "-accept-fingerprint aabbcc" in cmds["linux"]
     assert "-reconnect=false" in cmds["linux"]
     assert cmds["windows"].startswith(".\\agent.exe ")
 
-    cmds_rec = render_agent_commands("10.213.77.2", 11601, "aabbcc", reconnect=True)
+    cmds_rec = render_agent_commands("10.213.77.2", 443, "aabbcc", reconnect=True)
     assert "-reconnect=false" not in cmds_rec["linux"]
 
 
@@ -267,15 +287,15 @@ def test_nftables_ruleset_with_and_without_pivots():
         interface="pivot0",
         carrier="eth1",
         agent_addr="10.213.77.20",
-        listen_port=11601,
+        listen_port=443,
         cidrs=("10.220.2.0/25", "10.220.2.128/25"),
     )
     with_pivot = ruleset("eth1", "10.213.250.0/29", pivots=[spec])
     assert 'oifname "pivot0" ip daddr { 10.220.2.0/25, 10.220.2.128/25 } accept' in with_pivot
     assert "chain input {" in with_pivot
     assert "type filter hook input priority filter; policy accept;" in with_pivot
-    assert 'iifname "eth1" ip saddr 10.213.77.20 tcp dport 11601 accept' in with_pivot
-    assert "tcp dport 11601 drop" in with_pivot
+    assert 'iifname "eth1" ip saddr 10.213.77.20 tcp dport 443 accept' in with_pivot
+    assert "tcp dport 443 drop" in with_pivot
 
 
 # -- 3. Gate PivotManager: scope trim, route+rule removal, lease expiry -------
@@ -315,6 +335,7 @@ def test_pivot_manager_scope_trim_reconcile_and_lease_expiry(tmp_path: Path):
         proxy_bin="/fake/proxy",
         run_fn=fake_run,
         process_factory=make_proc,
+        low_port_start=0,
         clock=lambda: now[0],
     )
     interfaces = [
@@ -327,7 +348,7 @@ def test_pivot_manager_scope_trim_reconcile_and_lease_expiry(tmp_path: Path):
         agent_addr="10.213.77.20",
         cidrs=["10.220.2.0/24"],
         carrier="eth1",
-        listen_port=11601,
+        listen_port=443,
         scope=scope,
         interfaces=interfaces,
         control_net="10.213.250.0/29",
@@ -339,12 +360,12 @@ def test_pivot_manager_scope_trim_reconcile_and_lease_expiry(tmp_path: Path):
     assert "10.220.2.99/32" in view["excluded_cidrs"]
     assert all("10.220.2.99" not in c for c in view["cidrs"])
 
-    # Second concurrent pivot refused (MAX_PIVOTS = 1)
-    with pytest.raises(PivotGateError, match="maximum active pivots"):
+    # a port no firewall passes is refused for a pivot's own traffic
+    with pytest.raises(PivotGateError, match="ports firewalls pass"):
         mgr.start_pivot(
             pivot_id="pivot-2",
             agent_addr="10.213.77.21",
-            cidrs=["10.220.2.0/28"],
+            cidrs=["10.220.2.128/26"],
             carrier="eth1",
             listen_port=11602,
             scope=scope,
@@ -716,17 +737,25 @@ def test_the_tunnel_request_refuses_what_it_must():
 
 
 def test_the_rules_of_an_ssh_pivot_close_the_socks_port_to_every_other_uid():
-    ssh = PivotRuleSpec(interface="pivot0", carrier="eth1", agent_addr="10.213.77.20", listen_port=0,
+    ssh = PivotRuleSpec(interface="pivot0", carrier="eth1", agent_addr="10.213.77.20", listen_port=22,
                         cidrs=("10.220.2.0/25",), transport="ssh", socks_port=10800)
     text = ruleset("eth1", "10.213.250.0/29", "10.213.77.0/24", (), (), [ssh])
     lines = [line.strip() for line in text.splitlines()]
     # before the line that takes loopback for everyone, and before the one that takes the adapter
     at = {line: n for n, line in enumerate(lines)}
     assert at['oifname "lo" tcp dport 10800 meta skuid 65533 accept'] < at['oifname "lo" tcp dport 10800 drop'] < at['oifname "lo" accept']
-    assert at['oifname "eth1" meta skuid 65533 ip daddr != 10.213.77.20 drop'] < at['oifname "eth1" ip saddr 10.213.77.0/24 accept']
+    only = at['oifname "eth1" meta skuid 65533 ip daddr != 10.213.77.20 drop']
+    assert only < at['oifname "eth1" meta skuid 65533 meta nfproto ipv6 drop'] < at['oifname "eth1" meta skuid 65533 meta l4proto != tcp drop']
+    assert at['oifname "eth1" meta skuid 65533 tcp dport != 22 drop'] < at['oifname "eth1" ip saddr 10.213.77.0/24 accept']
+    assert 'oifname "pivot0" meta skuid 65533 drop' in lines  # the ssh client sends nothing into the segment it opened
     assert 'oifname "pivot0" ip daddr 10.220.2.0/25 accept' in lines
     assert "chain input" not in text  # nothing calls in: the harness dials the jump host
-    assert lines.index('counter name blocked drop') > at['oifname "eth1" meta skuid 65533 ip daddr != 10.213.77.20 drop']
+    assert lines.index('counter name blocked drop') > only
+    # with no pivot at all, both tunnel uids are still dropped on the adapter: a transport not in
+    # use, or a tunnel process that outlived its pivot, never falls through to the line for everyone
+    idle = [line.strip() for line in ruleset("eth1", "10.213.250.0/29", "10.213.77.0/24").splitlines()]
+    assert 'oifname "eth1" meta skuid 65533 drop' in idle and 'oifname "eth1" meta skuid 65534 drop' in idle
+    assert idle.index('oifname "eth1" meta skuid 65533 drop') < idle.index('oifname "eth1" ip saddr 10.213.77.0/24 accept')
 
 
 def test_the_gate_makes_an_ssh_pivots_tun_and_starts_nothing(tmp_path: Path):
@@ -737,7 +766,7 @@ def test_the_gate_makes_an_ssh_pivots_tun_and_starts_nothing(tmp_path: Path):
         return 0, "", ""
 
     procs: list[FakeLigoloProc] = []
-    mgr = PivotManager(run_dir=tmp_path, proxy_bin="/fake/proxy", run_fn=fake_run, process_factory=lambda **kw: procs.append(FakeLigoloProc(**kw)) or procs[-1])
+    mgr = PivotManager(run_dir=tmp_path, proxy_bin="/fake/proxy", run_fn=fake_run, process_factory=lambda **kw: procs.append(FakeLigoloProc(**kw)) or procs[-1], low_port_start=0)
     scope = ScopeEngine(load_scope(_scope_file(tmp_path)))
     interfaces = [{"ifname": "eth1", "addr_info": [{"family": "inet", "scope": "global", "local": "10.213.77.2", "prefixlen": 24}]}]
     view = mgr.start_pivot(pivot_id="pivot-1", agent_addr="10.213.77.20", cidrs=["10.220.2.0/24"], carrier="eth1", listen_port=0,
@@ -805,7 +834,7 @@ def test_an_ssh_pivot_needs_the_operator_to_confirm_a_host_key_and_keeps_the_log
     body = approved.json()
     assert body["status"] == "active" and body["interface"] == "pivot0" and body["host_key"]["fingerprint"] == FP
     # the gate made the TUN and was told the tunnel is up; pivot-ssh got the login once, over its own socket
-    assert gate.starts == [{"id": pid, "transport": "ssh"}] and gate.reports == [(pid, "active")]
+    assert gate.starts == [{"id": pid, "transport": "ssh", "via_pivot": ""}] and gate.reports == [(pid, "active")]
     (sent,) = service.started
     assert sent["password"] == PASSWORD and sent["key"] is None and sent["interface"] == "pivot0" and sent["socks_port"] == 10800
     assert sent["host"] == "10.213.77.20" and sent["user"] == "jdoe" and sent["port"] == 22
@@ -1176,3 +1205,240 @@ def test_the_stack_forgets_a_connection_one_side_never_closes_and_keeps_answerin
         assert written == []  # nothing was told "connected" or "refused"
 
     asyncio.run(scenario())
+
+
+# -- 9. several pivots at once, and the port allowlist ----------------------------------------------------
+
+
+def test_several_pivots_at_once_each_on_its_own_tun_and_the_fifth_refused(tmp_path: Path):
+    from turboharness.pivot_gate import MAX_PIVOTS
+
+    def fake_run(*argv, stdin=None):
+        if argv[0] == "openssl" and "x509" in argv:
+            return 0, "sha256 Fingerprint=AA:BB:CC:DD", ""
+        if argv[0] == "openssl" and "req" in argv:
+            for i, a in enumerate(argv):
+                if a in ("-keyout", "-out"):
+                    Path(argv[i + 1]).write_text("dummy", encoding="utf-8")
+            return 0, "", ""
+        return 0, "", ""
+
+    mgr = PivotManager(run_dir=tmp_path, proxy_bin="/fake/proxy", run_fn=fake_run, process_factory=FakeLigoloProc, low_port_start=0)
+    scope = ScopeEngine(load_scope(_scope_file(tmp_path)))
+    interfaces = [{"ifname": "eth1", "addr_info": [{"family": "inet", "scope": "global", "local": "10.213.77.2", "prefixlen": 24}]}]
+    assert MAX_PIVOTS == 4
+    made = []
+    for number in range(MAX_PIVOTS):
+        view = mgr.start_pivot(
+            pivot_id=f"pivot-{number}", agent_addr=f"10.213.77.{20 + number}", carrier="eth1", listen_port=443,
+            cidrs=[f"10.220.2.{64 * number}/26"], scope=scope, interfaces=interfaces, control_net="10.213.250.0/29")
+        made.append(view["interface"])
+    assert made == ["pivot0", "pivot1", "pivot2", "pivot3"]
+    with pytest.raises(PivotGateError, match="maximum active pivots"):
+        mgr.start_pivot(
+            pivot_id="pivot-5", agent_addr="10.213.77.99", carrier="eth1", listen_port=443, cidrs=["10.220.3.0/24"],
+            scope=scope, interfaces=interfaces, control_net="10.213.250.0/29")
+    # the gate holds the ssh transport to the same ports
+    with pytest.raises(PivotGateError, match="ports firewalls pass"):
+        mgr.stop_pivot("pivot-0")
+        mgr.start_pivot(pivot_id="pivot-ssh", agent_addr="10.213.77.99", carrier="eth1", transport="ssh", listen_port=2222,
+                        cidrs=["10.220.3.0/24"], scope=scope, interfaces=interfaces, control_net="10.213.250.0/29")
+    # the ports a pivot's own traffic may use: the usual services, and nothing chosen at random
+    assert pivot_port_problem(443, "listen_port") == "" and pivot_port_problem(22, "listen_port") == ""
+    assert "not a port chosen at random" in pivot_port_problem(11601, "listen_port")
+    assert pivot_port_problem(3389, "listen_port") == "" and pivot_port_problem(9999, "listen_port")
+    # the list is enforced where a pivot is asked for, not on a stored session: the ones stored
+    # before it existed say 11601, and a record that no longer validates would stop the core starting
+    assert PivotSession.model_validate({"kind": "ligolo", "agent_addr": "10.0.0.5", "listen_port": 11601}).listen_port == 11601
+    assert agent_fingerprint_problem("AB" * 32) == "" and agent_fingerprint_problem("ab:" * 31 + "ab") == ""
+    assert "64 hex" in agent_fingerprint_problem("TLS Certificate fingerprint is: " + "ab" * 32)
+    assert render_agent_commands("10.213.77.2", 443, "aabbcc", reconnect=False)["linux"].endswith(
+        "-connect 10.213.77.2:443 -accept-fingerprint aabbcc -reconnect=false")
+
+
+def test_a_listening_proxy_sends_only_the_other_half_of_its_agents_connections():
+    """The proxy of a first hop listens for its agent: it may send the replies to the connections
+    the agent opens, and nothing else. The SYN-ACK is not `established` yet -- the lab's trace
+    showed `ct state != established,related drop` throwing it away, so the reply DIRECTION admits
+    it, and everything else of that uid on that adapter is dropped."""
+    text = ruleset("wg0", "10.213.250.0/29", (), (), (), [PivotRuleSpec(
+        interface="pivot0", carrier="wg0", agent_addr="10.213.77.20", listen_port=443, cidrs=("10.220.2.0/24",))])
+    lines = [line.strip() for line in text.splitlines()]
+    order = [lines.index(l) for l in (
+        'oifname "wg0" meta skuid 65534 ct state established,related accept',
+        'oifname "wg0" meta skuid 65534 ct direction reply accept',
+        'oifname "wg0" meta skuid 65534 drop',
+        'oifname "wg0" accept',
+    )]
+    assert order == sorted(order)  # in this order, and all before the adapter is taken for everyone
+    assert 'oifname "pivot0" meta skuid 65534 drop' in lines  # and nothing of it into the segment it serves
+    assert lines.index('iifname "wg0" ip saddr 10.213.77.20 tcp dport 443 accept') < lines.index("tcp dport 443 drop")
+
+
+def test_a_tunnel_process_is_dropped_on_every_interface_it_has_no_pivot_on():
+    """The lines that admit a tunnel process's one jump host were written per interface, for the
+    pivots on it. A uid with no pivot on an interface then met only the line that takes the
+    interface for everyone: a proxy calling a later agent, riding an ssh pivot, could open a
+    connection from the engagement's own address to any host of the client segment, and any tunnel
+    process could send into a sibling's or a deeper pivot's segment. Every tunnel uid now gets one
+    line on every other interface: drop."""
+    first_ssh = PivotRuleSpec(interface="pivot0", carrier="eth1", agent_addr="10.213.77.20", listen_port=22,
+                              cidrs=("10.220.2.0/25",), transport="ssh", socks_port=10800)
+    rider = dict(interface="pivot1", carrier="pivot0", agent_addr="10.220.2.5", listen_port=8443, dial_port=12000,
+                 cidrs=("10.220.2.128/26",), parent_interface="pivot0")
+    lines = [line.strip() for line in ruleset("eth1", "10.213.250.0/29", (), (), (), [first_ssh, PivotRuleSpec(**rider)]).splitlines()]
+    at = {line: n for n, line in enumerate(lines)}
+    # the proxy that calls the later agent: its one address and port through the first pivot ...
+    assert at['oifname "pivot0" meta skuid 65534 ip daddr != 10.220.2.5 drop'] < at['oifname "pivot0" meta skuid 65534 tcp dport != 8443 drop']
+    assert at['oifname "pivot0" meta skuid 65534 tcp dport != 8443 drop'] < at['oifname "pivot0" ip daddr 10.220.2.0/25 accept']
+    # ... and the engagement's own adapter closed to it
+    assert at['oifname "eth1" meta skuid 65534 drop'] < at['oifname "eth1" accept']
+    # the ssh client: the jump host alone on the adapter, and nothing into the deeper segment
+    assert at['oifname "pivot1" meta skuid 65533 drop'] < at['oifname "pivot1" ip daddr 10.220.2.128/26 accept']
+    assert not any("skuid 65534 ip daddr !=" in line and line.startswith('oifname "pivot1"') for line in lines)
+    # the other way round: a listening proxy on the adapter is closed to both TUNs
+    first_ligolo = PivotRuleSpec(interface="pivot0", carrier="eth1", agent_addr="10.213.77.20", listen_port=443,
+                                 cidrs=("10.220.2.0/25",))
+    ssh_rider = PivotRuleSpec(interface="pivot1", carrier="pivot0", agent_addr="10.220.2.5", listen_port=22, cidrs=("10.220.2.128/26",),
+                              transport="ssh", socks_port=10801, parent_interface="pivot0")
+    lines = [line.strip() for line in ruleset("eth1", "10.213.250.0/29", (), (), (), [first_ligolo, ssh_rider]).splitlines()]
+    assert 'oifname "eth1" meta skuid 65533 drop' in lines and 'oifname "eth1" meta skuid 65533 accept' not in lines
+    assert 'oifname "pivot0" meta skuid 65534 drop' in lines and 'oifname "pivot1" meta skuid 65534 drop' in lines
+    # the same uid twice over one interface: one set, and the other family and protocol are closed
+    both = PivotRuleSpec(**{**rider, "interface": "pivot2", "carrier": "pivot0", "agent_addr": "10.220.2.6", "listen_port": 443})
+    lines = [line.strip() for line in ruleset("eth1", "10.213.250.0/29", (), (), (), [first_ssh, PivotRuleSpec(**rider), both]).splitlines()]
+    assert 'oifname "pivot0" meta skuid 65534 ip daddr != { 10.220.2.5, 10.220.2.6 } drop' in lines
+    assert 'oifname "pivot0" meta skuid 65534 tcp dport != { 443, 8443 } drop' in lines
+    assert 'oifname "pivot2" meta skuid 65534 drop' in lines and 'oifname "pivot2" meta skuid 65533 drop' in lines
+    # a listening proxy's port is not one any proxy of that uid may dial: with a first hop that
+    # listens on 443, a rider on 8443 reaches its jump host on 8443 alone
+    under_listener = PivotRuleSpec(**{**rider, "agent_addr": "10.220.2.5", "listen_port": 8443})
+    lines = [line.strip() for line in ruleset("eth1", "10.213.250.0/29", (), (), (), [first_ligolo, under_listener]).splitlines()]
+    assert 'oifname "pivot0" meta skuid 65534 tcp dport != 8443 drop' in lines
+
+
+# -- 10. a hop past the first, in the core's lifecycle ---------------------------------------------------
+
+
+def _keyscan_ready(runner):
+    """The fake runner's keyscan answers for the second jump host (it only knows the first)."""
+    original = runner.keyscan
+
+    async def keyscan(host, port=22):
+        return await original("10.213.77.20", port)
+
+    runner.keyscan = keyscan
+    return original
+
+
+def test_a_hop_rides_only_a_pivot_that_is_carrying_and_reaches_its_jump_host(settings, runner):
+    harness, gate = _make_harness(settings.data_dir.parent)
+    app = create_app(harness.settings, runner=runner, gate=gate)
+    harness = app.state.harness
+    harness.pivot_ssh = FakePivotSsh()
+    client = TestClient(app, base_url="http://localhost:8787")
+    headers = _sign_in(client)
+    harness.loot.unlock("corvus-pivot-test-pass")
+    password = harness.loot.add_manual("password", PASSWORD, account="jdoe")["id"]
+    JUMP, JUMP2, INNER, DEEP = "10.213.77.20", "10.220.2.5", "10.220.2.0/25", "10.220.2.128/26"
+
+    first = client.post("/api/pivots", headers=headers, json={"agent_addr": JUMP, "cidrs": [INNER]}).json()
+    client.post(f"/api/pivots/{first['id']}/approve", headers=headers, json={})
+    harness.pivots.get(first["id"]).status = PivotStatus.active  # the fake gate never says its agent joined
+    gate.live[first["id"]]["state"] = "active"
+
+    def hop(**body):
+        return client.post("/api/pivots", headers=headers, json={"agent_addr": JUMP2, "cidrs": [DEEP], "via_pivot": first["id"], **body})
+
+    card = hop().json()
+    assert card["via_pivot"] == first["id"] and card["status"] == "pending_approval"
+    assert card["targets"] == [DEEP] and card["agent_commands"]["linux"] == "./agent -bind 0.0.0.0:443"
+    # the jump host of a hop has to be an address of the pivot it rides, the pivot has to exist and
+    # to be carrying, and a pivot's own traffic uses only ports firewalls pass
+    not_there = hop(agent_addr="10.220.2.200")  # outside the first pivot's CIDR
+    assert not_there.status_code == 422 and "not reached through pivot" in not_there.json()["detail"]
+    gone = client.post("/api/pivots", headers=headers, json={"agent_addr": JUMP2, "cidrs": [DEEP], "via_pivot": "pivot-nope"})
+    assert gone.status_code == 422 and "unknown pivot" in gone.json()["detail"]
+    harness.pivots.get(first["id"]).status = PivotStatus.waiting_agent  # its tunnel is not carrying
+    waiting = hop()
+    assert waiting.status_code == 422 and "waiting agent" in waiting.json()["detail"], waiting.text
+    harness.pivots.get(first["id"]).status = PivotStatus.active
+    for port in ("listen_port", "ssh_port"):
+        body = {"agent_addr": JUMP2, "cidrs": [DEEP], "via_pivot": first["id"], port: 11601}
+        if port == "ssh_port":
+            body |= {"transport": "ssh", "ssh_user": "jdoe", "credential_id": password}
+        refused = client.post("/api/pivots", headers=headers, json=body)
+        assert refused.status_code == 422 and "ports firewalls pass" in refused.json()["detail"], refused.text
+    assert MAX_HOPS == 4
+    # a refusal the gate makes when the pivot is started comes back as the approval's reason
+    gate.on_start = "CIDR 10.220.2.0/25 overlaps active pivot; refused"
+    refused = client.post(f"/api/pivots/{hop(cidrs=[DEEP, INNER]).json()['id']}/approve", headers=headers,
+                          json={"agent_fingerprint": "ab" * 32})
+    assert refused.status_code == 409 and "overlaps active pivot" in refused.json()["detail"]
+    gate.on_start = ""
+
+
+def test_a_later_ligolo_hop_needs_the_agents_fingerprint_and_stopping_a_pivot_stops_what_rides_it(settings, runner):
+    harness, gate, service = _ssh_harness(settings.data_dir.parent, runner)
+    app = create_app(harness.settings, runner=harness.runner, gate=gate)
+    harness = app.state.harness
+    harness.pivot_ssh = service
+    client = TestClient(app, base_url="http://localhost:8787")
+    headers = _sign_in(client)
+    harness.loot.unlock("corvus-pivot-test-pass")
+    password = harness.loot.add_manual("password", PASSWORD, account="jdoe")["id"]
+    JUMP, JUMP2, JUMP3, INNER, DEEP = "10.213.77.20", "10.220.2.5", "10.220.2.140", "10.220.2.0/25", "10.220.2.128/26"
+
+    def propose(**body):
+        return client.post("/api/pivots", headers=headers, json=body).json()
+
+    def approve(pivot_id, **body):
+        return client.post(f"/api/pivots/{pivot_id}/approve", headers=headers, json=body)
+
+    first = propose(agent_addr=JUMP, cidrs=[INNER])
+    client.post(f"/api/pivots/{first['id']}/approve", headers=headers, json={})
+    harness.pivots.get(first["id"]).status = PivotStatus.active  # the fake gate never says its agent joined
+    gate.live[first["id"]]["state"] = "active"
+    # a ligolo agent on a later hop: the operator has to say which one the proxy is calling
+    hop = propose(agent_addr=JUMP2, cidrs=[DEEP], via_pivot=first["id"], listen_port=8443)
+    refused = approve(hop["id"])
+    assert refused.status_code == 409 and "approve with agent_fingerprint" in refused.json()["detail"]
+    pasted = approve(hop["id"], agent_fingerprint="TLS Certificate fingerprint is: " + "ab" * 32)  # the whole line
+    assert pasted.status_code == 409 and "64 hex characters" in pasted.json()["detail"]
+    assert harness.pivots.get(hop["id"]).status is PivotStatus.pending_approval  # nothing wrong was kept
+    stored = json.loads(Path(harness.pivots.path).read_text(encoding="utf-8"))["sessions"]
+    assert all(PivotSession.model_validate(record) for record in stored.values())  # every record still loads
+    printed = "AB" * 32
+    gate.hop_state = "refused"  # the proxy called, and what answered was not the pinned agent
+    wrong = approve(hop["id"], agent_fingerprint="ab" * 32)
+    assert wrong.status_code == 409 and "not the one the operator pinned" in wrong.json()["detail"], wrong.text
+    assert harness.pivots.get(hop["id"]).status is PivotStatus.lost
+    assert harness.pivots.get(hop["id"]).agent_removed is False  # the agent it refused is still the operator's to remove
+    gate.hop_state = "active"  # the proxy called the agent, and it was the pinned one
+    hop = propose(agent_addr=JUMP2, cidrs=[DEEP], via_pivot=first["id"], listen_port=8443)
+    approved = approve(hop["id"], agent_fingerprint=printed)
+    assert approved.status_code == 200 and approved.json()["status"] == "active", approved.text
+    assert approved.json()["agent_fingerprint"] == printed.lower()  # as the proxy takes it on its command line
+    sent = gate.starts[-1]  # the refused call and this one both rode the first pivot
+    assert harness.pivots.get(hop["id"]).agent_commands()["linux"] == "./agent -bind 0.0.0.0:8443"
+    assert harness.pivots.get(hop["id"]).agent_removed is False  # an agent was started on the second jump host
+    # the agents on both jump hosts are the operator's to remove, the refused hop's included
+    refused_hop = next(s for s in harness.pivots.list() if s.status is PivotStatus.lost)
+    assert {s.id for s in harness.pivots.leftovers()} == {first["id"], hop["id"], refused_hop.id}
+
+    # an ssh hop on top of the second hop, to a third jump host the second hop reaches, with the
+    # fingerprint of its host key scan: a tunnel through a tunnel through a tunnel
+    _keyscan_ready(harness.runner)
+    ssh = propose(agent_addr=JUMP3, cidrs=["10.220.2.192/26"], via_pivot=hop["id"], transport="ssh", ssh_user="jdoe", credential_id=password)
+    assert "id" in ssh, ssh
+    approve(ssh["id"], host_key=FP)
+    assert harness.pivots.get(ssh["id"]).status is PivotStatus.active and harness.pivots.get(ssh["id"]).via_pivot == hop["id"]
+    assert harness.pivots.get(ssh["id"]).agent_removed  # an ssh hop puts nothing on the jump host
+    assert [s["via_pivot"] for s in gate.starts][-1] == hop["id"]  # third pivot: three hops deep
+
+    # stopping the first pivot stops both, farthest first, each with its own record
+    assert client.post(f"/api/pivots/{first['id']}/stop", headers=headers).status_code == 200
+    assert gate.stops[-3:] == [ssh["id"], hop["id"], first["id"]]
+    assert all(harness.pivots.get(p).status is PivotStatus.stopped for p in (ssh["id"], hop["id"], first["id"]))
+    assert "rides" in harness.pivots.get(ssh["id"]).note  # its record says which pivot took it down
+    assert all(p not in gate.live for p in (ssh["id"], hop["id"], first["id"]))

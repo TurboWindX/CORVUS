@@ -118,6 +118,10 @@ services:
     # tunnel proxy of a pivot is started under the unprivileged uid that owns its TUN, never root.
     cap_add: [NET_ADMIN, SETUID, SETGID]
     devices: ["/dev/net/tun"]
+    # A pivot's tunnel server runs without privileges and listens on a port firewalls pass (443 by
+    # default), which is below 1024: in this namespace alone, low ports need no privilege.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     networks:
       control: { ipv4_address: 10.213.250.3 }
       lab: { ipv4_address: 10.213.77.2 }

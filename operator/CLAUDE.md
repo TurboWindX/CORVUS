@@ -213,6 +213,18 @@ and say in `route_context` how you know (the output of `ip route` or `route prin
   there is nothing to clean up afterwards. A private key login has not been tried yet, only a
   password one.
 
+**A chain.** A pivot can ride one that is up (`via_pivot`), up to four deep. The jump host of the
+later one (`agent_addr`) has to be an address the pivot it rides reaches. On a later hop the
+`ligolo` agent listens instead of calling in: the card shows `agent -bind`, and approving takes
+`agent_fingerprint`, the certificate fingerprint the agent printed where you started it. The
+harness calls that agent and nothing else; a different one answering fails the approval. A later
+`ssh` hop is another SSH session, with its own host key to confirm.
+
+**Ports.** A pivot's own traffic uses a port a client firewall passes: 21, 22, 53, 80, 443, 88,
+135, 139, 389, 445, 464, 636, 3268, 3269, 3389, 5985, 5986, 8080 or 8443 (443 unless the operator
+names another). A proposal on any other port is refused. The ports scanned *through* a pivot are
+not limited.
+
 `pivot_status` shows when the tunnel is up. A job through an `ssh` pivot that fails with "no
 hosts" may be UDP-only: say so rather than retrying.
 
