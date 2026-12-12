@@ -584,6 +584,7 @@ export interface CrowRole {
   cost_known?: boolean;
   local?: boolean;
   local_verified?: boolean;
+  thinking?: boolean;
   active: number;
   queued: number;
 }

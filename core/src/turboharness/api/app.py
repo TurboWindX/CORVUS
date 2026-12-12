@@ -225,6 +225,7 @@ class MurderRoleBody(BaseModel):
     provider: str = "anthropic"
     model: str = ""
     limits: dict | None = None
+    thinking: bool | None = None
 
 
 class MurderStopBody(BaseModel):
@@ -2435,6 +2436,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         payload: dict = {"provider": body.provider, "model": body.model}
         if body.limits is not None:
             payload["limits"] = body.limits
+        if body.thinking is not None:
+            payload["thinking"] = body.thinking
         res = await assistant_call("POST", "/murder/role", json=payload)
         harness.evidence.append(
             "crow_role_changed",
@@ -2442,6 +2445,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 "provider": res.get("provider"),
                 "model": res.get("model"),
                 "limits": res.get("limits"),
+                "thinking": res.get("thinking"),
                 "ready": bool(res.get("ready")),
             },
             operator=who,

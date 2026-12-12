@@ -463,7 +463,7 @@ PROVIDERS: dict[str, Provider] = {
         third_party=False,
         category="local",
         local=True,
-        suggested=("qwen2.5-coder:32b", "llama3.3", "deepseek-r1:32b"),
+        suggested=("qwen2.5:7b", "qwen3:4b", "qwen2.5-coder:32b", "llama3.3", "deepseek-r1:32b"),
         base_url_env="TH_ASSISTANT_CUSTOM_OPENAI_BASE_URL",
         token_env="TH_ASSISTANT_CUSTOM_OPENAI_TOKEN",
         default_base_url="http://host.docker.internal:8000/v1",
@@ -1111,7 +1111,7 @@ class Brain:
             )
         return {"provider": self.provider, "model": self.model}
 
-    def augur_spec_for(self, provider_name: str, model: str):
+    def augur_spec_for(self, provider_name: str, model: str, *, extra_body: dict[str, Any] | None = None):
         """Build an AUGUR `ProviderSpec` for an explicit API/local provider (never reads Claude OAuth)."""
         from .augur import AugurError, ProviderSpec
 
@@ -1128,6 +1128,9 @@ class Brain:
         if not url:
             raise AugurError(f"{spec.label} has no base_url configured")
         tok, _ = self._resolved_token(spec)
+        # Extra request-body fields (such as a local Ollama endpoint's thinking switch) are
+        # strictly local-only so hosted providers never receive unexpected keys.
+        body_extras = dict(extra_body) if (extra_body and spec.local) else {}
         return ProviderSpec(
             name=spec.name,
             wire="openai",
@@ -1135,6 +1138,7 @@ class Brain:
             model=(model or "").strip(),
             api_key=tok,
             local=spec.local,
+            extra_body=body_extras,
         )
 
     async def test_connection(self, provider_name: str | None = None) -> dict:

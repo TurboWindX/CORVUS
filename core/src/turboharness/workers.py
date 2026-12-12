@@ -331,26 +331,29 @@ class Murder:
         self._spawn = spawn or asyncio.create_subprocess_exec
         self._clock = clock or time.monotonic
         self._augur_source_override = augur_source
-        self.provider, self.model, self.limits = self._load_role()
+        self.provider, self.model, self.limits, self.thinking = self._load_role()
 
     # -- the role: which provider and model the crows run on -------------------------------
 
-    def _load_role(self) -> tuple[str, str, CrowLimits]:
+    def _load_role(self) -> tuple[str, str, CrowLimits, bool]:
         provider, model = self.brain.provider, self.brain.model
         limits = CrowLimits()
+        thinking = True
         try:
             held = json.loads(self._role_file.read_text(encoding="utf-8"))
             provider = held.get("provider") or provider
             model = held.get("model", model)
             limits = CrowLimits(**{k: v for k, v in (held.get("limits") or {}).items() if k in CrowLimits.model_fields})
+            if "thinking" in held:
+                thinking = bool(held["thinking"])
         except (OSError, ValueError, TypeError):
             pass
-        return provider, model, limits
+        return provider, model, limits, thinking
 
     def _save_role(self) -> None:
         self._role_file.write_text(json.dumps({
             "provider": self.provider, "model": self.model,
-            "limits": self.limits.model_dump()}), encoding="utf-8")
+            "limits": self.limits.model_dump(), "thinking": self.thinking}), encoding="utf-8")
 
     def role(self) -> dict:
         """The crow role as the Assistant tab shows it: never a token."""
@@ -362,11 +365,19 @@ class Murder:
         return {"provider": self.provider, "label": spec.label, "model": self.model,
                 "runtime": spec.runtime, "cost_known": cost_known,
                 "local": spec.local, "local_verified": is_provider_local_verified(self.brain, self.provider),
+                "thinking": self.thinking,
                 "limits": self.limits.model_dump(), "ready": ready, "why": why,
                 "active": sum(1 for c in self.crows.values() if c.status == RUNNING),
                 "queued": sum(1 for c in self.crows.values() if c.status == QUEUED)}
 
-    def set_role(self, provider: str, model: str, limits: CrowLimits | None = None) -> dict:
+    def set_role(
+        self,
+        provider: str,
+        model: str,
+        limits: CrowLimits | None = None,
+        *,
+        thinking: bool | None = None,
+    ) -> dict:
         """Choose the crows' provider and model. A third-party provider needs the same opt-in as
         the brain's; a third-party role cannot be set while crows are running (the running ones
         keep the environment they were started with; this only refuses confusion)."""
@@ -386,6 +397,8 @@ class Murder:
         self.provider, self.model = provider, model
         if limits is not None:
             self.limits = limits
+        if thinking is not None:
+            self.thinking = bool(thinking)
         self._save_role()
         return self.role()
 
@@ -576,6 +589,12 @@ class Murder:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=5)
 
+    def _augur_extra_body(self) -> dict[str, Any]:
+        """Request-body extras for local AUGUR crows (never populated for hosted providers)."""
+        if self.thinking:
+            return {}
+        return {"reasoning_effort": "none"}
+
     async def _augur_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         """In-process AUGUR MCP-only event source for OpenAI-wire providers."""
         if self._augur_source_override is not None:
@@ -583,7 +602,7 @@ class Murder:
                 yield event
             return
 
-        spec = self.brain.augur_spec_for(self.provider, self.model)
+        spec = self.brain.augur_spec_for(self.provider, self.model, extra_body=self._augur_extra_body())
         core_base = self._core_base_url()
         bearer = run.token or os.environ.get("TH_MCP_TOKEN", "").strip()
         net_cfg = NetGuardConfig(denied_cidrs=self._netguard_denied_cidrs(run), allow_local=spec.local)
@@ -905,6 +924,7 @@ class CrowRoleBody(BaseModel):
     provider: str = Field(default="anthropic", max_length=40)
     model: str = Field(default="", max_length=200)
     limits: CrowLimits | None = None
+    thinking: bool | None = None
 
 
 class MurderStopBody(BaseModel):
@@ -924,7 +944,7 @@ def mount(app: Any, murder: Murder) -> Murder:
     @app.post("/murder/role")
     async def set_crow_role(body: CrowRoleBody) -> dict:
         try:
-            return murder.set_role(body.provider, body.model, body.limits)
+            return murder.set_role(body.provider, body.model, body.limits, thinking=body.thinking)
         except ModelError as exc:
             raise HTTPException(422, str(exc)) from exc
 

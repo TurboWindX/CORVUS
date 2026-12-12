@@ -227,3 +227,21 @@ def test_assistant_app_mounts_local_llm_routes(tmp_path: Path):
 
         bad = client.post("/local-llm/pull", json={"model": "../bad"})
         assert bad.status_code == 400
+
+
+def test_catalog_includes_qwen25_7b_for_crows(tmp_path: Path):
+    brain, murder = _make_brain_and_murder(tmp_path)
+    factory, _ = _mock_ollama_client(installed=[])
+    mgr = LocalModelManager(
+        brain,
+        murder,
+        bundled_url="http://10.213.251.4:11434",
+        host_url="http://host.docker.internal:11434",
+        client_factory=factory,
+    )
+    st = asyncio.run(mgr.status())
+    q25 = next((c for c in st["catalog"] if c["id"] == "qwen2.5:7b"), None)
+    assert q25 is not None
+    assert q25["tier"] == "cpu"
+    assert q25["recommended"] is True
+    assert q25["recommended_role"] == "crow"

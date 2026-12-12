@@ -93,6 +93,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const [crowCalls, setCrowCalls] = useState(12);
   const [crowTokens, setCrowTokens] = useState(200000);
   const [crowSeconds, setCrowSeconds] = useState(900);
+  const [crowThinking, setCrowThinking] = useState(true);
   const [crowSaving, setCrowSaving] = useState(false);
   const [crowLoaded, setCrowLoaded] = useState(false);
 
@@ -110,6 +111,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       setCrowTokens(crowRole.limits.tokens ?? 200000);
       setCrowSeconds(crowRole.limits.seconds ?? 900);
     }
+    setCrowThinking(crowRole.thinking ?? true);
     setCrowLoaded(true);
   }, [crowRole, crowLoaded]);
 
@@ -357,9 +359,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             tokens: Math.max(1000, Math.round(crowTokens) || 200000),
             seconds: Math.max(10, Math.min(7200, Math.round(crowSeconds) || 900)),
           },
+          thinking: crowThinking,
         });
         setCrowProvider(res.provider);
         setCrowModel(res.model);
+        setCrowThinking(res.thinking ?? crowThinking);
         await crowRolePoll.refresh();
         setSavedNotice(
           `Saved Murder worker role: ${res.label ?? res.provider}${res.model ? ` (${res.model})` : ""}.`,
@@ -524,6 +528,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                 <span className="badge kind" title="Execution runtime used for Murder of Crows workers">
                   {runtimeBadgeLabel(crowRole.runtime ?? crowProviderEntry?.runtime)}
                 </span>
+                {crowRole.local && crowRole.thinking === false && (
+                  <span className="badge kind" title="Sends reasoning_effort: none to local OpenAI-compatible endpoints">
+                    thinking off
+                  </span>
+                )}
                 <span className={`badge ${crowRole.ready ? "allow" : "ask"}`}>
                   {crowRole.ready ? "ready" : "setup needed"}
                 </span>
@@ -652,6 +661,26 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
               />
             </label>
           </div>
+
+          {crowProviderEntry?.local && crowProviderEntry?.runtime === "augur_openai" && (
+            <label
+              className="muted"
+              style={{ display: "flex", gap: "0.45rem", alignItems: "center", marginTop: "0.65rem", fontSize: 12.5 }}
+            >
+              <input
+                type="checkbox"
+                checked={crowThinking}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => setCrowThinking(e.target.checked)}
+              />
+              <span>
+                Enable model thinking{" "}
+                <span style={{ opacity: 0.8 }}>
+                  (uncheck to send <code>reasoning_effort: &quot;none&quot;</code> on local Ollama / Qwen3 for faster tool calls)
+                </span>
+              </span>
+            </label>
+          )}
 
           {crowProviderEntry?.suggested && crowProviderEntry.suggested.length > 0 && (
             <div className="murder-suggested">

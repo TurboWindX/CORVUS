@@ -411,7 +411,7 @@ def test_the_seam_does_what_its_contract_says(tmp_path):
     workers.mount(app, murder)
     with TestClient(app) as c:              # kept open: the crows run on the app's own loop
         role = c.get("/murder/role").json()
-        assert set(role) == {"provider", "label", "model", "runtime", "cost_known", "local", "local_verified", "limits", "ready", "why", "active", "queued"}
+        assert set(role) == {"provider", "label", "model", "runtime", "cost_known", "local", "local_verified", "thinking", "limits", "ready", "why", "active", "queued"}
         assert c.post("/murder/role", json={"provider": "nope"}).status_code == 422
         assert c.post("/murder/role", json={"provider": "glm", "model": "glm-4.7"}).status_code == 422  # not opted in
         assert c.post("/murder/role", json={"provider": "anthropic", "model": "sonnet"}).json()["model"] == "sonnet"
@@ -482,3 +482,45 @@ def test_a_real_process_plays_the_crow(tmp_path):
     assert run.status == DONE and run.calls == 2 and run.plans == ["plan-crow1"]
     assert run.report.startswith("REPORT\nDONE: yes\nPLANS: plan-crow1")
     assert run.reason == "" and run.started and run.finished
+
+
+def test_crow_thinking_switch_persists_and_applies_to_local_augur_only(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state = tmp_path / "state"
+    brain = Brain(workspace=workspace, state_dir=state, claude="claude")
+    brain.allow_third_party = True
+    brain.update_config(provider="custom_openai", base_url="http://10.213.251.4:11434/v1", activate=False)
+    brain.update_config(provider="openai", base_url="https://api.openai.com/v1", token="sk-test", activate=False)
+
+    murder = Murder(brain)
+    assert murder.thinking is True
+    assert murder.role()["thinking"] is True
+    assert murder._augur_extra_body() == {}
+
+    updated = murder.set_role("custom_openai", "qwen3:4b", thinking=False)
+    assert updated["thinking"] is False
+    assert murder._augur_extra_body() == {"reasoning_effort": "none"}
+
+    # Local AUGUR provider receives reasoning_effort="none"; hosted OpenAI never does.
+    local_spec = brain.augur_spec_for("custom_openai", "qwen3:4b", extra_body=murder._augur_extra_body())
+    assert local_spec.extra_body == {"reasoning_effort": "none"}
+    hosted_spec = brain.augur_spec_for("openai", "gpt-4.1-mini", extra_body=murder._augur_extra_body())
+    assert hosted_spec.extra_body == {}
+
+    # Omitting thinking preserves the saved preference across model changes and reloads.
+    murder.set_role("custom_openai", "qwen2.5:7b")
+    reloaded = Murder(brain)
+    assert reloaded.thinking is False
+    assert reloaded.model == "qwen2.5:7b"
+
+    # HTTP seam forwards thinking cleanly.
+    app = assistant.create_assistant_app(brain=brain, core="")
+    with TestClient(app) as c:
+        assert c.get("/murder/role").json()["thinking"] is False
+        res = c.post("/murder/role", json={"provider": "custom_openai", "model": "qwen3:4b", "thinking": True})
+        assert res.status_code == 200
+        assert res.json()["thinking"] is True
+        res2 = c.post("/murder/role", json={"provider": "custom_openai", "model": "qwen3:4b", "thinking": False})
+        assert res2.status_code == 200
+        assert res2.json()["thinking"] is False

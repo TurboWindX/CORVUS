@@ -76,6 +76,18 @@ class CatalogModel:
 # All tags match official Ollama library names and support tool calling / structured output.
 MODEL_CATALOG: tuple[CatalogModel, ...] = (
     CatalogModel(
+        id="qwen2.5:7b",
+        label="Qwen 2.5 7B",
+        tier="cpu",
+        hardware="CPU (12 GB RAM) or 8 GB GPU",
+        size_gb=4.7,
+        params="7B",
+        recommended_role="crow",
+        summary="Fast non-thinking 7B model with reliable tool calling (proven 6/6 on CPU in seconds). Top local Crow pick without thinking overhead.",
+        brain_note="Strong local Crow worker; still best paired with a frontier Raven planner.",
+        recommended=True,
+    ),
+    CatalogModel(
         id="qwen3:4b",
         label="Qwen 3 4B",
         tier="cpu",
@@ -83,7 +95,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         size_gb=2.6,
         params="4B",
         recommended_role="crow",
-        summary="Fast CPU-friendly model with strong structured output and tool use. Ideal default for Crows without a GPU.",
+        summary="Compact CPU-friendly model with structured output and tool use. Turn off thinking in the Crow role for faster CPU runs.",
         brain_note="Small 4B model: great for Crow triage, not recommended as the main Raven planner.",
         recommended=True,
     ),
