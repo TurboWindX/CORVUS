@@ -42,17 +42,34 @@ cat > /etc/samba/smb.conf <<'CONF'
 [public]
    path = /srv/public
    read only = no
+[ADMIN$]
+   path = /srv/admin
+   read only = no
+[print$]
+   path = /srv/print
+   read only = no
 CONF
-useradd -M -s /usr/sbin/nologin jdoe
+useradd -M -s /bin/bash jdoe
 printf '%s\n' 'P@ss-w0rd-7' 'P@ss-w0rd-7' | smbpasswd -a jdoe >/dev/null
-mkdir -p /srv/scripts /srv/users/admin /srv/sysvol /srv/public
+mkdir -p /srv/scripts /srv/users/admin /srv/sysvol /srv/public/Windows/System32 /srv/public/locked /srv/admin /srv/print
 printf '%s\n' '$user = "CORP\svc_web"' '$pass = "Sm0ke-Pass-2026!"' 'Invoke-Something -Credentials $pass' > /srv/scripts/reset.ps1
 printf '%s\n' '<?xml version="1.0"?>' '<unattend><Password><Value>Xml-Pass-1</Value></Password></unattend>' > /srv/sysvol/unattend.xml
 printf '%s\n' 'connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"' > /srv/scripts/web.config
 head -c 300 /dev/urandom > /srv/users/admin/vault.kdbx
 printf '%s\n' '[connection]' 'password = Vnc-Pass-3' > /srv/users/admin/vnc.ini
 printf '%s\n' 'a readme with nothing in it' > /srv/public/readme.txt
+# The edge files lab/snaffle/EXPECTED.md names (added with CORVUS's own classifier):
+printf '%s\r\n' '$password = "Crlf-Pass-5"' '$path = "C:\temp"' > /srv/scripts/crlf.ps1     # CR LF and a backslash in the text
+: > /srv/public/empty.kdbx                                                              # 0 bytes: no line at all
+head -c 10485761 /dev/zero > /srv/public/big.vmdk                                       # one byte over the 10 MB limit
+printf '\xff\xfe' > /srv/users/admin/utf16.ps1                                          # UTF-16, with its mark
+printf '%s' '$password = "U16-Pass-6"' | iconv -f UTF-8 -t UTF-16LE >> /srv/users/admin/utf16.ps1
+printf 'k' > /srv/public/Windows/System32/x.kdbx                                       # under a discarded path
+printf 'k' > /srv/admin/admin.kdbx                                                      # the ADMIN$ share: Black by name
+printf 'k' > /srv/print/driver.kdbx                                                     # print$: discarded
+printf 'k' > /srv/public/locked/locked.kdbx                                             # a directory jdoe cannot list
 chown -R jdoe:root /srv
+chown -R root:root /srv/public/locked && chmod 700 /srv/public/locked
 pkill -x smbd 2>/dev/null || true
 sleep 1
 smbd -D --debuglevel=1

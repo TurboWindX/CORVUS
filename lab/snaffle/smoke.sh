@@ -1,4 +1,9 @@
 #!/bin/sh
+# NOTE (2026-12-12): the snaffle plan no longer runs pysnaffler; it runs CORVUS's own share
+# classifier (core/src/turboharness/shareclass.py). The proof of that one, side by side with this
+# tool on the same server, is lab/snaffle/side_by_side.sh; what the server should give is
+# lab/snaffle/EXPECTED.md. This script stays as it was written, for the tool it was written for.
+#
 # pysnaffler against a real share server, inside the runner image, with the exact command line the
 # harness builds. It checks what tools/snaffle.py assumes: the connection URL logs in, the result
 # file lands where -o says and is named as the parser expects, and its lines read as it reads them

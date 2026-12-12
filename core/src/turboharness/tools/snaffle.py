@@ -8,13 +8,14 @@ a login can read on one or more hosts and runs Snaffler's own rule set on what i
 names and paths, and the CONTENT of the files that match -- and triages every hit Black, Red,
 Yellow, Green or Gray. It is the tool for "there are forty file servers: where do I start".
 
-It is done with pysnaffler (skelsec/pysnaffler), one process for all the hosts:
-    pysnaffler --no-progress -w 16 --dl-total 4 --dl-per-machine 2 --maxfile 10485760 \
+It is done with CORVUS's own share classifier (turboharness/shareclass.py, on impacket's python),
+one process for all the hosts; it applies Snaffler's default rule set, vendored with its licence:
+    shareclass.py --no-progress -w 16 --dl-total 4 --dl-per-machine 2 --maxfile 10485760 \
         --chars-before-match 160 --chars-after-match 160 -e -b <workspace>/dl -o <workspace>/out \
         'smb2+ntlm-password://DOMAIN\\user:********@<first host>' <host> [<host> ...]
 It writes one tab-separated file per run under -o (and one for errors, with -e); nothing goes to
-the runner's memory but that. A file it downloads to look inside is deleted again at once unless
--k is given: it is not given, and the whole workspace is shredded when the job ends.
+the runner's memory but that. A file it reads to look inside is held in the process's memory only:
+nothing is ever written into -b, and the whole workspace is shredded when the job ends.
 
 HYGIENE, in two parts, as the depot's file items are the secret side:
   * The hit's METADATA -- host, share, path, triage, rule, size, when it was last written -- is
@@ -23,12 +24,13 @@ HYGIENE, in two parts, as the depot's file items are the secret side:
     it) is the client's data. It goes to the depot, sealed, as a `file` item, and nowhere else.
 
 The login rides the command line as every tool's does (masked in what is recorded), inside the
-connection URL, percent-encoded as aiosmb's parser decodes it (asyauth 0.0.26: every URL part goes
-through urllib.parse.unquote). It is starred out of the tool's own error lines.
+connection URL, percent-encoded whole (the classifier decodes it with urllib.parse.unquote). It is
+starred out of the tool's own error lines.
 
-INTERFACE, read from the source of the version pinned in core/Dockerfile (commit 0570358, v0.0.4,
-2026-01-06) and from aiosmb 0.4.14, asyauth 0.0.26 and asysocks 0.2.19:
-  * `pysnaffler [options] <url> [<target> ...]`; a target is an address or a name. The URL's own
+INTERFACE: the command line and the lines are the ones pySnaffler had, which this module was first
+written against, kept so that nothing here or in the plan changes (shareclass.py's own docstring
+is the authority for what it does):
+  * `shareclass.py [options] <url> [<target> ...]`; a target is an address or a name. The URL's own
     host is not used for the targets: each is a positional.
   * `smb2+ntlm-password://DOMAIN\\user:password@host`, `smb2+ntlm-nt://DOMAIN\\user:<nt hash>@host`;
     with no domain (`user:password@host`) the login is a local one.
@@ -44,13 +46,15 @@ INTERFACE, read from the source of the version pinned in core/Dockerfile (commit
     unless they are given.
   * `--maxfile` bounds what is downloaded (10 MB by default); a larger file is reported with
     "Skipped due to file size constraints" as its text.
-  * Kerberos: the URL schemes for it (`smb2+kerberos+...`, with `?dc=`) exist in asyauth, but were
-    not tried here. This tool logs in with NTLM (a password or an NT hash) and refuses anything
-    else, rather than pass a login it has not seen work.
-VERIFIED in the runner image (pysnaffler 0.0.4 at the pinned commit, aiosmb 0.4.14, 2026-12-11)
-against a Samba file server, by lab/snaffle/smoke.sh. Two lines the tool really wrote are the
-fixtures REAL_LINES in tests/test_snaffle.py; they are what corrected the column order above,
-which had been read wrong from the source. Also seen there:
+  * Kerberos is not offered: this tool logs in with NTLM (a password or an NT hash) and refuses
+    anything else, rather than pass a login it has not seen work.
+VERIFIED, both tools, in the runner image against the same Samba file server, side by side
+(lab/snaffle/side_by_side.sh, compare.py, golden.tsv): six lines, the same from both, the text
+around each match included. Two lines are CORVUS's alone, and both are the rule set's doing: it
+reads Snaffler's rule files at commit 50ed783, and the embedded copy the other tool carries is an
+older Snaffler (lab/snaffle/compare.py names them). The two lines pySnaffler really wrote on
+2026-12-11 are still the fixtures REAL_LINES in tests/test_snaffle.py, reproduced by CORVUS's tool
+field for field (tests/test_shareclass.py). Also seen there:
   * the enumeration of a host's shares (NetShareEnum over the srvsvc pipe) was refused by every
     lab server at hand: impacket's smbserver.py has no such pipe; a bare smbd from the
     distribution does not serve it either (bookworm 4.17 and trixy 4.23: the RPC workers it
@@ -80,9 +84,9 @@ from ..policy.scope import ActionClass
 
 ACTION_CLASS = ActionClass.auth_traverse  # an authenticated read: nothing is changed, nothing is kept
 
-TOOL = "pysnaffler"
-VENV_PY = "/opt/pysnaffler/bin/python"
-VENV_BIN = "/opt/pysnaffler/bin"
+TOOL = "shareclass.py"   # CORVUS's own share classifier: turboharness/shareclass.py, the name the depot records
+VENV_PY = "/opt/impacket/bin/python"       # stdlib and impacket, nothing else
+VENV_BIN = "/app/src/turboharness"         # where the runner image keeps the package's source
 
 MAX_HOSTS = 16
 MAX_HITS = 300          # the most hits one plan returns (and stores); the rest is counted
@@ -213,7 +217,7 @@ class SnaffleRequest(BaseModel):
 
 
 def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False) -> list[str]:
-    """pysnaffler's command line for the hosts. Results and errors go under `out_dir`, inside the
+    """The share classifier's command line for the hosts. Results and errors go under `out_dir`, inside the
     job's workspace; the files it downloads to look at go to the workspace too and die with it."""
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
@@ -242,7 +246,7 @@ def render_command(req: SnaffleRequest) -> str:
     return " ".join(build_argv(req, out_dir="<workspace>/out", base="<workspace>/dl", mask=True))
 
 
-# -- reading what pysnaffler wrote -------------------------------------------------------------------------
+# -- reading what the classifier wrote -------------------------------------------------------------------------------------------------------------------------------
 
 
 def parse_line(line: str) -> dict | None:

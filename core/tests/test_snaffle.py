@@ -29,7 +29,7 @@ from test_api import PASSPHRASE, call, client, mcp_session, sign_in
 from test_mission import settle
 
 HOSTS = ["10.213.77.10", "10.213.77.11"]
-PY_, TOOL = "/opt/pysnaffler/bin/python", "/opt/pysnaffler/bin/pysnaffler"
+PY_, TOOL = "/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py"   # CORVUS's own classifier, on impacket's python
 B = chr(92)  # a backslash, spelled once
 STAMP = "2026-01-06T11:42:59.123456"
 WHEN = "2025-01-01T00:00:00"
@@ -220,7 +220,7 @@ def _runner(settings, monkeypatch, answer):
     monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
 
     async def gate():
-        return {"locked": True, "interface": "eth1", "problem": "", "generation": 1}
+        return {"locked": True, "selected": "10.213.77.0/24", "interface": "eth1", "problem": "", "generation": 1}
 
     async def table():
         return [{"dst": "10.213.77.0/24", "dev": "eth1"}]
@@ -346,7 +346,7 @@ def test_the_plan_keeps_the_hits_metadata_and_seals_the_text_in_the_depot(settin
     assert len(stored) == 4
     (script,) = [i for i in stored if i.label.endswith("reset.ps1") and i.found_on == ["10.213.77.10"]]
     assert script.kind.value == "file" and "triage:red" in script.tags and script.meta["triage"] == "Red"
-    assert script.sources[-1].tool == "pysnaffler" and script.sources[-1].origin == f"snaffle:{done['id']}"
+    assert script.sources[-1].tool == "shareclass.py" and script.sources[-1].origin == f"snaffle:{done['id']}"
     assert red["loot_id"] == script.id
     assert c.harness.loot.reveal([script.id], "t")[0]["value"] == '$pass = "Sn@ffled-Pass-99"'
     # the login and the share's text are nowhere but the depot

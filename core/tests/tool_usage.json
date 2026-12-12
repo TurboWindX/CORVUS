@@ -2411,6 +2411,28 @@
    ],
    "ok": true
   },
+  "shareclass.py": {
+   "flags": [
+    "--base-path",
+    "--chars-after-match",
+    "--chars-before-match",
+    "--dl-per-machine",
+    "--dl-total",
+    "--errors",
+    "--help",
+    "--maxfile",
+    "--no-progress",
+    "--out-file",
+    "--shares",
+    "--worker-count",
+    "-b",
+    "-e",
+    "-h",
+    "-o",
+    "-w"
+   ],
+   "ok": true
+  },
   "smbclient.py": {
    "flags": [
     "--help",

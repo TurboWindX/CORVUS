@@ -1,0 +1,15 @@
+# The share classifier on the lab's share server (lab/snaffle/samba.sh): every line it and the tool
+# it replaces wrote, as (triage, rule, kind, path) and the text around the match. Made by
+# lab/snaffle/side_by_side.sh on 2026-12-11; the path holds the server's address of that run.
+# The last column says who wrote the line. "CORVUS only" lines are the two known differences: the old
+# tool's embedded rule set is an older Snaffler than the rule files CORVUS reads (compare.py says why).
+# Anything else on a future run is a regression, and compare.py fails on it.
+# triage	rule	kind	path	text around the match	written by
+Black	KeepDollarShares	[Share]	\\172.30.0.2\ADMIN$		both
+Black	KeepPassMgrsByExtension	[File]	\\172.30.0.2\ADMIN$\admin.kdbx		both
+Red	KeepVMDisksByExtension	[File]	\\172.30.0.2\public\big.vmdk	Skipped due to file size constraints	CORVUS only: a rule Snaffler added since the old tool's rule set was frozen
+Red	KeepCmdCredentials	[File]	\\172.30.0.2\scripts\crlf.ps1	$password = "Crlf-Pass-5"\\r\n$path = "C:\\temp"\\r\n	both
+Red	KeepPassOrKeyInCode	[File]	\\172.30.0.2\scripts\crlf.ps1	$password = "Crlf-Pass-5"\\r\n$path = "C:\\temp"\\r\n	both
+Yellow	KeepDbConnStringPw	[File]	\\172.30.0.2\scripts\web.config	connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"\n	both
+Red	KeepPassOrKeyInCode	[File]	\\172.30.0.2\SYSVOL\unattend.xml	<?xml version="1.0"?>\n<unattend><Password><Value>Xml-Pass-1</Value></Password></unattend>\n	CORVUS only: Snaffler gave this rule a pattern for a password inside an XML element since then; the embedded copy does not have it
+Black	KeepPassMgrsByExtension	[File]	\\172.30.0.2\Users\admin\vault.kdbx		both

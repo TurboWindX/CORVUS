@@ -119,8 +119,12 @@ def main() -> int:
                        # Responder: optparse answers --help and exits before it reads its configuration
                        # or touches its directory, so asking it here writes nothing under /opt/responder
                        ("Responder.py", ["/opt/responder-venv/bin/python", "/opt/responder/Responder.py", "--help"]),
-                       # pysnaffler, in its own venv: argparse prints the help and exits 0
-                       ("pysnaffler", ["/opt/pysnaffler/bin/pysnaffler", "--help"])):
+                       # pysnaffler, in its own venv: argparse prints the help and exits 0 (it is still
+                       # in the image for one commit, as the fallback; no plan runs it)
+                       ("pysnaffler", ["/opt/pysnaffler/bin/pysnaffler", "--help"]),
+                       # CORVUS's own share classifier, what the snaffle plan runs: argparse, impacket's
+                       # python, the package's source where the runner stage keeps it
+                       ("shareclass.py", ["/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py", "--help"])):
         # hashcat ends its --help with the status -1, like everything it does; the help is on the
         # standard output either way.
         code, text = run(argv)

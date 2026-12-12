@@ -1,0 +1,322 @@
+"""CORVUS's own share classifier (turboharness/shareclass.py): Snaffler's rules read as data, the
+decisions they give, and the lines the plan reads.
+
+Nothing here talks to a server: the walk runs on a tree held in memory, behind the three calls a
+real host answers (list shares, list a directory, read a file). What is held down:
+  * the rule set is Snaffler's at the commit named in core/src/turboharness/rules/snaffler/NOTICE.md,
+    all of it compiling, 85 of its 88 rules applied and the three others named;
+  * the lines are the ones the plan parses: the two REAL_LINES in tests/test_snaffle.py, which the
+    tool this one replaces really wrote, are reproduced field for field;
+  * the six files of lab/snaffle/samba.sh give the table in lab/snaffle/EXPECTED.md (one more hit
+    than the old tool printed: its embedded rule set predates two of Snaffler's rules);
+  * size, discard, relay, reparse points, unreadable directories and locked files behave as the
+    module says.
+"""
+
+from __future__ import annotations
+
+import datetime
+import queue
+import threading
+import tomllib
+
+import pytest
+
+from turboharness import shareclass as sc
+from turboharness.tools import snaffle
+
+from test_snaffle import REAL_LINES
+
+HOST = "172.31.0.2"
+POST_MATCH = {"DiscardPostMatchByName", "DiscardPostMatchByPath"}   # PostMatch: not applied
+NOT_APPLIED = POST_MATCH | {"RelayCertByExtension"}                 # and the certificate check
+
+
+def unc(path: str) -> str:
+    return "\\\\" + HOST + "\\" + path
+
+
+class FakeHost:
+    """A host in memory: its shares, what each directory holds, what each file says. A file entry
+    made without a size is given the size of its content, as a real listing would report it."""
+
+    def __init__(self, shares: list[str], dirs: dict[str, list[sc.Entry]], files: dict[str, bytes], *,
+                 unreadable: set[str] = frozenset(), locked: set[str] = frozenset(),
+                 no_share_list: bool = False) -> None:
+        self.shares, self.dirs, self.files = shares, dirs, files
+        self.unreadable, self.locked, self.no_share_list = set(unreadable), set(locked), no_share_list
+        self.read_calls: list[tuple[str, str]] = []
+
+    def list_shares(self) -> list[str]:
+        if self.no_share_list:
+            raise PermissionError("STATUS_ACCESS_DENIED")
+        return list(self.shares)
+
+    def list_dir(self, share: str, path: str) -> list[sc.Entry]:
+        where = share + "\\" + path if path else share
+        if where in self.unreadable:
+            raise PermissionError("STATUS_ACCESS_DENIED")
+        entries = []
+        for entry in self.dirs.get(where, []):
+            data = self.files.get(where + "\\" + entry.name)
+            if not entry.is_dir and entry.size == 0 and data:
+                entry.size = len(data)
+            entries.append(entry)
+        return entries
+
+    def read(self, share: str, path: str, limit: int) -> bytes:
+        self.read_calls.append((share, path))
+        if share + "\\" + path in self.locked:
+            raise OSError("STATUS_SHARING_VIOLATION")
+        data = self.files[share + "\\" + path]
+        return data if len(data) <= limit else None
+
+
+def run(host: FakeHost, rules: sc.RuleSet | None = None, **options) -> tuple[list[str], list[str], sc.Stats]:
+    out: queue.Queue = queue.Queue()
+    stats = sc.Stats()
+    sc.classify_host(host, HOST, rules or sc.RuleSet.load(), sc.Options(**options), out, threading.Semaphore(2), stats)
+    hits, errors = [], []
+    while not out.empty():
+        kind, text = out.get()
+        (hits if kind == "hit" else errors).append(text)
+    return hits, errors, stats
+
+
+def tripped(hits: list[str]) -> list[tuple[str, str, str, str]]:
+    """(triage, rule, kind, UNC path) of every line; the time, the size and the text are left out."""
+    return [(p[2], p[3], p[1], p[8]) for p in (hit.split("\t") for hit in hits)]
+
+
+def stamp(iso: str) -> int:
+    """A timestamp as SMB's last-write time: 100 ns since 1601."""
+    return (datetime.datetime.fromisoformat(iso) - sc.FILETIME_EPOCH) // datetime.timedelta(microseconds=1) * 10
+
+
+# -- the rule set ------------------------------------------------------------------------------
+
+def test_the_rule_set_is_snafflers_at_one_commit_and_all_of_it_compiles():
+    files = sorted(sc.RULES_DIR.rglob("*.toml"))
+    names = set()
+    for path in files:
+        with open(path, "rb") as handle:
+            for row in tomllib.load(handle).get("ClassifierRules", []):
+                names.add(row["RuleName"])
+    rules = sc.RuleSet.load()
+    assert len(files) == 86 and len(names) == 88 and len(rules.all) == 85
+    assert names - set(rules.all) == NOT_APPLIED
+    assert (len(rules.shares), len(rules.dirs), len(rules.files)) == (3, 2, 59)
+    assert sum(1 for r in rules.all.values() if r.scope == "ContentsEnumeration") == 21
+    assert (sc.RULES_DIR.parent / "LICENSE").is_file() and (sc.RULES_DIR.parent / "NOTICE.md").is_file()
+    with pytest.raises(FileNotFoundError):            # no rule directory is an error, not an empty set
+        sc.RuleSet.load(sc.RULES_DIR / "no-such-folder")
+
+
+def test_every_list_type_is_a_regular_expression_with_only_the_anchors_added():
+    wrap = sc.anchors
+    assert wrap("Exact")(".ps1") == "^.ps1$" and wrap("EndsWith")("x") == "x$"
+    assert wrap("StartsWith")("x") == "^x" and wrap("Regex")("a.b") == "a.b" and wrap("Contains")("a.b") == "a.b"
+    # the entries are written as expressions: escaping them would miss every extension
+    rule = sc.Rule({"RuleName": "t", "EnumerationScope": "FileEnumeration", "MatchAction": "Snaffle",
+                    "MatchLocation": "FileExtension", "WordListType": "Exact", "WordList": [r"\.ps1"], "Triage": "Green"})
+    assert rule.matches(".ps1") and rule.matches(".PS1") and not rule.matches("ps1") and not rule.matches(".ps1x")
+    rules = sc.RuleSet.load()
+    assert rules.decide_file("x.ps1", unc("s\\x.ps1")) and not rules.decide_file("x.psl", unc("s\\x.psl"))
+    assert rules.decide_share("print$")[0] is False and rules.decide_share("IPC$")[0] is False
+    assert rules.decide_share("C$")[0] and [r.name for r in rules.decide_share("C$")[1]] == ["KeepDollarShares"]
+    assert rules.decide_share("scripts") == (True, [])
+    assert rules.all["KeepDbConnStringPw"].scope == "ContentsEnumeration"
+
+
+# -- the lines --------------------------------------------------------------------------------
+
+def test_the_two_lines_the_old_tool_really_wrote_are_reproduced_field_for_field():
+    rules = sc.RuleSet.load()
+    for real in REAL_LINES:
+        p = real.rstrip("\r\n").split("\t")
+        # the text around the match as the file held it: the written-out forms put back
+        held = p[9].replace("\\\\", "\x00").replace("\\r", "\r").replace("\\n", "\n").replace("\\t", "\t").replace("\x00", "\\")
+        mine = sc.line(p[0], "File", rules.all[p[3]], p[8], int(p[5]), p[7], held)
+        assert mine == real.rstrip("\r\n"), p[3]
+        assert snaffle.parse_line(mine + "\r\n") == snaffle.parse_line(real)    # the plan reads the same
+
+
+def test_the_human_size_the_timestamp_and_the_written_out_text():
+    assert [sc.human(n) for n in (63, 300, 1024, 1536, 5 * 1024 ** 2, 3 * 1024 ** 3, 0)] == [
+        "63.0B", "300.0B", "1.0KiB", "1.5KiB", "5.0MiB", "3.0GiB", "0.0B"]
+    assert sc.filetime(0) == "1601-01-01T00:00:00"
+    assert sc.filetime(stamp("2026-12-11T18:09:30.126642")) == "2026-12-11T18:09:30.126642"
+    cr, bs, tab, lf = chr(13), chr(92), chr(9), chr(10)
+    # a carriage return is written out first and then doubled with every other backslash:
+    # the order the lines were written in before this tool (seen on a real share), kept so
+    # that the plan reads them the same
+    assert sc.escape("a" + bs + "b" + cr + lf + tab + "c") == "a" + bs * 2 + "b" + bs * 2 + "r" + bs + "n" + bs + "t" + "c"
+    assert sc.escape("$p" + bs + "t" + cr) == "$p" + bs * 2 + "t" + bs * 2 + "r"
+    assert sc.error_line(HOST, "x\ty\nz") == "ERROR\t%s\tx y z" % HOST
+    rule = sc.Rule({"WordListType": "Regex", "WordList": [r"pass\w*"], "Triage": "Red"})
+    assert rule.context("the pass is here", 3, 3) == "he pass is"      # the match, three around it
+    assert rule.context("the pass is here", 0, 0) == "pass" and rule.context("nothing", 3, 3) == ""
+    assert rule.context("pass and password", 0, 0) == "pass\r\npassword"   # every match, joined with CRLF
+    share = sc.line("T", "Share", sc.Rule({"RuleName": "r", "Triage": "Black"}), unc("C$"))
+    assert share == "T\t[Share]\tBlack\tr\tR\t0\t\t\t" + unc("C$") + "\t"
+
+
+# -- the lab table ----------------------------------------------------------------------------
+
+LAB = {
+    "scripts\\reset.ps1": b'$user = "CORP\\svc_web"\n$pass = "Sm0ke-Pass-2026!"\nInvoke-Something -Credentials $pass\n',
+    "scripts\\web.config": b'connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"\n',
+    "SYSVOL\\unattend.xml": b'<?xml version="1.0"?>\n<unattend><Password><Value>Xml-Pass-1</Value></Password></unattend>\n',
+    "Users\\admin\\vault.kdbx": b"\x11" * 300,
+    "Users\\admin\\vnc.ini": b"[connection]\npassword = Vnc-Pass-3\n",
+    "public\\readme.txt": b"a readme with nothing in it\n",
+}
+
+
+def lab_host() -> FakeHost:
+    dirs = {"scripts": [sc.Entry("reset.ps1", False), sc.Entry("web.config", False)],
+            "SYSVOL": [sc.Entry("unattend.xml", False)],
+            "Users": [sc.Entry("admin", True)],
+            "Users\\admin": [sc.Entry("vault.kdbx", False), sc.Entry("vnc.ini", False)],
+            "public": [sc.Entry("readme.txt", False)]}
+    return FakeHost(["scripts", "SYSVOL", "Users", "public"], dirs, dict(LAB))
+
+
+def test_the_lab_files_give_the_table_in_expected_md():
+    host = lab_host()
+    hits, errors, stats = run(host)
+    assert errors == []
+    assert tripped(hits) == [
+        ("Yellow", "KeepDbConnStringPw", "[File]", unc("scripts\\web.config")),
+        ("Red", "KeepPassOrKeyInCode", "[File]", unc("SYSVOL\\unattend.xml")),
+        ("Black", "KeepPassMgrsByExtension", "[File]", unc("Users\\admin\\vault.kdbx"))]
+    # every one is read, because a rule relayed its name or extension to content rules -- the script
+    # too, whose "$pass" line matches nothing (the rule set wants "password"), and the readme,
+    # whose .txt is relayed. What they hold is what decides whether a line is written.
+    assert sorted(host.read_calls) == sorted((k.split("\\", 1)[0], k.split("\\", 1)[1]) for k in LAB)
+    assert stats.files == 6 and stats.skipped == 0 and stats.size == sum(len(v) for v in LAB.values())
+    # a content line carries what was matched (with no characters asked for, the match alone); a
+    # line about a name or an extension carries none
+    config, keystore = hits[0].split("\t"), hits[2].split("\t")
+    assert config[4] == "R" and config[5] == "63" and config[6] == "63.0B" and config[7] == "1601-01-01T00:00:00"
+    assert config[9] == 'connectionString="Server=dc01;User Id=sa;Passw' and keystore[9] == ""
+    assert re_full(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}", config[0]) and config[8] == unc("scripts\\web.config")
+    # ... and what a line carries is what the plan keeps
+    kept = snaffle.collect(hits, hosts={HOST}, min_triage="yellow", max_hits=300)
+    assert [(h["triage"], h["rule"], h["path"]) for h in kept["hits"]] == [
+        ("Yellow", "KeepDbConnStringPw", "web.config"), ("Red", "KeepPassOrKeyInCode", "unattend.xml"),
+        ("Black", "KeepPassMgrsByExtension", "admin\\vault.kdbx")]     # the path, from the share down
+    assert kept["counts"] == {"Black": 1, "Red": 1, "Yellow": 1, "Green": 0, "Gray": 0}
+    assert "manual_pull" in kept["records"][2]["tags"] and "Passw" in kept["records"][0]["value"]
+    # with context asked for (as the plan asks), the file's line feed after the match is written out
+    hits, _, _ = run(lab_host(), before=160, after=160)
+    assert hits[0].split("\t")[9] == 'connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"\\n'
+
+
+def re_full(pattern: str, text: str) -> bool:
+    import re
+    return bool(re.fullmatch(pattern, text))
+
+
+# -- sizes, discard, relay, and what goes wrong ------------------------------------------------
+
+def test_a_file_too_large_to_read_is_still_a_hit_and_says_so_and_an_empty_one_is_nothing():
+    host = FakeHost(["Users"], {"Users": [sc.Entry("v.vmdk", False, 10 * 1024 ** 2 + 1), sc.Entry("empty.kdbx", False, 0)]},
+                    {"Users\\v.vmdk": b"\x00" * 4096, "Users\\empty.kdbx": b""})
+    hits, errors, stats = run(host)
+    assert tripped(hits) == [("Red", "KeepVMDisksByExtension", "[File]", unc("Users\\v.vmdk"))]
+    assert hits[0].split("\t")[9] == sc.SIZE_SKIPPED and hits[0].split("\t")[5] == str(10 * 1024 ** 2 + 1)
+    assert host.read_calls == [] and errors == []
+    assert stats.said() == "Total files downloaded: 0 Totaling 0.0B Skipped 1 files because of size constraints"
+    # a smaller limit: one line per rule the file matched, nothing read
+    hits, _, stats = run(lab_host(), maxfile=80)      # 88, 90 and 300 bytes no longer fit
+    said = sorted((t[1], t[3].rsplit("\\", 1)[-1]) for t in tripped(hits))
+    assert ("KeepPassMgrsByExtension", "vault.kdbx") in said and ("RelayUnattendXml", "unattend.xml") in said
+    assert ("RelayPsByExtension", "reset.ps1") in said and not ("KeepPassOrKeyInCode", "unattend.xml") in said
+    # the three that still fit are read as usual: a content line for the one that holds something
+    assert not any(name.endswith(("web.config", "vnc.ini", "readme.txt")) for _, name in said if name != "web.config")
+    assert ("KeepDbConnStringPw", "web.config") in said
+    assert all(h.split("\t")[9] == sc.SIZE_SKIPPED for h in hits if h.split("\t")[8].rsplit("\\", 1)[-1] != "web.config")
+    assert stats.skipped == 3
+    assert stats.files == 3            # the three the limit still allowed were read
+
+
+def test_a_discarded_path_is_not_walked_and_a_discarded_extension_drops_the_file():
+    host = FakeHost(["public"], {"public": [sc.Entry("Windows", True), sc.Entry("x.bmp", False), sc.Entry("Data", True)],
+                                 "public\\Windows\\System32": [sc.Entry("a.kdbx", False)],
+                                 "public\\Data": [sc.Entry("b.kdbx", False)]},
+                    {"public\\x.bmp": b"BM", "public\\Windows\\System32\\a.kdbx": b"k", "public\\Data\\b.kdbx": b"k"})
+    hits, errors, _ = run(host)
+    # system32 is discarded wherever it sits; a .bmp is dropped though no other rule names it
+    assert tripped(hits) == [("Black", "KeepPassMgrsByExtension", "[File]", unc("public\\Data\\b.kdbx"))]
+    assert errors == [] and ("public", "x.bmp") not in host.read_calls
+    assert sc.RuleSet.load().decide_file("x.bmp", unc("p\\x.bmp")) is None
+
+
+def test_shares_the_rules_discard_are_skipped_and_dollar_shares_are_reported():
+    host = FakeHost(["IPC$", "print$", "ADMIN$", "C$", "SCCMContentLib$", "public"], {"public": []}, {})
+    hits, _, _ = run(host)
+    assert tripped(hits) == [("Black", "KeepDollarShares", "[Share]", unc("ADMIN$")), ("Black", "KeepDollarShares", "[Share]", unc("C$")),
+                             ("Yellow", "KeepSCCMShares", "[Share]", unc("SCCMContentLib$"))]
+    # a host that will not say what it shares: one error line, and nothing crashes
+    host.no_share_list = True
+    assert run(host)[0] == [] and run(host)[1] == ["ERROR\t%s\tcould not list the shares: STATUS_ACCESS_DENIED" % HOST]
+    assert run(host, shares=["public"])[1] == []
+
+
+def test_an_unreadable_directory_and_a_locked_file_are_error_lines_and_the_walk_goes_on():
+    host = FakeHost(["public"], {"public": [sc.Entry("locked.kdbx", False), sc.Entry("users", True), sc.Entry("a.kdbx", False)],
+                                 "public\\users": [sc.Entry("v.vnc.ini", False)]},
+                    {"public\\locked.kdbx": b"k", "public\\users\\v.vnc.ini": b"password = x\n", "public\\a.kdbx": b"k"},
+                    unreadable={"public\\users"}, locked={"public\\locked.kdbx"})
+    hits, errors, _ = run(host)
+    assert tripped(hits) == [("Black", "KeepPassMgrsByExtension", "[File]", unc("public\\a.kdbx"))]
+    assert sorted(errors) == [
+        "ERROR\t%s\tcould not list %s: STATUS_ACCESS_DENIED" % (HOST, unc("public\\users")),
+        "ERROR\t%s\tcould not read %s: STATUS_SHARING_VIOLATION" % (HOST, unc("public\\locked.kdbx"))]
+
+
+def test_a_reparse_point_directory_is_not_entered():
+    loop = sc.Entry("loop", True, attributes=sc.DIRECTORY | sc.REPARSE_POINT)
+    host = FakeHost(["public"], {"public": [loop, sc.Entry("a.kdbx", False)], "public\\loop": [loop]},
+                    {"public\\a.kdbx": b"k"})
+    hits, errors, _ = run(host)
+    assert tripped(hits) == [("Black", "KeepPassMgrsByExtension", "[File]", unc("public\\a.kdbx"))] and errors == []
+
+
+def test_a_relay_runs_the_named_content_rules_in_their_order_and_a_bak_is_looked_through():
+    rules = sc.RuleSet.load()
+    web = rules.decide_file("web.config", unc("s\\web.config"))
+    assert web and all(r.action == "Relay" for r in web) and "RelayConfigByExtension" in [r.name for r in web]
+    targets = [r.name for r in rules.to_run(web)]
+    assert "KeepDbConnStringPw" in targets and all(rules.all[n].scope == "ContentsEnumeration" for n in targets)
+    assert len(targets) == len(set(targets))
+    assert (rules._extension("notes.txt.bak"), rules._extension("x.bak"), rules._extension("x")) == (".txt", ".bak", "")
+    assert rules.decide_file("notes.txt.bak", unc("s\\notes.txt.bak")) and rules.decide_file("x", unc("s\\x")) is None
+
+
+def test_the_login_url_and_the_command_line_the_plan_passes():
+    got = sc.parse_url(r"smb2+ntlm-password://CORP\jdoe:P%40ss%3Aw%2Fd@10.0.0.5")
+    assert got == {"user": "jdoe", "secret": "P@ss:w/d", "domain": "CORP", "host": "10.0.0.5", "by_hash": False}
+    local = sc.parse_url(r"smb2+ntlm-nt://jdoe:aabb@h")
+    assert local["by_hash"] is True and local["domain"] == "" and local["secret"] == "aabb"
+    for bad in ("smb2+kerberos+password://a:b@h", "smb2+ntlm-password://onlyuser@h", "file:///x"):
+        with pytest.raises(ValueError):
+            sc.parse_url(bad)
+    parsed = sc.build_parser().parse_args([
+        "--no-progress", "-e", "-w", "16", "--dl-total", "4", "--dl-per-machine", "2", "--maxfile", "10485760",
+        "--chars-before-match", "160", "--chars-after-match", "160", "-b", "/ws/dl", "-o", "/ws/out",
+        r"smb2+ntlm-password://a:b@h", "10.0.0.9", "10.0.0.9"])
+    assert parsed.targets == ["10.0.0.9", "10.0.0.9"] and parsed.errors and parsed.chars_after_match == 160
+    assert parsed.maxfile == 10485760 and parsed.out_file == "/ws/out"
+
+
+def test_utf16_text_is_not_matched_and_a_file_that_grew_is_a_skip():
+    # a UTF-16 file's letters are spaced with NULs: no ASCII rule matches it. (Snaffler itself
+    # decodes such a file first; this version does not, and the module says so.)
+    host = FakeHost(["s"], {"s": [sc.Entry("a.ps1", False, 60)]}, {"s\\a.ps1": '$password = "Zaq12wsX"\n'.encode("utf-16-le")})
+    assert run(host)[0] == []
+    grow = FakeHost(["s"], {"s": [sc.Entry("a.ps1", False, 10)]}, {"s\\a.ps1": b"x" * 50})
+    grow.read = lambda share, path, limit: None            # it grew between the listing and the read
+    hits, _, stats = run(grow)
+    assert stats.skipped == 1 and hits and all(sc.SIZE_SKIPPED in hit for hit in hits)

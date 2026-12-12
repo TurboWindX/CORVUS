@@ -302,6 +302,10 @@ RUN mkdir -p /tmp/ligolo-extract \
 # modules and print its help from another directory: nothing is run against anything.
 # The upstream repository carries no licence file: see the credits in the README before this is
 # distributed with the image.
+# NO PLAN RUNS IT ANY MORE: the snaffle plan runs CORVUS's own share classifier (the check at the
+# end of the runner stage). It stays for one commit as the fallback and as the other half of the
+# side-by-side comparison in lab/snaffle/ (known_shares.py and side_by_side.sh), and should go
+# with the one after it, together with the six pins above.
 RUN python3 -m venv /opt/pysnaffler \
     && /opt/pysnaffler/bin/pip install --no-cache-dir aiosmb==0.4.14 anfs==0.1.0 asyauth==0.0.26 asysocks==0.2.19 minikerberos==0.4.13 winacl==0.1.9 toml==0.10.2
 ADD --checksum=sha256:5a8d86ed603ebef7eb3ae7fdbacee84ea694a37a9424fdeccf47e0601ecf125f \
@@ -324,6 +328,17 @@ FROM tools AS runner
 COPY core/pyproject.toml ./
 COPY core/src ./src
 RUN pip install --no-cache-dir .
+# CORVUS's own share classifier (core/src/turboharness/shareclass.py) is what the snaffle plan runs
+# (tools/snaffle.py names /opt/impacket/bin/python and this copy of the package's source): the
+# standard library and impacket, reading Snaffler's default rule set from the package
+# (core/src/turboharness/rules/snaffler: GPL-3.0 data, with its licence and a NOTICE). The
+# build-time checks load the rule set through the installed package, on each of the two pythons
+# it runs under, and print the help from another directory: nothing is run against anything.
+RUN cd /tmp \
+    && python -c "from turboharness.shareclass import RuleSet; print(len(RuleSet.load().all))" | grep -qx 85 \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help >/dev/null \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py smb2+kerberos+password://a:b@h 2>&1 \
+       | grep -q "NTLM only"
 # The mount point of the pivot-ssh control volume, owned by the uid that service runs as: a new
 # named volume takes the ownership of the directory the image has there (the service cannot make
 # the socket in a directory root owns, and it holds no capability to take one).

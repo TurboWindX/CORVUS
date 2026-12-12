@@ -2,6 +2,10 @@
 
     /opt/pysnaffler/bin/python /repo/lab/snaffle/known_shares.py TARGET USER PASSWORD OUT.tsv SHARE...
 
+Since 2026-12-12 no plan runs pysnaffler: it stays in the image for one commit, and this is the
+old half of lab/snaffle/side_by_side.sh, which compares it with CORVUS's own share classifier.
+It goes when that does.
+
 The one thing a lab server may not give is the enumeration of a host's shares (NetShareEnum over
 the srvsvc pipe: impacket's smbserver.py has no such pipe, and a bare smbd from the distribution
 does not start the service either). Everything past that point -- the rule set, the downloads,

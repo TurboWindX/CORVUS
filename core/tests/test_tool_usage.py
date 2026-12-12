@@ -66,7 +66,7 @@ USES = {
     "cracker": ["hashcat"],
     "resolver": ["nmap"],
     "fileread": ["smbclient.py"],
-    "snaffle": ["pysnaffler"],
+    "snaffle": ["shareclass.py"],
     "sharphound": ["bloodhound-ce-python"],
     # nmap's option summary; the network scan
     "nmap": ["nmap"],
