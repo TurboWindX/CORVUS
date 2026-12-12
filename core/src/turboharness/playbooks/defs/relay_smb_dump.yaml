@@ -17,11 +17,12 @@ tradecraft:
   prerequisites:
     - "The relay target (the host to dump): its address, in scope. It is the gated target of `relay_start`."
     - "A victim whose machine account is an administrator of the relay target: its address, in scope, and a held login (a depot loot id for `credential_id`) to reach it through `relay_coerce`. The listener itself uses no credential of ours."
-    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach."
+    - "A `listener_ip`: an address of the runner itself (network_status lists its interfaces under vantage) that the victim can reach. On a segmented subnet give `pivot_id` (an ACTIVE Perch) and `pivot_listen_addr` -- an address inside that pivot's CIDRs -- instead: the gate puts a ligolo listener_add on the Perch, coercion points there, and it forwards to the runner's listener_ip:445."
     - "The relay target must not require SMB signing. The harness has no check for it; the symptom is a relay that never lands."
     - "Approvals: the listener, then each coercion, are separate intrusive acts. Each waits for the operator unless a mandate covers it (`autonomy_status`)."
   selection:
     - "`scenario` is `smb_dump`; it has no option of its own. Every option of the other scenarios (template, escalate_user, add_computer, shadow_target, command, query) is refused here."
+    - "Behind a Perch, the listener is recorded as a `pivot_listener` change and shown in Left open until `relay_stop` (or the kill switch) takes it off. A listener that cannot be removed stays open there with the exact listener_stop command; the pivot's own stop also ends it with the tunnel."
     - "Use it when nothing is held on the target. Once a login is held there, `secretsdump`, `lsass` and `remote_exec` are the tools for that host: they need no listener and bring back more."
     - "On `relay_coerce`, `method` is Petitpotam, Printerbug, DFSCoerce, ShadowCoerce or MSEven, or `All` to try each. What the victim answered is the coercion's note in `relay_status`; name one method next time."
     - "One session has one relay target. A second host to dump is a second `relay_start`."

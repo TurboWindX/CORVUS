@@ -1187,6 +1187,15 @@ class Gate:
             tunnel.stop()
 
 
+class _PivotListenerBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    listen_addr: str = Field(min_length=1, max_length=64)   # on the jump host, inside the pivot's CIDRs
+    listen_port: int = Field(ge=1, le=65535)
+    to: str = Field(min_length=3, max_length=64)             # attacker-side service: loopback or control net
+    proto: str = Field(default="tcp", pattern=r"^(tcp|udp)$")
+
+
 class _PivotStartBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1287,6 +1296,24 @@ def create_gate_ctl_app(gate: Gate) -> FastAPI:
     @ctl.delete("/pivots/{pivot_id}")
     async def stop_pivot(pivot_id: str) -> dict:
         return await asyncio.to_thread(gate.stop_pivot, pivot_id)
+
+    @ctl.post("/pivots/{pivot_id}/listeners")
+    async def add_listener(pivot_id: str, body: _PivotListenerBody) -> dict:
+        try:
+            return await asyncio.to_thread(
+                gate.pivots.add_listener, pivot_id, listen_addr=body.listen_addr,
+                listen_port=body.listen_port, to=body.to, proto=body.proto,
+                control_net=gate.control_net,
+            )
+        except PivotGateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @ctl.delete("/pivots/{pivot_id}/listeners/{listener_id}")
+    async def remove_listener(pivot_id: str, listener_id: int) -> dict:
+        try:
+            return await asyncio.to_thread(gate.pivots.remove_listener, pivot_id, listener_id)
+        except PivotGateError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @ctl.post("/pivots/stop-all")
     async def stop_all() -> dict:

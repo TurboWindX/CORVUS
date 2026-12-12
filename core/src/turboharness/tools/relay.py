@@ -178,6 +178,12 @@ class RelayStartSpec(BaseModel):
     shadow_target: str | None = None     # ldap_shadowcred: account to add the key credential to
     command: str | None = None           # smb_exec: command to run on the target
     query: str | None = None             # mssql_query: SQL to run
+    # A relay behind a Perch: the active pivot to make a listener_add on, the address ON THE JUMP
+    # HOST victims are coerced toward, and that listener's port. listener_ip stays the runner-side
+    # address the pivot forwards to.
+    pivot_id: str = ""
+    pivot_listen_addr: str = ""
+    pivot_listen_port: int = 445
     # krbrelayx (unconstrained-delegation TGT capture): the account trusted for delegation whose
     # Kerberos keys we hold, the salt for a password login (case-sensitive), and how long the
     # listener may stay up before the runner stops it. relay_target is the DC's address (-dc-ip).
@@ -249,6 +255,32 @@ class RelayStartSpec(BaseModel):
             raise ValueError("salt: the account's Kerberos salt, no control characters")
         return value
 
+    @field_validator("pivot_id")
+    @classmethod
+    def _pivot_id(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$", value):
+            raise ValueError("pivot_id: the id of an active pivot")
+        return value
+
+    @field_validator("pivot_listen_addr")
+    @classmethod
+    def _pivot_addr(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            raise ValueError("pivot_listen_addr: an address on the jump host (inside the pivot's CIDRs)") from None
+
+    @field_validator("pivot_listen_port")
+    @classmethod
+    def _pivot_port(cls, value: int) -> int:
+        if not 1 <= int(value) <= 65535:
+            raise ValueError("pivot_listen_port: 1..65535")
+        return int(value)
+
     @field_validator("command", "query")
     @classmethod
     def _freeform(cls, value: str | None) -> str | None:
@@ -289,6 +321,12 @@ class RelayStartSpec(BaseModel):
             raise ValueError("account and salt are options of scenario krbrelayx")
         if self.timeout_s != 600:
             raise ValueError("timeout_s is an option of scenario krbrelayx")
+        if self.pivot_id or self.pivot_listen_addr or self.pivot_listen_port != 445:
+            if not self.pivot_id or not self.pivot_listen_addr:
+                raise ValueError("a relay behind a Perch needs pivot_id and pivot_listen_addr (the jump-host "
+                                 "address victims are coerced toward); pivot_listen_port defaults to 445")
+            if s is Scenario.krbrelayx:
+                raise ValueError("krbrelayx captures tickets; a relay behind a Perch is an NTLM relay scenario")
         if not self.relay_target:
             raise ValueError("relay_target: the host to relay TO is missing")
         if self.targets or self.names or self.wpad:
@@ -537,6 +575,7 @@ class CoerceRequest(BaseModel):
 
     victim: str
     listener_ip: str
+    listener_port: int = 0     # 0: the tool's default port; a Perch listener names its own
     method: CoercionMethod = CoercionMethod.all
     domain: str
     username: str
@@ -545,6 +584,13 @@ class CoerceRequest(BaseModel):
     nt_hash: str | None = None
     lm_hash: str | None = None
     aes_key: str | None = None
+
+    @field_validator("listener_port")
+    @classmethod
+    def _listener_port(cls, value: int) -> int:
+        if not 0 <= int(value) <= 65535:
+            raise ValueError("listener_port: 0 (the default) or 1..65535")
+        return int(value)
 
     @field_validator("victim")
     @classmethod
@@ -624,6 +670,7 @@ class CoerceSpec(BaseModel):
 
     victim: str
     listener_ip: str
+    listener_port: int = 0
     method: CoercionMethod = CoercionMethod.all
     domain: str
     username: str
@@ -647,8 +694,8 @@ class CoerceSpec(BaseModel):
 
     def to_request(self, **secret) -> CoerceRequest:
         return CoerceRequest(
-            victim=self.victim, listener_ip=self.listener_ip, method=self.method,
-            domain=self.domain, username=self.username, **secret,
+            victim=self.victim, listener_ip=self.listener_ip, listener_port=self.listener_port,
+            method=self.method, domain=self.domain, username=self.username, **secret,
         )
 
 
@@ -663,7 +710,8 @@ def build_coerce_argv(req: CoerceRequest, *, mask: bool = False) -> list[str]:
         argv += ["-H", stars if mask else req._hashes()]
     else:  # aes_key
         argv += ["--aesKey", stars if mask else req.aes_key]
-    argv += ["-M", "coerce_plus", "-o", f"LISTENER={req.listener_ip}", f"METHOD={req.method.value}"]
+    argv += ["-M", "coerce_plus", "-o", f"LISTENER={req.listener_ip}"
+             + (f":{req.listener_port}" if req.listener_port else ""), f"METHOD={req.method.value}"]
 
     secret_values = {req.password, req.aes_key, req._hashes() if req.nt_hash else None, stars}
     for arg in argv:

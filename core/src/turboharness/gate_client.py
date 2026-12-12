@@ -35,6 +35,9 @@ class GateClient(Protocol):
     async def report_state(self, pivot_id: str, state: str) -> dict: ...
     async def renew_pivot(self, pivot_id: str, *, lease_ttl_s: float = 60.0) -> dict: ...
     async def stop_pivot(self, pivot_id: str) -> dict: ...
+    async def add_listener(self, pivot_id: str, *, listen_addr: str, listen_port: int, to: str,
+                           proto: str = "tcp") -> dict: ...
+    async def remove_listener(self, pivot_id: str, listener_id: int) -> dict: ...
     async def stop_all(self) -> dict: ...
 
 
@@ -115,6 +118,15 @@ class UnixGateClient:
 
     async def stop_pivot(self, pivot_id: str) -> dict:
         return await self._req("DELETE", f"/pivots/{pivot_id}")
+
+    async def add_listener(self, pivot_id: str, *, listen_addr: str, listen_port: int, to: str,
+                           proto: str = "tcp") -> dict:
+        return await self._req("POST", f"/pivots/{pivot_id}/listeners", {
+            "listen_addr": listen_addr, "listen_port": int(listen_port), "to": to, "proto": proto,
+        })
+
+    async def remove_listener(self, pivot_id: str, listener_id: int) -> dict:
+        return await self._req("DELETE", f"/pivots/{pivot_id}/listeners/{int(listener_id)}")
 
     async def stop_all(self) -> dict:
         return await self._req("POST", "/pivots/stop-all")

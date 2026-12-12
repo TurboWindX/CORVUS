@@ -48,7 +48,6 @@ GRANDFATHERED = {
     "gpp_hunt": 1050,
     "kerberoast": 1250,
     "recon_asrep": 1100,
-    "relay_coerce": 950,
     "relay_start": 1800,
     "spider_shares": 1250,
     "spray": 1600,

@@ -170,9 +170,12 @@ class FakeLigoloProc:
         self.log: list[str] = []
         self._alive = False
         self.stopped = False
+        self.listeners: list[tuple[str, int, str, str]] = []
+        self._next_listener = 0
 
     def start(self) -> None:
         self._alive = True
+        self.state = "active"
 
     def alive(self) -> bool:
         return self._alive
@@ -181,6 +184,17 @@ class FakeLigoloProc:
         self._alive = False
         self.stopped = True
         self.state = "stopped"
+
+    def listener_add(self, listen_addr: str, listen_port: int, to: str, proto: str = "tcp") -> int:
+        if self.state != "active":
+            raise PivotGateError(f"the pivot's tunnel is {self.state}")
+        self._next_listener += 1
+        self.listeners.append((listen_addr, listen_port, to, proto))
+        self.log.append(f"Listener {self._next_listener} created on remote agent!")
+        return self._next_listener
+
+    def listener_del(self, listener_id: int, listen_addr: str, listen_port: int, timeout: float = 10.0) -> None:
+        self.log.append(f"Listener stopped: [#{listener_id}] (tcp) [Agent] {listen_addr}:{listen_port} => [Proxy] x")
 
 
 def _make_harness(tmp_path: Path, scope_text: str = SCOPE_YAML) -> tuple[Harness, FakeGateClient]:
@@ -1557,3 +1571,109 @@ def test_a_pivot_id_can_carry_no_path():
             _PivotStartBody(**{**good, "pivot_id": bad})
     with pytest.raises(ValidationError):
         _PivotStartBody(**{**good, "via_pivot": "../pivot-1"})
+
+
+# -- listener_add / listener_stop on a live Perch (relay forwarding) ---------------------------------
+
+def _live_pivot(tmp_path: Path, pid: str = "pivot-1") -> tuple[PivotManager, FakeLigoloProc]:
+    def fake_run(*argv: str, stdin: str | None = None):
+        if argv and argv[0] == "openssl" and "x509" in argv:
+            return 0, "sha256 Fingerprint=AA:BB:CC:DD\n", ""
+        return 0, "", ""
+
+    procs: list[FakeLigoloProc] = []
+    mgr = PivotManager(run_dir=tmp_path, proxy_bin="/fake/proxy", run_fn=fake_run,
+                       process_factory=lambda **kw: procs.append(FakeLigoloProc(**kw)) or procs[-1],
+                       low_port_start=0)
+    scope = ScopeEngine(load_scope(_scope_file(tmp_path)))
+    interfaces = [{"ifname": "eth1", "addr_info": [{"family": "inet", "scope": "global",
+                                                     "local": "10.213.77.2", "prefixlen": 24}]}]
+    mgr.start_pivot(pivot_id=pid, agent_addr="10.213.77.20", cidrs=["10.220.2.0/24"],
+                    carrier="eth1", listen_port=443, scope=scope, interfaces=interfaces,
+                    control_net="10.213.250.0/29")
+    assert mgr._pivots[pid].state == "active"
+    return mgr, procs[-1]
+
+
+def test_a_listener_is_made_inside_the_pivots_cidrs_and_only_toward_the_attacker_side(tmp_path: Path):
+    mgr, proc = _live_pivot(tmp_path)
+    listener = mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=8445,
+                                to="10.213.250.3:445", control_net="10.213.250.0/29")
+    assert listener["id"] == 1 and listener["listen_addr"] == "10.220.2.50"
+    assert proc.listeners == [("10.220.2.50", 8445, "10.213.250.3:445", "tcp")]
+    assert mgr.views()[0]["listeners"][0]["listen_port"] == 8445
+    removed = mgr.remove_listener("pivot-1", listener["id"])
+    assert removed["removed"] and mgr.views()[0]["listeners"] == []
+    # the pivot's own death takes its listeners with it (the tunnel they ride is gone)
+    again = mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=8445,
+                             to="127.0.0.1:445", control_net="10.213.250.0/29")
+    mgr.stop_pivot("pivot-1")
+    assert again["id"] == 2 and proc.listeners[-1][0] == "10.220.2.50"
+
+
+def test_what_a_listener_refuses(tmp_path: Path):
+    mgr, _ = _live_pivot(tmp_path)
+    with pytest.raises(PivotGateError, match="outside the pivot's allowed CIDRs"):
+        mgr.add_listener("pivot-1", listen_addr="10.9.9.9", listen_port=445,
+                         to="127.0.0.1:445", control_net="10.213.250.0/29")
+    with pytest.raises(PivotGateError, match="0.0.0.0"):
+        mgr.add_listener("pivot-1", listen_addr="0.0.0.0", listen_port=445,
+                         to="127.0.0.1:445", control_net="10.213.250.0/29")
+    with pytest.raises(PivotGateError, match="not the attacker side"):
+        mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=445,
+                         to="10.220.2.99:445", control_net="10.213.250.0/29")
+    with pytest.raises(PivotGateError, match="1..65535"):
+        mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=0,
+                         to="127.0.0.1:445", control_net="10.213.250.0/29")
+    listener = mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=445,
+                                to="127.0.0.1:445", control_net="10.213.250.0/29")
+    with pytest.raises(PivotGateError, match="already binds"):
+        mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=445,
+                         to="127.0.0.1:445", control_net="10.213.250.0/29")
+    with pytest.raises(PivotGateError, match="no listener"):
+        mgr.remove_listener("pivot-1", listener["id"] + 99)
+
+
+def test_a_listener_on_a_tunnel_that_is_not_carrying_is_refused(tmp_path: Path):
+    mgr, _ = _live_pivot(tmp_path)
+    mgr._pivots["pivot-1"].state = "waiting_agent"
+    with pytest.raises(PivotGateError, match="listener needs a carrying tunnel"):
+        mgr.add_listener("pivot-1", listen_addr="10.220.2.50", listen_port=445,
+                         to="127.0.0.1:445", control_net="10.213.250.0/29")
+
+
+def test_ligolo_command_and_listener_del_work_after_log_ring_fills(tmp_path: Path, monkeypatch):
+    """When the 40-line log ring is already full, listener_add/listener_del must still see new lines."""
+    from turboharness.pivot_gate import LigoloProcess
+
+    proc = LigoloProcess(
+        binary="/fake/proxy",
+        work_dir=tmp_path,
+        cert_path=tmp_path / "cert.pem",
+        key_path=tmp_path / "key.pem",
+        listen_addr="10.213.77.2",
+        listen_port=443,
+        tun_name="pivot0",
+    )
+    proc.state = "active"
+    proc.fd = 99
+    for i in range(60):
+        proc._record_log(f"INFO[{i:04d}] old chatter")
+    assert len(proc.log) == 40
+
+    written: list[bytes] = []
+
+    def fake_write(_fd: int, data: bytes) -> int:
+        written.append(data)
+        if data.startswith(b"listener_add "):
+            proc._record_log("INFO[0061] Listener 7 created on remote agent!")
+        elif data == b"10.220.2.50:445\n":
+            proc._record_log("INFO[0062] Listener stopped: [#7] 10.220.2.50:445")
+        return len(data)
+
+    monkeypatch.setattr("turboharness.pivot_gate.os.write", fake_write)
+    monkeypatch.setattr("turboharness.pivot_gate.time.sleep", lambda _s: None)
+    lid = proc.listener_add("10.220.2.50", 445, "127.0.0.1:445")
+    assert lid == 7
+    proc.listener_del(7, "10.220.2.50", 445)
+    assert any(b"listener_add --addr 10.220.2.50:445 --to 127.0.0.1:445 --tcp" in w for w in written)

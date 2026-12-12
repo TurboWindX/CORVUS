@@ -228,6 +228,11 @@ def _relay_view(session, gui_url: str) -> dict:
         "status": session.status.value,
         "playbook": session.playbook,
         "listener_ip": session.listener_ip,
+        "pivot": ({"pivot_id": session.pivot_id, "listen_addr": session.pivot_listen_addr,
+                   "listen_port": session.pivot_listen_port,
+                   "listener_id": session.pivot_listener_id,
+                   "listener_removed": session.pivot_listener_removed}
+                  if session.pivot_id else None),
         "relay_target": session.requested_target,
         "ad_write": session.is_ad_write(),
         "coercions": [
@@ -1388,23 +1393,22 @@ def build_mcp(
                           query: str | None = None, targets: list[str] | None = None,
                           names: list[str] | None = None, wpad: bool = False,
                           account: str | None = None, credential_id: str | None = None,
-                          salt: str | None = None, timeout_s: int | None = None) -> dict:
-        """Start an NTLM relay listener: capture a coerced auth and replay it to act AS the victim
-        (T1557/T1187). INTRUSIVE, PERSISTENT until relay_stop. Listener start and each coercion are
-        separate gated acts; except krbrelayx (the delegating account's key), no credential of ours.
+                          salt: str | None = None, timeout_s: int | None = None,
+                          pivot_id: str | None = None, pivot_listen_addr: str | None = None,
+                          pivot_listen_port: int | None = None) -> dict:
+        """Start an NTLM relay listener: capture a coerced auth and replay it as the victim
+        (T1557/T1187). INTRUSIVE, PERSISTENT until relay_stop; listener start and each coercion are
+        separate gated acts. Except krbrelayx (the delegating account's key), no credential of ours.
 
-        scenario: smb_dump, smb_exec (command), ldap_rbcd (AD WRITE: add_computer NAME$ or
-        escalate_user), ldap_shadowcred (AD WRITE: shadow_target), ldap_dump (LAPS/gMSA/ADCS),
-        adcs_esc8 (template optional), mssql_query (query), sccm_policies, sccm_dp. krbrelayx
-        captures delegated TGTs: relay_target is the DC; give account and credential_id (the
-        delegating account's key), salt for a password, timeout_s.
+        scenario: smb_dump, smb_exec (command), ldap_rbcd (add_computer or escalate_user),
+        ldap_shadowcred (shadow_target), ldap_dump, adcs_esc8 (template), mssql_query (query),
+        sccm_policies, sccm_dp. krbrelayx captures delegated TGTs: relay_target is the DC; give
+        account, credential_id, salt for a password, timeout_s. Responder scenarios take targets, not
+        relay_target: responder_listen, responder_capture, responder_poison.
 
-        Responder scenarios take targets, not relay_target: responder_listen (PASSIVE),
-        responder_capture, responder_poison.
-
-        relay_target: the relay TO host; listener_ip: the local bind/victim target.
-        AD-WRITE scenarios record a revertible change. Approve (or mandate), then relay_coerce,
-        relay_status, relay_stop. Stop an idle listener.
+        relay_target: relay TO host; listener_ip: local bind/victim target. Behind a Perch: pivot_id,
+        pivot_listen_addr (inside its CIDRs), optional pivot_listen_port. Writes record a revertible
+        change. Approve, then relay_coerce/relay_status/relay_stop. Stop idle listeners.
         """
         options: dict = {}
         for name, value in (("template", template), ("escalate_user", escalate_user),
@@ -1422,7 +1426,8 @@ def build_mcp(
             session = await relay_session.start_relay(
                 harness.playbooks, harness.relays, relay_target=relay_target, scenario=scenario,
                 listener_ip=listener_ip, requested_by="brain", credential_id=credential_id,
-                account=account, salt=salt, timeout_s=timeout_s, **options)
+                account=account, salt=salt, timeout_s=timeout_s, pivot_id=pivot_id,
+                pivot_listen_addr=pivot_listen_addr, pivot_listen_port=pivot_listen_port, **options)
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _relay_view(session, gui_url)
@@ -1430,20 +1435,14 @@ def build_mcp(
     @tool
     async def relay_coerce(session_id: str, victim: str, method: str, domain: str, username: str,
                            credential_id: str) -> dict:
-        """Fire one coercion at a victim to drive it to a live relay listener (PetitPotam / PrinterBug
-        / DFSCoerce / ShadowCoerce / MSEven, or 'All'). A SEPARATE intrusive act at a SEPARATE target:
-        gated on the victim and re-checked against current scope at fire time -- a listener up for a
-        while does NOT grandfather the victim.
+        """Fire one coercion at a victim toward a live relay listener (PetitPotam/Printerbug/
+        DFSCoerce/ShadowCoerce/MSEven/All). A SEPARATE intrusive act, re-gated against current scope
+        at fire time -- a listener up for a while does NOT grandfather the victim.
 
-        session_id: a listening relay session (from relay_start / list_relays).
-        victim: the host to coerce (IP or hostname) -- the fire's policy target (a DC, a server).
-        method: Petitpotam | Printerbug | DFSCoerce | ShadowCoerce | MSEven | All.
-        domain/username: the account used to reach the victim's RPC (its secret is credential_id).
-        credential_id: a depot loot id holding that account's password, NT hash or AES key.
-
-        Nothing fires until the victim is approved, unless the session's mandate covers it. The caught
-        auth lands at the listener; call relay_stop to collect what it produced.
-        """
+        session_id: a listening relay session. victim: the host to coerce (the fire's policy target).
+        method: one of the names above. domain/username: the account reaching its RPC; its secret is
+        credential_id (a depot loot id). Nothing fires until approved (or a mandate covers it); the
+        caught auth lands at the listener -- relay_stop collects what it produced."""
         try:
             session = await relay_session.coerce(
                 harness.playbooks, harness.relays, session_id, victim=victim, method=method,

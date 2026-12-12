@@ -78,6 +78,11 @@ _WRONG_AGENT_CERT = "certificate does not match fingerprint"
 # ... and when nothing answered where the agent should be listening: the operator may not have
 # started it yet, so the proxy is told to call again.
 _DIAL_RETRY = ("dial tcp", "connect: connection refused", "no route to host", "i/o timeout", "connection timed out")
+# ligolo-ng v0.9.3 listener lines (app.go: logrus.Infof("Listener %d created on remote agent!") and
+# "Listener stopped: [#%d] ...").
+_LISTENER_CREATED = re.compile(r"Listener (\d+) created on remote agent")
+_LISTENER_STOPPED = re.compile(r"Listener stopped:.*\[#(\d+)\]")
+_COMMAND_ERROR = re.compile(r"^error: ", re.I)
 _HEX_FP = re.compile(r"^[0-9a-f]{64}$")
 DIAL_PORT_BASE = 12000  # a proxy that calls its agent still opens a listener: on loopback, port 12000 + n, closed to all
 # The proxy's own configuration: no API, no Web UI, on any address.
@@ -378,11 +383,19 @@ class LigoloProcess:
         self.problem: str = ""        # set when the proxy would not end (see stop)
         self.agent_info: dict = {}
         self.log: deque[str] = deque(maxlen=40)
+        self._log_seq: int = 0
+        self._log_ring: deque[tuple[int, str]] = deque(maxlen=40)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._command_lock = threading.Lock()   # one typed command at a time (the PTY is a terminal)
         self._attached = False
         self._wrong_agent: str | None = None  # what the proxy said when the agent was not the pinned one
         self._call_failed = False             # the proxy said its call did not get through (so another is due)
+
+    def _record_log(self, line: str) -> None:
+        self._log_seq += 1
+        self.log.append(line)
+        self._log_ring.append((self._log_seq, line))
 
     def start(self) -> None:
         if not Path(self.binary).is_file():
@@ -486,6 +499,79 @@ class LigoloProcess:
             time.sleep(1.0)
         self.log.append("[gate] the proxy did not start the tunnel on the agent's session")
 
+    def command(self, line: str, *, expect: re.Pattern[str], timeout: float = 8.0) -> tuple[str, re.Match[str]]:
+        """Type one command on the proxy's terminal and wait for its answer in the log. `expect`
+        matches the line; `error: ...` and a lost tunnel end it at once. The PTY is a terminal, so
+        one command at a time (the lock) and the answer is read back from the watcher's log.
+
+        Nothing here is a control socket: this is the same interface an operator uses by hand, and
+        a command that never answers is a timeout, not a silent success."""
+        if self.fd is None or self.state != "active":
+            raise PivotGateError(f"the pivot's tunnel is {self.state}: no listener can be made on it")
+        with self._command_lock:
+            mark = self._log_seq
+            try:
+                os.write(self.fd, (line + "\n").encode("ascii"))
+            except OSError as exc:
+                raise PivotGateError(f"the proxy's terminal would not take the command: {exc}") from exc
+            deadline = time.monotonic() + max(timeout, 1.0)
+            while time.monotonic() < deadline:
+                for _seq, entry in list(self._log_ring):
+                    if _seq <= mark:
+                        continue
+                    match = expect.search(entry)
+                    if match:
+                        return entry, match
+                    if _COMMAND_ERROR.match(entry):
+                        raise PivotGateError(entry)
+                if self.state != "active":
+                    raise PivotGateError(f"the pivot's tunnel ended while the command ran ({self.state})")
+                time.sleep(0.15)
+        raise PivotGateError(f"the proxy did not answer {line!r} in {timeout:.0f}s")
+
+    def listener_add(self, listen_addr: str, listen_port: int, to: str, proto: str = "tcp",
+                     timeout: float = 8.0) -> int:
+        """`listener_add`: bind listen_addr:listen_port on the AGENT's network and forward each
+        connection through the tunnel to `to` (the attacker-side service). Returns the listener id
+        the proxy reports; the caller keeps it so it can be stopped by name later."""
+        flag = "--udp" if proto == "udp" else "--tcp"
+        line = f"listener_add --addr {listen_addr}:{int(listen_port)} --to {to} {flag}"
+        _entry, match = self.command(line, expect=_LISTENER_CREATED, timeout=timeout)
+        return int(match.group(1))
+
+    def listener_del(self, listener_id: int, listen_addr: str, listen_port: int,
+                     timeout: float = 10.0) -> None:
+        """`listener_stop`. v0.9.3 answers it with an interactive select, so the listener's own
+        address is typed as the filter, Enter selects the surviving match, and the proxy's
+        "Listener stopped: [#id]" line is checked: stopping a different listener by a filter that
+        did not match is refused loudly rather than reported as ours."""
+        if self.fd is None:
+            raise PivotGateError("the proxy's terminal is gone")
+        with self._command_lock:
+            mark = self._log_seq
+            try:
+                os.write(self.fd, b"listener_stop\n")
+                time.sleep(0.6)
+                os.write(self.fd, f"{listen_addr}:{int(listen_port)}\n".encode("ascii"))
+            except OSError as exc:
+                raise PivotGateError(f"the proxy's terminal would not take listener_stop: {exc}") from exc
+            deadline = time.monotonic() + max(timeout, 1.0)
+            while time.monotonic() < deadline:
+                for _seq, entry in list(self._log_ring):
+                    if _seq <= mark:
+                        continue
+                    stop = _LISTENER_STOPPED.search(entry)
+                    if stop:
+                        if int(stop.group(1)) != int(listener_id):
+                            raise PivotGateError(
+                                f"listener_stop removed #{stop.group(1)}, not #{listener_id}: the filter "
+                                f"{listen_addr}:{listen_port} did not select the listener this session made")
+                        return
+                    if _COMMAND_ERROR.match(entry):
+                        raise PivotGateError(entry)
+                time.sleep(0.15)
+        raise PivotGateError(f"the proxy did not stop listener #{listener_id} in {timeout:.0f}s")
+
     def _watch(self) -> None:
         buf = ""
         fd = self.fd
@@ -523,7 +609,7 @@ class LigoloProcess:
                 # what it logged (a line with a time or a level tag, or about an agent), not that
                 if not clean or not _SAYS_SOMETHING.search(clean):
                     continue
-                self.log.append(clean[:240])
+                self._record_log(clean[:240])
                 match = _AGENT_JOIN_RE.search(clean)
                 if match and self._attached and self.state != "lost":
                     # one agent is admitted per pivot, by the address it calls in from. A second
@@ -635,6 +721,8 @@ class LivePivot:
     parent: str = ""
     hop: int = 1        # 1 for a pivot reached over the egress adapter, one more for each pivot it rides
     dial_port: int = 0   # ligolo, riding another pivot: the listener the proxy opens and nobody may reach
+    # listener_add listeners made on this pivot (relay forwarding): metadata only
+    listeners: list[dict] = field(default_factory=list)
 
 
 
@@ -912,6 +1000,75 @@ class PivotManager:
                 return {"id": pivot_id, "state": "lost"}
             return self._view(live, [])
 
+    def add_listener(self, pivot_id: str, *, listen_addr: str, listen_port: int, to: str,
+                     proto: str = "tcp", control_net: str | None = None) -> dict:
+        """`listener_add` on a live ligolo Perch: bind an address ON THE JUMP HOST (inside the
+        pivot's routed, scope-allowed CIDRs) and forward through the tunnel to `to`, which must be
+        the attacker side (loopback or the control network) -- never an arbitrary target. The gate
+        re-checks all of this itself; the core's checks are the first pass, not the only one."""
+        with self._lock:
+            live = self._pivots.get(pivot_id)
+            if live is None:
+                raise PivotGateError(f"unknown pivot: {pivot_id}")
+            if live.state != "active":
+                raise PivotGateError(f"pivot {pivot_id} is {live.state.replace('_', ' ')}: a listener needs a carrying tunnel")
+            if live.transport != "ligolo":
+                raise PivotGateError("listener_add is a ligolo-ng primitive: this pivot is an ssh tunnel")
+            try:
+                addr = str(ipaddress.ip_address(str(listen_addr).strip()))
+            except ValueError as exc:
+                raise PivotGateError(f"listen_addr is not an address: {exc}") from exc
+            if addr == "0.0.0.0":
+                raise PivotGateError("listen_addr 0.0.0.0 binds every address on the jump host: name one in the pivot's CIDRs")
+            if not any(ipaddress.ip_address(addr).version == ipaddress.ip_network(cidr).version
+                       and ipaddress.ip_address(addr) in ipaddress.ip_network(cidr) for cidr in live.cidrs):
+                raise PivotGateError(f"listen_addr {addr} is outside the pivot's allowed CIDRs ({', '.join(live.cidrs)})")
+            port = int(listen_port)
+            if not 1 <= port <= 65535:
+                raise PivotGateError(f"listen_port must be 1..65535, got {listen_port}")
+            if proto not in ("tcp", "udp"):
+                raise PivotGateError("proto: tcp or udp")
+            if any(item.get("listen_addr") == addr and item.get("listen_port") == port
+                   and item.get("proto") == proto for item in live.listeners):
+                raise PivotGateError(f"a listener already binds {addr}:{port} on pivot {pivot_id}")
+            try:
+                to_host, _, to_port = str(to).rpartition(":")
+                to_ip = ipaddress.ip_address(to_host.strip("[]"))
+                to_port_n = int(to_port)
+            except ValueError as exc:
+                raise PivotGateError(f"to must be an address:port (the attacker-side service): {exc}") from exc
+            if not 1 <= to_port_n <= 65535:
+                raise PivotGateError(f"to port must be 1..65535, got {to_port}")
+            if not (to_ip.is_loopback or (control_net and to_ip in ipaddress.ip_network(control_net))):
+                raise PivotGateError(
+                    f"to {to_ip} is not the attacker side: a listener forwards to loopback or to the "
+                    f"control network ({control_net or 'not configured'}), never to a target")
+            if live.process is None:
+                raise PivotGateError(f"pivot {pivot_id} has no proxy process to take the command")
+            listener_id = live.process.listener_add(addr, port, str(to), proto)
+            item = {"id": listener_id, "listen_addr": addr, "listen_port": port, "to": str(to),
+                    "proto": proto, "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            live.listeners.append(item)
+            return dict(item)
+
+    def remove_listener(self, pivot_id: str, listener_id: int) -> dict:
+        """`listener_stop` for the listener this harness added, checked by id: the pivot's other
+        listeners (an operator's) are not touched. A stop that selected the wrong listener raises."""
+        with self._lock:
+            live = self._pivots.get(pivot_id)
+            if live is None:
+                raise PivotGateError(f"unknown pivot: {pivot_id}")
+            item = next((row for row in live.listeners if int(row.get("id", -1)) == int(listener_id)), None)
+            if item is None:
+                raise PivotGateError(f"pivot {pivot_id} has no listener #{listener_id}")
+            if live.process is None or live.state != "active":
+                # the tunnel is gone, so the listener is gone with it: closing our record is right
+                live.listeners.remove(item)
+                return {**item, "removed": True, "tunnel_gone": True}
+            live.process.listener_del(int(listener_id), item["listen_addr"], int(item["listen_port"]))
+            live.listeners.remove(item)
+            return {**item, "removed": True, "tunnel_gone": False}
+
     def stop_pivot(self, pivot_id: str) -> dict:
         """Take a pivot down, and with it every pivot that rides it: their jump hosts are reached
         only through it, so without it their tunnels go nowhere (the farthest hop first)."""
@@ -1064,6 +1221,7 @@ class PivotManager:
             "socks_port": live.socks_port or None,
             "via_pivot": live.parent or None,
             "hop": live.hop,
+            "listeners": [dict(item) for item in live.listeners],
             "started_at": live.started_at,
             "lease_remaining_s": max(0, int(live.lease_expires - self._clock())),
             "agent_info": agent_info,

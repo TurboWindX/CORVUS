@@ -116,6 +116,9 @@ class Harness:
         self.relays = RelayStore(self.dir / "relays.json")
         # Governed pivot sessions live in their own store, reconciled with gate on start/sync.
         self.pivots = PivotStore(self.dir / "pivots.json")
+        # acting plans that reach the gate (a relay's Perch forwarder) use these, like runner/depot
+        self.playbooks.gate = self.gate
+        self.playbooks.pivots = self.pivots
         self.intel = IntelService(self.intel_cache, self.dir)
         # Per-engagement crow token registry (switching engagements revokes any stale leases).
         if hasattr(self, "crows"):

@@ -137,6 +137,13 @@ class RelaySession(BaseModel):
     requested_target: str = ""          # the relay target as requested
     targets: list[str] = Field(default_factory=list)   # the allowed relay-target net(s)
     scope: list[Partition] = Field(default_factory=list)
+    # A relay bound behind a Perch: the pivot it rides, the listener_add it made there (id and
+    # where), and whether that listener has been taken off again. Metadata only.
+    pivot_id: str = ""
+    pivot_listen_addr: str = ""
+    pivot_listen_port: int = 0
+    pivot_listener_id: int | None = None
+    pivot_listener_removed: bool = False
     decided_by: str | None = None       # "mandate:<name>" | operator | None (listener tracking)
     # krbrelayx: the depot item holding the delegating account's Kerberos key, revealed at bring-up
     # and never stored. Empty for every other scenario (they use no credential of ours).
@@ -167,3 +174,10 @@ class RelaySession(BaseModel):
     def open_changes(self) -> list[ChangeRecord]:
         """AD-writes not yet reverted — what a teardown must undo or hand to the operator."""
         return [c for c in self.changes if not c.reverted]
+
+    def coerce_address(self) -> tuple[str, int]:
+        """Where a coercion must point: the Perch's listener when the relay is behind a pivot, else
+        the runner-side listener (port 0 = the tool's own default)."""
+        if self.pivot_id and self.pivot_listen_addr:
+            return self.pivot_listen_addr, self.pivot_listen_port
+        return self.listener_ip, 0

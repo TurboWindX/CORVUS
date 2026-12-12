@@ -786,6 +786,11 @@ class RelayStartBody(BaseModel):
     credential_id: str | None = None
     salt: str | None = None
     timeout_s: int | None = None
+    # a relay behind a Perch: the active pivot, the jump-host address victims are coerced toward
+    # (inside its CIDRs), and that listener's port
+    pivot_id: str | None = None
+    pivot_listen_addr: str | None = None
+    pivot_listen_port: int | None = None
 
 
 class CoerceBody(BaseModel):
@@ -1844,7 +1849,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 harness.playbooks, harness.relays, relay_target=body.relay_target,
                 scenario=body.scenario, listener_ip=body.listener_ip, requested_by=who,
                 credential_id=body.credential_id, account=body.account, salt=body.salt,
-                timeout_s=body.timeout_s, **options,
+                timeout_s=body.timeout_s, pivot_id=body.pivot_id,
+                pivot_listen_addr=body.pivot_listen_addr, pivot_listen_port=body.pivot_listen_port,
+                **options,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

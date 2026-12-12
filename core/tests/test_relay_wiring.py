@@ -401,3 +401,97 @@ def test_krbrelayx_needs_the_delegating_accounts_key_and_a_salt_for_a_password(s
     assert ok.status_code == 200, ok.text
     missing = c.post("/api/relay", json={**body, "salt": "x", "credential_id": None}, headers=_h(c))
     assert missing.status_code == 422 and "credential_id" in missing.text
+
+
+# -- a relay behind a Perch: listener_add / listener_stop ----------------------------------------
+
+class _FakePivotGate:
+    def __init__(self) -> None:
+        self.added: list[dict] = []
+        self.removed: list[tuple[str, int]] = []
+        self.fail_remove = ""
+
+    async def add_listener(self, pivot_id, *, listen_addr, listen_port, to, proto="tcp"):
+        self.added.append({"pivot_id": pivot_id, "listen_addr": listen_addr,
+                           "listen_port": listen_port, "to": to, "proto": proto})
+        return {"id": 7, "listen_addr": listen_addr, "listen_port": listen_port, "to": to, "proto": proto}
+
+    async def remove_listener(self, pivot_id, listener_id):
+        if self.fail_remove:
+            raise RuntimeError(self.fail_remove)
+        self.removed.append((pivot_id, listener_id))
+        return {"id": listener_id, "removed": True}
+
+
+def _active_pivot(c) -> str:
+    from turboharness.pivot_models import PivotSession, PivotStatus
+
+    pivot = PivotSession(agent_addr="10.213.77.20", listen_port=443, targets=["10.213.77.0/24"],
+                         status=PivotStatus.active, interface="pivot0")
+    c.harness.pivots.add(pivot)
+    return pivot.id
+
+
+def _pivot_relay(c):
+    gate = _FakePivotGate()
+    c.harness.gate = gate
+    c.harness.playbooks.gate = gate
+    pid = _active_pivot(c)
+    body = {"relay_target": "10.213.77.10", "scenario": "smb_dump", "listener_ip": "10.213.77.2",
+            "pivot_id": pid, "pivot_listen_addr": "10.213.77.50", "pivot_listen_port": 8445}
+    return pid, gate, body
+
+
+def test_a_relay_behind_a_perch_makes_the_listener_only_when_it_comes_up(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    pid, gate, body = _pivot_relay(c)
+    session = c.post("/api/relay", json=body, headers=_h(c)).json()
+    assert session["status"] == "pending_approval" and session["pivot_id"] == pid
+    assert gate.added == []                                  # nothing is made before approval
+    sid = session["id"]
+    assert c.post(f"/api/relay/{sid}/approve", headers=_h(c)).status_code == 200
+    assert gate.added == [{"pivot_id": pid, "listen_addr": "10.213.77.50", "listen_port": 8445,
+                           "to": "10.213.77.2:445", "proto": "tcp"}]
+    got = c.get(f"/api/relay/{sid}").json()
+    assert got["pivot_listener_id"] == 7 and got["pivot_listener_removed"] is False
+    assert [ch["kind"] for ch in got["changes"]] == ["pivot_listener"] and not got["changes"][0]["reverted"]
+    # coercions point at the Perch, where the victim on the segmented subnet can reach it
+    cid = _login(c)
+    fired = c.post(f"/api/relay/{sid}/coerce", json={"victim": "10.213.77.11", "method": "PetitPotam",
+                   "domain": "corp.example", "username": "lowpriv", "credential_id": cid}, headers=_h(c))
+    assert fired.status_code == 200, fired.text
+    request = runner.coerces[-1][1]
+    assert (request.listener_ip, request.listener_port) == ("10.213.77.50", 8445)
+    # stop takes the forwarder off and closes the Left-open change
+    stopped = c.post(f"/api/relay/{sid}/stop", headers=_h(c)).json()
+    assert gate.removed == [(pid, 7)] and stopped["pivot_listener_removed"] is True
+    assert stopped["changes"][0]["reverted"] is True
+
+
+def test_a_listener_that_will_not_come_off_stays_open_and_says_so(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    pid, gate, body = _pivot_relay(c)
+    sid = c.post("/api/relay", json=body, headers=_h(c)).json()["id"]
+    c.post(f"/api/relay/{sid}/approve", headers=_h(c))
+    gate.fail_remove = "the proxy's terminal is gone"
+    stopped = c.post(f"/api/relay/{sid}/stop", headers=_h(c)).json()
+    assert stopped["pivot_listener_removed"] is False
+    assert not stopped["changes"][0]["reverted"]
+    assert "WARNING" in stopped["note"] and "Left open" in stopped["note"]
+
+
+def test_a_relay_behind_a_perch_needs_an_active_pivot_in_its_cidrs(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    pid, gate, body = _pivot_relay(c)
+    c.harness.pivots.get(pid).status = __import__("turboharness.pivot_models", fromlist=["PivotStatus"]).PivotStatus.waiting_agent
+    refused = c.post("/api/relay", json=body, headers=_h(c))
+    assert refused.status_code == 422 and "carrying tunnel" in refused.text
+    c.harness.pivots.get(pid).status = __import__("turboharness.pivot_models", fromlist=["PivotStatus"]).PivotStatus.active
+    outside = c.post("/api/relay", json={**body, "pivot_listen_addr": "10.9.9.9"}, headers=_h(c))
+    assert outside.status_code == 422 and "outside pivot" in outside.text

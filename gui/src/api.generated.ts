@@ -81,6 +81,9 @@ export interface RelayStartSpec {
   shadow_target: string | null;
   command: string | null;
   query: string | null;
+  pivot_id: string;
+  pivot_listen_addr: string;
+  pivot_listen_port: number;
   account: string | null;
   salt: string | null;
   timeout_s: number;
@@ -275,6 +278,11 @@ export interface RelaySession {
   requested_target: string;
   targets: string[];
   scope: Partition[];
+  pivot_id: string;
+  pivot_listen_addr: string;
+  pivot_listen_port: number;
+  pivot_listener_id: number | null;
+  pivot_listener_removed: boolean;
   decided_by: string | null;
   credential_id: string;
   created: string;
