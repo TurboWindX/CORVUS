@@ -610,6 +610,8 @@ class SnaffleBody(BaseModel):
     dry_run: bool = False         # open no file: every file is judged by its name, extension and path
     file_list: bool = False       # a row for every share, folder and file the walk saw (names, sizes, times)
     timeout_s: int = Field(default=30, ge=5, le=600)   # the wait on one connection, in seconds
+    rule_files: list[dict] | None = Field(default=None, max_length=40)   # the operator's own: [{name, text}]
+    rule_mode: str = "add"        # add: laid over Snaffler's set; replace: these alone
 
 
 class ResolveBody(BaseModel):
@@ -1683,7 +1685,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 protocol=body.protocol, nfs_uid=body.nfs_uid, nfs_gid=body.nfs_gid, nfs_gids=body.nfs_gids,
                 nfs_privport=body.nfs_privport, keep_files=body.keep_files, keep_max_files=body.keep_max_files,
                 user_names=body.user_names, user_names_from_directory=body.user_names_from_directory,
-                dry_run=body.dry_run, file_list=body.file_list, timeout_s=body.timeout_s, requested_by=who,
+                dry_run=body.dry_run, file_list=body.file_list, timeout_s=body.timeout_s,
+                rule_files=body.rule_files, rule_mode=body.rule_mode, requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

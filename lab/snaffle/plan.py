@@ -25,6 +25,10 @@ digest the classifier wrote down, and the disk image saying it is over the size 
 And once more as a dry run with a listing (dry_run, file_list, timeout_s 20): no file is opened,
 so the plan has the 7 hits a name gives and none that needs a file's bytes, the result says it was
 a dry run, and it carries the listing -- 44 rows over six shares: 27 files, 11 folders.
+
+And twice more with an operator's own rule file on the plan (rule_files): laid over Snaffler's set
+(21 hits: the 25 less the five under the folder the operator's rule discards, and the readme's), and
+replacing it (the readme's hit alone). Each result says whose rules ran.
 """
 
 from __future__ import annotations
@@ -45,6 +49,27 @@ from turboharness.tools import snaffle
 
 SHARES = "scripts,Users,SYSVOL,public,ADMIN$,print$,SCCMContentLib$"
 NFS_SHARES = ",".join("/srv/byname/" + name for name in SHARES.split(","))   # the lab server's export paths
+# An operator's own rule file, as check.sh's run 8 writes it: report a readme by its name, and do
+# not enter a folder called certs
+OPERATOR_RULES = """[[ClassifierRules]]
+EnumerationScope = "FileEnumeration"
+RuleName = "KeepReadmeByFileName"
+MatchAction = "Snaffle"
+Description = "an operator's rule, for the lab: a readme is worth a look"
+MatchLocation = "FileName"
+WordListType = "Exact"
+WordList = ["readme.txt"]
+Triage = "Yellow"
+
+[[ClassifierRules]]
+EnumerationScope = "DirectoryEnumeration"
+RuleName = "DiscardCertsFolder"
+MatchAction = "Discard"
+Description = "an operator's rule, for the lab: do not enter a folder called certs"
+MatchLocation = "FilePath"
+WordListType = "Contains"
+WordList = ["certs"]
+"""
 
 
 def engagement(work: Path, prefix: str) -> Settings:
@@ -217,6 +242,34 @@ def main() -> int:
         for name, holds in checks.items():
             if not holds:
                 print("   NOT SO:", name)
+        good = good and all(checks.values())
+        # the operator's own rule files, laid over Snaffler's set and then replacing it (the two rules
+        # of check.sh's run 8): laid over, the 25 hits less the five under the folder the operator
+        # discards, and the readme's; replacing, the readme's hit alone (print$ is walked then too:
+        # nothing discards it any more, and its Green share line is counted and not kept)
+        files = [{"name": "operator.toml", "text": OPERATOR_RULES}]
+        seventh = run(settings, network, interface, {**smb, "shares": SHARES.split(","), "rule_files": files})
+        laid = said(seventh, "== the plan with the operator's rules laid over Snaffler's set")
+        eighth = run(settings, network, interface, {**smb, "shares": SHARES.split(","), "rule_files": files,
+                                                     "rule_mode": "replace"})
+        alone = said(eighth, "== the plan with the operator's rules replacing Snaffler's set")
+        whose = ["KeepReadmeByFileName", "DiscardCertsFolder"]
+        checks = {
+            "both jobs ended done": seventh["status"] == eighth["status"] == "done",
+            "laid over: 21 hits, the readme's among them and no certificate line": len(laid) == 21 and (
+                "Yellow", "KeepReadmeByFileName", "readme.txt") in laid and not [hit for hit in laid if hit[1] == "RelayCertByExtension"],
+            "replacing: the readme's hit alone": alone == [("Yellow", "KeepReadmeByFileName", "readme.txt")],
+            "the commands name a rules directory in the job's workspace": "--add-rules <workspace>/rules" in seventh["argv"]
+                and "--add-rules" not in eighth["argv"] and " --rules <workspace>/rules " in eighth["argv"],
+            "each result says whose rules ran": (seventh.get("snaffle") or {}).get("rules") == {
+                "mode": "add", "files": 1, "names": whose} and (eighth.get("snaffle") or {}).get("rules") == {
+                "mode": "replace", "files": 1, "names": whose},
+        }
+        for name, holds in checks.items():
+            if not holds:
+                print("   NOT SO:", name)
+                if "whose rules" in name:
+                    print("   the results say:", (seventh.get("snaffle") or {}).get("rules"), (eighth.get("snaffle") or {}).get("rules"))
         good = good and all(checks.values())
         return 0 if good else 1
     finally:

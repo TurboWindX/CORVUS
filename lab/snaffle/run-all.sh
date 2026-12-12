@@ -19,10 +19,13 @@ docker exec th-snaffle-smb sh /repo/lab/snaffle/samba.sh > /tmp/samba_setup.log 
 NFS=$(docker inspect th-snaffle-nfs --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 SMB=$(docker inspect th-snaffle-smb --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
 ok=0
-for try in 1 2 3; do
-    out=$(sh lab/snaffle/wake.sh "$SMB" NET="$NET" 2>&1 | tail -1)
-    case "$out" in *"is being served"*) ok=1; break;; esac
-done
+# NOWAKE=1 skips the wake: faster, and the check then ends 2 when all else is right
+if [ "${NOWAKE:-0}" != "1" ]; then
+    for try in 1 2 3; do
+        out=$(sh lab/snaffle/wake.sh "$SMB" NET="$NET" 2>&1 | tail -1)
+        case "$out" in *"is being served"*) ok=1; break;; esac
+    done
+fi
 echo "wake ok=$ok (samba $SMB, nfs $NFS)"
 docker run --rm --network "$NET" --memory 768m -v "$REPO:/repo:ro" -e TARGET="$SMB" -e NFSTARGET="$NFS" \
     turboharness-runner sh /repo/lab/snaffle/check.sh > /tmp/snaffle_check.log 2>&1

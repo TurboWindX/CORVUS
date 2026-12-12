@@ -110,6 +110,12 @@ def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
         # every row was counted there, also past the bound.
         body["listed"] = {"rows": int(listed.get("rows") or 0), "kept": len(rows), "cut": bool(listed.get("cut")),
                           "shares": len(shares), "truncated": int(listed.get("rows") or 0) > len(rows)}
+    rules = result.get("rules") if isinstance(result.get("rules"), dict) else None
+    if rules is not None:
+        # whose rules ran: the operator's own (mode, how many files, their rules' names), so that a
+        # reader of the hits knows which rule names are not Snaffler's
+        body["rules"] = {"mode": snaffle._clean(str(rules.get("mode") or ""), 20), "files": int(rules.get("files") or 0),
+                         "names": [snaffle._clean(str(name), 80) for name in (rules.get("names") or [])][:400]}
     raw_dir = engine.raw_dir / plan.id
     raw_dir.mkdir(parents=True, exist_ok=True)
     written = {**body, "files": shown}
@@ -135,6 +141,7 @@ acting.register(Acting(
         "keep_files": spec.keep_files,
         "user_names": len(spec.user_names or []),
         "dry_run": spec.dry_run, "file_list": spec.file_list, "timeout_s": spec.timeout_s,
+        "rule_mode": spec.rule_mode if spec.rule_files else None, "rule_files": len(spec.rule_files or []),
     },
     run=lambda runner, request: runner.run_snaffle(request),
     ingest=_snaffle_ingest,
@@ -163,6 +170,8 @@ def create_snaffle(
     dry_run: bool = False,
     file_list: bool = False,
     timeout_s: int = snaffle.TIMEOUT_S,
+    rule_files: list | None = None,
+    rule_mode: str = "add",
     domain_controller: str | None = None,
     hostnames: dict[str, str] | None = None,
     requested_by: str = "brain",
@@ -187,11 +196,21 @@ def create_snaffle(
     name). `file_list` adds a row for every share, folder and file the walk saw, hit or not: the
     plan carries the first thousand (names, sizes, times) and counts every one, per share.
     `timeout_s` is the wait on one connection, in seconds (30 by default).
+    `rule_files` are the operator's own rule files ([{name, text}], Snaffler's rule-file form),
+    `rule_mode` "add" (laid over Snaffler's default set; a rule with a default's name takes its
+    place) or "replace" (they are the whole set, as Snaffler's -p). They are the operator's to
+    give: the plan is refused them when the assistant asks for it (requested_by "brain"). They are
+    read and checked whole when the plan is made -- by the classifier's own reader, against what
+    the classifier implements -- so nothing is asked of any host before a rule that would not
+    act is refused, the file and the key named. They are not Snaffler's rules and CORVUS does not
+    vouch for them; their text is on the plan, for the operator to approve what they see.
     Scope, the autonomy ceiling and operator approval gate it."""
     from .engine import PlaybookError  # local import avoids an import cycle at module load
 
     if "snaffle" not in engine.playbooks:
         raise PlaybookError("the snaffle playbook is not available")
+    if rule_files and requested_by == "brain":
+        raise PlaybookError("rule_files are the operator's own rules: the assistant cannot give them to a plan")
     if user_names_from_directory:
         if user_names:
             raise PlaybookError("give user_names, or user_names_from_directory, not both")
@@ -208,6 +227,8 @@ def create_snaffle(
             protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
             keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
             dry_run=dry_run, file_list=file_list, timeout_s=timeout_s,
+            rule_files=[snaffle.RuleFile(**file) if isinstance(file, dict) else file for file in rule_files] if rule_files else None,
+            rule_mode=rule_mode,
         )
     except ValueError as exc:
         raise PlaybookError(str(exc).replace("Value error, ", "")) from exc
@@ -227,6 +248,13 @@ def create_snaffle(
     status, note = PlanStatus.pending_approval, ""
     if not allowed:
         status, note = PlanStatus.blocked, f"The scope policy does not allow reading shares on {', '.join(spec.hosts)}."
+    if spec.rule_files:
+        # on the approval card: whose rules these are and which, so the operator approves what they see
+        whose = snaffle.rule_summary(spec)
+        note = (note + " | " if note else "") + (
+            "The operator's own rule files, not Snaffler's: %d file%s, %s Snaffler's default set (%s: %s)." % (
+                whose["files"], "s" if whose["files"] > 1 else "", "replacing" if spec.rule_mode == "replace" else "laid over",
+                "rules" if len(whose["names"]) > 1 else "rule", ", ".join(whose["names"])[:300]))
     step = StepState(
         id="snaffle", title=f"Classify the shares of {len(spec.hosts)} host{'s' if len(spec.hosts) > 1 else ''}",
         tool=snaffle.TOOL, targets_from="plan.targets", acting=spec.model_dump(mode="json"),
@@ -266,6 +294,9 @@ def create_snaffle(
             "keep_files": spec.keep_files, "keep_max_files": spec.keep_max_files if spec.keep_files else 0,
             "user_names": len(spec.user_names or []), "user_names_from_directory": user_names_from_directory,
             "dry_run": spec.dry_run, "file_list": spec.file_list, "timeout_s": spec.timeout_s,
+            # the operator's own rules: the mode, each file's name and digest, and the rules among them
+            "rules": snaffle.rule_summary(spec) or None,
+            "rule_mode": spec.rule_mode if spec.rule_files else None, "rule_files": len(spec.rule_files or []),
             # what AUTH_SYS asserts over NFS: no secret, so it is on record like the command is
             "nfs": ({"uid": spec.nfs_uid, "gid": spec.nfs_gid, "gids": spec.nfs_gids,
                      "privport": spec.nfs_privport} if spec.protocol == "nfs" else None),

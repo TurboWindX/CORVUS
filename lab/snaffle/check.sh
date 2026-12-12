@@ -32,6 +32,8 @@
 # (KeepDomainUserNames), 17 files kept and the disk image over the limit, in a third file. Run 7: a
 # dry run (--dry-run: no file opened, 13 lines, each one of the golden file's but for the content
 # library's own) and a listing (--filelist: 44 rows, a fourth file), with --timeout on the command line.
+# Run 8: an operator's own rule files, laid over Snaffler's set (--add-rules: 27 lines) and replacing
+# it (--rules: 8 lines).
 TARGET="${TARGET:-127.0.0.1}"
 PASSWORD="${PASSWORD:-P@ss-w0rd-7}"
 SECRET="$(/opt/impacket/bin/python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PASSWORD")"
@@ -283,6 +285,72 @@ grep -q "dry-run opens no file, so it can keep none (-m)" /ws/dry/refused || { e
 [ -d /ws/dry/k ] && { echo "   no keeping directory was expected"; dry=1; }
 echo "exit $dry"
 
+echo "== 8. the operator's own rule files: laid over Snaffler's set (--add-rules), and replacing it (--rules)"
+# What the plan hands the classifier when an operator gives rule files (rule_files): a directory in
+# the job's workspace. Two rules of the operator's own: report a readme by its name (Yellow), and
+# do not enter a folder called certs. Laid over Snaffler's set: the golden file's 31 lines less
+# the five under public\certs, and the readme's. Replacing it: the seven shares' own lines (print$
+# is walked then too: nothing discards it) and the readme's, and nothing else.
+mkdir -p /ws/rules-add /ws/rules-only /ws/r-add /ws/r-only
+cat > /ws/rules-add/operator.toml <<'EOF'
+[[ClassifierRules]]
+EnumerationScope = "FileEnumeration"
+RuleName = "KeepReadmeByFileName"
+MatchAction = "Snaffle"
+Description = "an operator's rule, for the lab: a readme is worth a look"
+MatchLocation = "FileName"
+WordListType = "Exact"
+WordList = ["readme.txt"]
+Triage = "Yellow"
+
+[[ClassifierRules]]
+EnumerationScope = "DirectoryEnumeration"
+RuleName = "DiscardCertsFolder"
+MatchAction = "Discard"
+Description = "an operator's rule, for the lab: do not enter a folder called certs"
+MatchLocation = "FilePath"
+WordListType = "Contains"
+WordList = ["certs"]
+EOF
+cat /ws/rules-add/operator.toml > /ws/rules-only/operator.toml
+timeout 300 $OURS $FLAGS -b /ws/dl -o /ws/r-add --shares "$LIST" --add-rules /ws/rules-add "$URL" "$TARGET"; echo "exit $? (laid over)"
+timeout 300 $OURS $FLAGS -b /ws/dl -o /ws/r-only --shares "$LIST" --rules /ws/rules-only "$URL" "$TARGET"; echo "exit $? (replacing)"
+rules=0
+echo "-- laid over Snaffler's set, against the golden file:"
+python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/r-add/Snaffler_2*[0-9].tsv | cut -c1-190
+echo "-- replacing it: the lines, by kind, triage and rule:"
+cut -f2,3,4 /ws/r-only/Snaffler_2*[0-9].tsv | sort | uniq -c
+echo "   error lines with Snaffler's rules discarded along: $(cat /ws/r-only/Snaffler_error_*.tsv | wc -l | tr -d ' ')"
+cat > /ws/rules-add/expected.py <<'PY'
+import sys
+sys.path.insert(0, "/repo/lab/snaffle")
+import compare
+_, golden = compare.read_golden("/repo/lab/snaffle/golden.tsv")
+written = compare.read_results(sys.argv[2])
+readme = ("Yellow", "KeepReadmeByFileName", "[File]", r"\<host>\public\readme.txt")   # as compare.py writes a path without its host
+if sys.argv[1] == "add":
+    missing = sorted(set(golden) - set(written))
+    extra = sorted(set(written) - set(golden))
+    changed = sorted(k for k in set(golden) & set(written) if golden[k] != written[k])
+    good = (len(missing) == 5 and all(k[1] == "RelayCertByExtension" and "certs" in k[3] for k in missing)
+            and extra == [readme] and not changed)
+    print("   golden file's lines not written: %d (all the certificate rule's under the folder the operator discards: %s) | "
+          "extra: %s | any other line changed: %s" % (len(missing), all("certs" in k[3] for k in missing),
+                                                     [compare.show(k) for k in extra], len(changed)))
+else:
+    # print$ is walked here too: nothing discards it once Snaffler's rules are gone
+    shares = ["\\<host>\\" + name for name in ("scripts", "Users", "SYSVOL", "public", "ADMIN$", "print$", "SCCMContentLib$")]
+    expected = [("Green", "ReadableShare", "[Share]", share) for share in shares] + [readme]
+    good = sorted(written) == sorted(expected)
+    print("   written: %d lines | expected: the seven shares' own (print$ too: nothing discards it) and the readme's (%d)" % (
+        len(written), len(expected)))
+sys.exit(0 if good else 1)
+PY
+python /ws/rules-add/expected.py add /ws/r-add/Snaffler_2*[0-9].tsv || { echo "   laid over: the golden file's lines less the five under certs, and the readme's, were expected"; rules=1; }
+[ "$(cat /ws/r-add/Snaffler_2*[0-9].tsv | wc -l | tr -d ' ')" = "27" ] || { echo "   27 lines were expected laid over"; rules=1; }
+python /ws/rules-add/expected.py replace /ws/r-only/Snaffler_2*[0-9].tsv || { echo "   replacing: only the shares' own lines and the readme's were expected"; rules=1; }
+echo "exit $rules"
+
 echo "== through the runner's own job (lab/snaffle/plan.py)"
 cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD" "${NFSTARGET:-}"
 plan=$?
@@ -290,7 +358,12 @@ echo "plan exit $plan"
 # exit 0: every case shown and every line right. 1: a line differs, is missing or is extra, or a
 # job did not end as it should. 2: all of that is right, but a case could not be shown (the Samba
 # share list would not wake; the NFS server was not given).
-[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$dry" = 0 ] && [ "$plan" = 0 ] || exit 1
+# (and say which one: a bare exit 1 sent one run looking through 400 lines for nothing)
+for flag in first code one kerb over keep dry rules plan; do
+    eval "value=\$$flag"
+    [ "$value" = 0 ] || echo "== exit 1: the case that failed is $flag (its value: $value)"
+done
+[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$dry" = 0 ] && [ "$rules" = 0 ] && [ "$plan" = 0 ] || exit 1
 [ "$unshown" = 0 ] || { echo "== exit 2: right, but the listing case is NOT SHOWN in this run (run it again)"; exit 2; }
 [ -n "${NFSTARGET:-}" ] || { echo "== exit 2: right, but NFS is NOT SHOWN in this run (give NFSTARGET)"; exit 2; }
 echo "== exit 0: every case shown"

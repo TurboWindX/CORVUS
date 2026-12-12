@@ -107,6 +107,29 @@ is the authority for what it does):
   * THE TIMEOUT (`timeout_s`; --timeout). The seconds any one wait on a connection may last, for
     every request over SMB and over NFS: 30 by default, 5 to 600. It is a wait for an answer,
     not a limit on the run (the job has its own). It is passed as it stands, so the command shows it.
+  * THE OPERATOR'S OWN RULES (`rule_files`, `rule_mode`; --add-rules, or --rules). Rule files in
+    Snaffler's rule-file form, [{name, text}], laid over Snaffler's default set ("add", the
+    default: a rule with a default's name takes its place) or replacing it ("replace", Snaffler's
+    -p). WHOSE RULES THESE ARE: the operator's own, given on the API with the operator's token;
+    the assistant's tool has no such parameter, and a plan asked for by the assistant is refused
+    them. CORVUS does not vouch for them and they are not Snaffler's. Their text is on the plan,
+    for the operator to approve what they see, and the job writes them into its workspace, where
+    the classifier reads them (the workspace dies with the job). WHAT A RULE MAY SAY: what this
+    classifier implements and nothing more -- checked when the plan is made, by the classifier's
+    own reader, before anything is asked of any host. EnumerationScope: ShareEnumeration,
+    DirectoryEnumeration, FileEnumeration, ContentsEnumeration, PostMatch. MatchAction: Discard,
+    Snaffle, Relay, CheckForKeys (Snaffler's SendToNextScope and EnterArchive are not read here).
+    MatchLocation, by scope: a share's ShareName; a folder's FilePath; a file's FileName,
+    FileExtension or FilePath; a content rule's FileContentAsString; a PostMatch rule's FileName or
+    FilePath (FileContentAsBytes, FileLength and FileMD5 are not read here, and no key the engine
+    does not know is passed over in silence). WordListType: Exact, EndsWith, StartsWith, Regex,
+    Contains. Triage: Black, Red, Yellow, Green, Gray. A content rule must be reached: some Relay
+    rule among the files must name it, and a relay's targets must exist. Each rule is named once
+    among the files. A rule that would be accepted and never act is refused instead, the file and
+    the key named. WHAT IS NOT CHECKED: a pattern that compiles and backtracks badly on a real
+    file. That is the operator's too: it stalls the run until the job's own timeout ends it, and
+    Python's regular expressions cannot be interrupted, so there is no cheap test for it here.
+    The result and the evidence say whose rules ran (mode, files, their rules' names, digests).
   * Kerberos, on the convention of tools/fileread.py and tools/secretsdump.py: a password or an
     NT hash is an NTLM login; an AES key (a depot `key`) or a ticket (a depot `ticket`) is a
     Kerberos login, and then the plan also carries `domain_controller` (the DC's address: the job
@@ -230,6 +253,13 @@ TIMEOUT_S = 30               # seconds a wait on one connection may last; the cl
 TIMEOUT_MIN, TIMEOUT_MAX = 5, 600
 LISTING_ROWS = 1000          # the most listing rows a plan's result carries; every row is still counted
 LISTING_KINDS = ("Share", "Dir", "File", "Cut")
+# The operator's own rule files (CUSTOM RULES): their text rides the plan, the job writes them into
+# its workspace and the classifier reads them there (--add-rules, or --rules when they replace
+# Snaffler's set). Checked whole, against what the classifier implements, when the plan is made.
+RULE_FILES_MAX = 40
+RULE_FILE_BYTES = 64 * 1024
+RULE_MODES = ("add", "replace")
+_RULE_FILE_NAME = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,70}\.toml$")
 
 # Snaffler's triage, most urgent first. A hit is kept when its triage is at or above `min_triage`.
 TRIAGE = ("black", "red", "yellow", "green", "gray")
@@ -324,6 +354,84 @@ def _check_dry(spec) -> None:
         raise ValueError("dry_run opens no file, so no text is read: leave user_names out")
 
 
+class RuleFile(BaseModel):
+    """One rule file of the operator's own, as Snaffler's rule files are written (a
+    [[ClassifierRules]] array). `name` is a file's name and nothing more: no directory, no path
+    separator, ending .toml; the job writes it under its workspace's rules directory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=6, max_length=78)
+    text: str = Field(min_length=1, max_length=RULE_FILE_BYTES)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        if not _RULE_FILE_NAME.match(value):
+            raise ValueError("a rule file's name is letters, digits, dot, dash or underscore, ending .toml, with no path in it")
+        return value
+
+    @field_validator("text")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("a rule file is text")
+        return value
+
+
+def _check_rule_files(value: list[RuleFile] | None) -> list[RuleFile] | None:
+    """The rule files' shape: each name once, whatever the letter case (two files cannot share a
+    directory under one name)."""
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("rule_files: name at least one rule file, or leave it out for Snaffler's set alone")
+    seen = [file.name.lower() for file in value]
+    if len(set(seen)) != len(seen):
+        raise ValueError("rule_files: each file once")
+    return value
+
+
+def _check_rule_mode(value: str) -> str:
+    value = value.strip().lower()
+    if value not in RULE_MODES:
+        raise ValueError("rule_mode: add (the rules are laid over Snaffler's set) or replace (they are the whole set)")
+    return value
+
+
+def check_rules(spec) -> None:
+    """Called from each model's _coherent: the operator's rule files read by the classifier's own
+    reader, whole, against what the classifier implements, as they will be laid over Snaffler's
+    default set or replace it. Nothing is asked of any host first. The reader is imported here and
+    not at the top: it is stdlib-only and stands alone, as the classifier runs it in the image."""
+    if not spec.rule_files:
+        if spec.rule_mode != "add":
+            raise ValueError("rule_mode goes with rule_files")
+        return
+    from ..shareclass import RuleSet, read_rule_files
+
+    files = [(file.name, file.text) for file in spec.rule_files]
+    try:
+        read_rule_files(files) if spec.rule_mode == "replace" else RuleSet.load().with_rules(files, False)
+    except ValueError as exc:
+        raise ValueError("rule_files, " + str(exc)) from exc
+
+
+def rule_summary(spec, digests: bool = True) -> dict:
+    """What the result and the evidence say of the operator's rules: the mode, the files, and the
+    names of the rules among them, so a reader of the hits knows which rule names are not Snaffler's.
+    With `digests`, the SHA-256 of each file's text, for the evidence log."""
+    if not spec.rule_files:
+        return {}
+    from ..shareclass import read_rule_files
+
+    given = read_rule_files([(file.name, file.text) for file in spec.rule_files])
+    said = {"mode": spec.rule_mode, "files": len(spec.rule_files), "names": [rule.name for rule in given]}
+    if digests:
+        said["sha256"] = {file.name: hashlib.sha256(file.text.encode("utf-8")).hexdigest() for file in spec.rule_files}
+    return said
+
+
 def _check_nfs(spec) -> None:
     """Called from each model's _coherent: what goes with NFS, and what must be left at its default
     for SMB. NFS has no login here: AUTH_SYS asserts a uid and gids and proves nothing."""
@@ -385,6 +493,8 @@ class SnaffleSpec(BaseModel):
     dry_run: bool = False        # open no file: the shares are walked and every file judged by its name alone
     file_list: bool = False      # a row for every share, folder and file the walk saw, hit or not
     timeout_s: int = Field(default=TIMEOUT_S, ge=TIMEOUT_MIN, le=TIMEOUT_MAX)   # a wait on one connection, in seconds
+    rule_files: list[RuleFile] | None = Field(default=None, max_length=RULE_FILES_MAX)   # the operator's own rules
+    rule_mode: str = "add"       # add: laid over Snaffler's set, a rule with a default's name taking its place; replace: these alone
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
@@ -396,6 +506,8 @@ class SnaffleSpec(BaseModel):
     _numbers = field_validator("nfs_uid", "nfs_gid")(_check_number)
     _gids = field_validator("nfs_gids")(_check_gids)
     _users = field_validator("user_names")(_check_user_names)
+    _rules = field_validator("rule_files")(_check_rule_files)
+    _rule_mode = field_validator("rule_mode")(_check_rule_mode)
 
     @field_validator("credential_id", "ticket_id")
     @classmethod
@@ -418,6 +530,7 @@ class SnaffleSpec(BaseModel):
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleSpec:
         _check_dry(self)
+        check_rules(self)
         _check_nfs(self)
         if self.protocol == "nfs":
             if self.credential_id is not None or self.ticket_id is not None or self.domain is not None:
@@ -452,6 +565,7 @@ class SnaffleSpec(BaseModel):
             protocol=self.protocol, nfs_uid=self.nfs_uid, nfs_gid=self.nfs_gid, nfs_gids=self.nfs_gids or [],
             nfs_privport=self.nfs_privport, keep_files=self.keep_files, keep_max_files=self.keep_max_files,
             user_names=self.user_names, dry_run=self.dry_run, file_list=self.file_list, timeout_s=self.timeout_s,
+            rule_files=self.rule_files, rule_mode=self.rule_mode,
             **secret,
         )
 
@@ -485,6 +599,8 @@ class SnaffleRequest(TicketLogin, BaseModel):
     dry_run: bool = False        # open no file: the shares are walked and every file judged by its name alone
     file_list: bool = False      # a row for every share, folder and file the walk saw, hit or not
     timeout_s: int = Field(default=TIMEOUT_S, ge=TIMEOUT_MIN, le=TIMEOUT_MAX)   # a wait on one connection, in seconds
+    rule_files: list[RuleFile] | None = Field(default=None, max_length=RULE_FILES_MAX)   # the operator's own rules
+    rule_mode: str = "add"       # add: laid over Snaffler's set, a rule with a default's name taking its place; replace: these alone
     max_hits: int = Field(default=MAX_HITS, ge=1, le=1000)
     # exactly one login over SMB, none over NFS (ccache_b64 comes with TicketLogin)
     password: str | None = None
@@ -506,10 +622,13 @@ class SnaffleRequest(TicketLogin, BaseModel):
     _numbers = field_validator("nfs_uid", "nfs_gid")(_check_number)
     _gids = field_validator("nfs_gids")(_check_gids)
     _users = field_validator("user_names")(_check_user_names)
+    _rules = field_validator("rule_files")(_check_rule_files)
+    _rule_mode = field_validator("rule_mode")(_check_rule_mode)
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleRequest:
         _check_dry(self)
+        check_rules(self)
         _check_nfs(self)
         kinds = [self.password is not None, self.nt_hash is not None, self.aes_key is not None, self.use_ccache]
         if self.protocol == "nfs":
@@ -586,7 +705,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
 
 
 def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False,
-              users_file: str | None = None) -> list[str]:
+              users_file: str | None = None, rules_dir: str | None = None) -> list[str]:
     """The share classifier's command line for the hosts. Results and errors go under `out_dir`, inside the
     job's workspace; a file it reads to look inside is held in its memory and never written. With
     `shares`, only those are walked, asked for by name; without it the host's own list is. With
@@ -594,9 +713,12 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     it), 48 KiB each and at most keep_max_files of them; with `user_names`, they are read from
     `users_file`, which the job wrote into its workspace (they are too many for a command line).
     `dry_run` passes --dry-run (no file is opened), `file_list` --filelist, and `timeout_s` is the
-    wait on one connection (--timeout), passed as it stands so the command shows it."""
+    wait on one connection (--timeout), passed as it stands so the command shows it. The operator's
+    rule files are read from `rules_dir` (--add-rules; --rules when they replace Snaffler's set)."""
     if req.user_names and not users_file:
         raise ValueError("user_names need users_file: the job writes them into its workspace")
+    if req.rule_files and not rules_dir:
+        raise ValueError("rule_files need rules_dir: the job writes them into its workspace")
     named = ",".join(req.shares) if req.shares else None
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
@@ -608,6 +730,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         *(["--shares", named] if named else []),
         *(["--dry-run"] if req.dry_run else []),
         *(["--filelist"] if req.file_list else []),
+        *(["--rules" if req.rule_mode == "replace" else "--add-rules", rules_dir] if req.rule_files else []),
         # a Kerberos login: the KDC by address, and each host by the name its ticket is for
         *(["--dc", req.domain_controller, "--hostnames", req.named()] if req.kerberos() else []),
         *(["-m", base, "-l", str(KEEP_BYTES), "--keep-count", str(req.keep_max_files)] if req.keep_files else []),
@@ -620,7 +743,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     # (on Windows it would carry a colon and backslashes): both are exempt from the structural
     # check; the share names are checked where the request is made (a share may be named with
     # spaces, a dollar or brackets). Every other argument must be plain.
-    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, users_file}
+    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, users_file, rules_dir}
     for arg in argv:
         if arg in exempt:
             continue
@@ -632,7 +755,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
 def render_command(req: SnaffleRequest) -> str:
     """The command the plan shows."""
     return " ".join(build_argv(req, out_dir="<workspace>/out", base="<workspace>/dl", mask=True,
-                                users_file="<workspace>/users.txt"))
+                                users_file="<workspace>/users.txt", rules_dir="<workspace>/rules"))
 
 
 # -- reading what the classifier wrote -------------------------------------------------------------------------------------------------------------------------------
@@ -749,6 +872,15 @@ def collect(lines: list[str], *, hosts: set[str], min_triage: str, max_hits: int
 def write_users(path: Path, names: list[str]) -> None:
     """The account names for the classifier, one a line, inside the job's workspace."""
     path.write_text("\n".join(name for name in names if name.strip()) + "\n", encoding="utf-8", newline="\n")
+
+
+def write_rules(directory: Path, files: list[RuleFile]) -> None:
+    """The operator's rule files, by their own names, under a directory of the job's workspace.
+    A name is a file's name and nothing else (RuleFile refuses a path), so each lands directly
+    under the directory."""
+    directory.mkdir(parents=True, exist_ok=False)
+    for file in files:
+        (directory / file.name).write_text(file.text, encoding="utf-8", newline="\n")
 
 
 def read_file_rows(out_dir: Path) -> list[dict]:

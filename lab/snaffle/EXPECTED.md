@@ -183,6 +183,29 @@ on these files held in memory.
    pySnaffler's dry run was "enumeration only" and still said what it would have downloaded; this
    one opens nothing, and says how many files a rule would have read (19 here: the scripts, the
    config, the certificates).
+8. **An operator's own rule files**, as `--add-rules DIR` (laid over Snaffler's set) and as
+   `--rules DIR` (replacing it). Not Snaffler.exe's parity so much as the plan's: the classifier
+   has read a rule directory from its first day, and until 2026-12-12 a plan could not hand it
+   one. The file holds two rules of the operator's own, in Snaffler's rule-file form:
+   `KeepReadmeByFileName` (FileEnumeration, by file name, `readme.txt`, Yellow) and
+   `DiscardCertsFolder` (DirectoryEnumeration, Discard, a path containing `certs`).
+   * laid over: 27 lines, and `compare.py` against the golden file names exactly what differs --
+     MISSING the five Red `RelayCertByExtension` lines under `public\certs` (the operator's rule
+     keeps the walk out of that folder), EXTRA one, Yellow `KeepReadmeByFileName` on
+     `public\readme.txt`, and no other line changed;
+   * replacing: 8 lines -- the seven shares' own Green `ReadableShare` lines and the readme's, and
+     nothing else. Seven, not six: `print$` is walked now, because the rule that discards it was
+     Snaffler's and Snaffler's rules are gone. The lab's first expectation here was six, and the
+     server was right.
+   The plan's side of it (`plan.py`, twice more): 21 hits laid over and the readme's hit alone
+   when replacing, the command naming `<workspace>/rules`, and each result saying whose rules ran.
+
+   WHOSE RULES THESE ARE, and what the plan does with them, is said where the plan is made
+   (`tools/snaffle.py`, "THE OPERATOR'S OWN RULES"): the operator's own, given with the operator's
+   token; never the assistant's; read strictly, against what this classifier implements, when the
+   plan is made. Snaffler's own 85 rule files pass that reading whole but for one:
+   `KeepS3UriPrefixInCode` is a content rule that no relay rule names, so it never runs, here or
+   in Snaffler (`tests/test_shareclass.py`).
 
 `check.sh` is run in a fresh container each time and refuses to run twice in one: nothing of an
 earlier run may be read as this one's, and the script removes no directory.

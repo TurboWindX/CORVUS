@@ -1308,3 +1308,215 @@ def test_the_plan_carries_the_listing_and_says_it_was_a_dry_run(settings, runner
                                                     "credential_id": credential, "dry_run": True, "file_list": True})
         assert asked.get("plan_id"), asked
         assert "--timeout 30 --dry-run --filelist" in c.harness.store.plans[asked["plan_id"]].steps[0].command
+
+
+# -- the operator's own rule files, on the plan ----------------------------------------------------------------
+
+RULE = chr(92)
+
+
+def _rule_text(**row) -> str:
+    """One rule as Snaffler's rule files hold it. A list is written with TOML literal strings, so a
+    pattern's backslash is itself."""
+    lines = ["[[ClassifierRules]]"]
+    for key, value in row.items():
+        if isinstance(value, list):
+            lines.append("%s = [%s]" % (key, ", ".join("'%s'" % item for item in value)))
+        else:
+            lines.append('%s = "%s"' % (key, value))
+    return "\n".join(lines) + "\n"
+
+
+BACKUPS = _rule_text(EnumerationScope="FileEnumeration", RuleName="KeepBackupsByExtension", MatchAction="Snaffle",
+                     Description="an operator's rule", MatchLocation="FileExtension", WordListType="Exact",
+                     WordList=[RULE + ".bak", RULE + ".old"], Triage="Yellow")
+RELAY = _rule_text(EnumerationScope="FileEnumeration", RuleName="RelayNotesToFileContent", MatchAction="Relay",
+                   MatchLocation="FileExtension", WordListType="Exact", WordList=[RULE + ".notes"], Triage="Yellow",
+                   RelayTargets=["FindTotpInNotes"]) + _rule_text(
+    EnumerationScope="ContentsEnumeration", RuleName="FindTotpInNotes", MatchAction="Snaffle",
+    MatchLocation="FileContentAsString", WordListType="Regex", WordList=["totp[-_ ]?secret"], Triage="Red")
+IDLE = _rule_text(EnumerationScope="FileEnumeration", RuleName="LooksLikeARule", MatchAction="SendToNextScope",
+                  MatchLocation="FileName", WordList=["a"], Triage="Red")
+LONELY = _rule_text(EnumerationScope="ContentsEnumeration", RuleName="Lonely", MatchAction="Snaffle",
+                    MatchLocation="FileContentAsString", WordListType="Regex", WordList=["a"], Triage="Red")
+RULES = [snaffle.RuleFile(name="backups.toml", text=BACKUPS), snaffle.RuleFile(name="relay.toml", text=RELAY)]
+
+
+def test_a_plan_can_take_the_operators_rule_files_and_refuses_what_would_not_act():
+    asked = _req(rule_files=RULES)
+    assert [file.name for file in asked.rule_files] == ["backups.toml", "relay.toml"] and asked.rule_mode == "add"
+    argv = snaffle.build_argv(asked, out_dir="/ws/out", base="/ws/dl", rules_dir="/ws/rules")
+    assert argv[argv.index("--add-rules") + 1] == "/ws/rules" and "--rules" not in argv
+    assert "--add-rules <workspace>/rules -b <workspace>/dl" in snaffle.render_command(asked)
+    replacing = _req(rule_files=RULES, rule_mode="Replace")            # any letter case, kept as the two words
+    assert replacing.rule_mode == "replace"
+    argv = snaffle.build_argv(replacing, out_dir="/ws/out", base="/ws/dl", rules_dir="/ws/rules")
+    assert argv[argv.index("--rules") + 1] == "/ws/rules" and "--add-rules" not in argv
+    # nothing given: neither flag, no directory needed; given without a directory: refused
+    plain = snaffle.build_argv(_req(), out_dir="/ws/out", base="/ws/dl")
+    assert not {"--rules", "--add-rules"} & set(plain) and _req().rule_files is None
+    with pytest.raises(ValueError, match="rules_dir"):
+        snaffle.build_argv(asked, out_dir="/ws/out", base="/ws/dl")
+    # a file's name is a name and nothing else: no directory, no path, ending .toml
+    assert snaffle.RuleFile(name="a-b_1.toml", text=BACKUPS).name == "a-b_1.toml"
+    for bad_name in ("../x.toml", "dir" + B + "x.toml", "dir/x.toml", "x.txt", ".toml", "a b.toml", "x" * 90 + ".toml", "x.toml\x00"):
+        with pytest.raises(ValidationError, match="name"):           # whatever its fault, the name is what is refused
+            snaffle.RuleFile(name=bad_name, text=BACKUPS)
+    with pytest.raises(ValidationError):
+        snaffle.RuleFile(name="x.toml", text="")
+    with pytest.raises(ValidationError):
+        snaffle.RuleFile(name="x.toml", text=BACKUPS + "\x00")
+    with pytest.raises(ValidationError):
+        snaffle.RuleFile(name="x.toml", text="a" * (snaffle.RULE_FILE_BYTES + 1))
+    with pytest.raises(ValidationError):
+        snaffle.RuleFile(name="x.toml", text=BACKUPS, path="/etc")       # nothing else rides a rule file
+    # the shape: at most forty files, each once whatever the case; no mode without files
+    assert snaffle.RULE_FILES_MAX == 40 and snaffle.RULE_FILE_BYTES == 64 * 1024 and snaffle.RULE_MODES == ("add", "replace")
+    forty = [snaffle.RuleFile(name="r%d.toml" % number, text=BACKUPS.replace("KeepBackupsByExtension", "R%d" % number))
+             for number in range(40)]
+    assert len(_req(rule_files=forty).rule_files) == 40
+    with pytest.raises(ValidationError):
+        _req(rule_files=forty + [snaffle.RuleFile(name="r40.toml", text=BACKUPS.replace("KeepBackupsByExtension", "R40"))])
+    with pytest.raises(ValidationError, match="each file once"):
+        _req(rule_files=RULES + [snaffle.RuleFile(name="Backups.toml", text=BACKUPS.replace("KeepBackupsByExtension", "Other"))])
+    for bad in ({"rule_files": []}, {"rule_mode": "merge"}, {"rule_mode": "replace"}):
+        with pytest.raises(ValidationError, match="rule"):
+            _req(**bad)
+    # a rule that would not act is refused where the plan is made, the file and the key named
+    idle = [snaffle.RuleFile(name="idle.toml", text=IDLE)]
+    with pytest.raises(ValidationError) as refused:
+        _req(rule_files=idle)
+    said = str(refused.value)
+    assert "rule_files, idle.toml, rule 1: MatchAction must be one of Discard, Snaffle, Relay, CheckForKeys, which is what this classifier implements (it is 'SendToNextScope')" in said
+    with pytest.raises(ValidationError, match="idle.toml, rule 1: MatchLocation must be one this classifier matches for FileEnumeration"):
+        _req(rule_files=[snaffle.RuleFile(name="idle.toml", text=IDLE.replace('"SendToNextScope"', '"Snaffle"').replace('"FileName"', '"FileLength"'))])
+    with pytest.raises(ValidationError, match="lonely.toml, rule 1: a ContentsEnumeration rule runs only through a Relay rule"):
+        _req(rule_files=[snaffle.RuleFile(name="lonely.toml", text=LONELY)])
+    with pytest.raises(ValidationError, match="not TOML"):
+        _req(rule_files=[snaffle.RuleFile(name="x.toml", text="not toml [")])
+    # a relay may name a default rule while the default set stays, and may not when it is replaced
+    to_default = _rule_text(EnumerationScope="FileEnumeration", RuleName="RelayToDefault", MatchAction="Relay",
+                            MatchLocation="FileExtension", WordList=["a"], RelayTargets=["KeepCmdCredentials"])
+    _req(rule_files=[snaffle.RuleFile(name="r.toml", text=to_default)])
+    with pytest.raises(ValidationError, match="RelayTargets names a rule that is nowhere: KeepCmdCredentials"):
+        _req(rule_files=[snaffle.RuleFile(name="r.toml", text=to_default)], rule_mode="replace")
+    # the spec keeps them and passes them through; the summary names the rules and digests the files
+    spec = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", rule_files=RULES)
+    request = spec.to_request(password="x")
+    assert [file.text for file in request.rule_files] == [BACKUPS, RELAY] and request.rule_mode == "add"
+    said = snaffle.rule_summary(request)
+    assert said["mode"] == "add" and said["files"] == 2 and said["names"] == ["KeepBackupsByExtension", "RelayNotesToFileContent", "FindTotpInNotes"]
+    assert said["sha256"] == {"backups.toml": digest(BACKUPS.encode()), "relay.toml": digest(RELAY.encode())}
+    assert "sha256" not in snaffle.rule_summary(request, digests=False) and snaffle.rule_summary(_req()) == {}
+
+
+class _Rules:
+    """An answer that, when the classifier would run, reads the rule directory the command line
+    names: what the job wrote there, where."""
+
+    def __init__(self) -> None:
+        self.seen: dict = {}
+
+    def __call__(self, out_dir: Path) -> _Proc:
+        argv = self.spawns[-1]["argv"]
+        folder = Path(argv[argv.index("--add-rules") + 1])
+        self.seen["where"] = str(folder)
+        self.seen["files"] = sorted((path.name, path.read_text(encoding="utf-8")) for path in folder.iterdir())
+        return _wrote(_Proc("Total files downloaded: 0\n"))(out_dir)
+
+
+def test_the_job_writes_the_rule_files_into_its_workspace_and_says_whose_rules_ran(settings, monkeypatch, tmp_path):
+    answer = _Rules()
+    c, spawns = _runner(settings, monkeypatch, answer)
+    answer.spawns = spawns
+    state = _ran(c, _req(rule_files=RULES).model_dump(mode="json"))
+    assert state["status"] == "done", state.get("stderr")
+    (spawn,) = spawns
+    argv = spawn["argv"]
+    # when the classifier ran, the files were under the job's workspace, by their own names, as given
+    assert answer.seen["where"] == str(Path(spawn["cwd"]) / "rules") == argv[argv.index("--add-rules") + 1]
+    assert answer.seen["files"] == [("backups.toml", BACKUPS), ("relay.toml", RELAY)]
+    assert state["snaffle"]["rules"] == {"mode": "add", "files": 2, "names": ["KeepBackupsByExtension", "RelayNotesToFileContent", "FindTotpInNotes"]}
+    (spawn,) = spawns
+    argv = spawn["argv"]
+    assert argv[argv.index("--add-rules") + 1] == str(Path(spawn["cwd"]) / "rules")
+    folder = tmp_path / "rules"
+    snaffle.write_rules(folder, RULES)
+    assert sorted((path.name, path.read_text(encoding="utf-8")) for path in folder.iterdir()) == [
+        ("backups.toml", BACKUPS), ("relay.toml", RELAY)]
+    with pytest.raises(OSError):                                        # never over a directory that is there
+        snaffle.write_rules(folder, RULES)
+    # the directory was the job's own, and went with the workspace
+    assert not Path(spawn["cwd"]).exists() and "P@ss" not in str(state)
+    # a plan that gave none: no directory, no flag, nothing said of rules
+    c, spawns = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
+    state = _ran(c, _req().model_dump(mode="json"))
+    assert "rules" not in state["snaffle"] and not {"--rules", "--add-rules"} & set(spawns[0]["argv"])
+
+
+def test_the_plan_takes_the_operators_rules_and_refuses_them_from_the_assistant(settings, runner):
+    original = runner.run_snaffle
+
+    async def run_snaffle(request) -> dict:
+        base = await original(request)
+        if request.rule_files:
+            base["rules"] = snaffle.rule_summary(request, digests=False)
+        return base
+
+    runner.run_snaffle = run_snaffle
+    c = client(settings, runner)
+    credential = _ready(c)
+    login = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "credential_id": credential}
+    files = [{"name": "backups.toml", "text": BACKUPS}, {"name": "relay.toml", "text": RELAY}]
+    plan = c.post("/api/snaffle", json={**login, "rule_files": files}, headers=_h(c)).json()
+    assert plan["status"] == "pending_approval", plan
+    # on the approval card: the text the operator is to approve, and whose rules they are
+    assert plan["steps"][0]["acting"]["rule_files"] == files
+    assert "The operator's own rule files, not Snaffler's: 2 files, laid over Snaffler's default set (rules: " in plan["note"]
+    assert "KeepBackupsByExtension, RelayNotesToFileContent, FindTotpInNotes" in plan["note"]
+    assert "--add-rules <workspace>/rules -b <workspace>/dl" in plan["steps"][0]["command"]
+    made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert made["rules"] == {"mode": "add", "files": 2, "names": ["KeepBackupsByExtension", "RelayNotesToFileContent", "FindTotpInNotes"],
+                             "sha256": {"backups.toml": digest(BACKUPS.encode()), "relay.toml": digest(RELAY.encode())}}
+    assert (made["rule_mode"], made["rule_files"]) == ("add", 2)
+    done = _run(c, **login, rule_files=files)
+    assert done["status"] == "done", done["steps"][0].get("error")
+    asked = runner.snaffles[-1]
+    assert [file.name for file in asked.rule_files] == ["backups.toml", "relay.toml"] and asked.rule_mode == "add"
+    result = done["steps"][0]["result"]
+    assert result["rules"] == {"mode": "add", "files": 2, "names": ["KeepBackupsByExtension", "RelayNotesToFileContent", "FindTotpInNotes"]}
+    # replacing the default set: said so, on the card and on record
+    replacing = c.post("/api/snaffle", json={**login, "rule_files": files, "rule_mode": "replace"}, headers=_h(c)).json()
+    assert "2 files, replacing Snaffler's default set" in replacing["note"] and "--rules <workspace>/rules -b" in replacing["steps"][0]["command"]
+    made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert made["rules"]["mode"] == "replace" and made["rule_mode"] == "replace"
+    # a plan that gave none: nothing of rules anywhere
+    plain = _run(c, **login)
+    assert "rules" not in plain["steps"][0]["result"]
+    plain_made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"
+                  and row["payload"]["plan"] == plain["id"]][-1]["payload"]
+    assert plain_made["rules"] is None and plain_made["rule_mode"] is None and plain_made["rule_files"] == 0
+    # refused when the plan is made, with the file and the key named
+    for bad_files, said in (
+            ([{"name": "idle.toml", "text": IDLE}], "rule_files, idle.toml, rule 1: MatchAction must be one of Discard, Snaffle, Relay, CheckForKeys"),
+            ([{"name": "../no.toml", "text": BACKUPS}], "a rule file's name is letters, digits, dot, dash or underscore"),
+            ([{"name": "lonely.toml", "text": LONELY}], "rule_files, lonely.toml, rule 1: a ContentsEnumeration rule runs only through a Relay rule")):
+        refused = c.post("/api/snaffle", json={**login, "rule_files": bad_files}, headers=_h(c))
+        assert refused.status_code == 422, bad_files
+        assert said in refused.json()["detail"], refused.json()["detail"]
+    # the assistant cannot give rules to a plan, whatever it sends: the MCP tool has no such parameter
+    from turboharness.playbooks import acting_snaffle
+    from turboharness.playbooks.engine import PlaybookError
+    with pytest.raises(PlaybookError, match="rule_files are the operator's own rules: the assistant cannot give them"):
+        acting_snaffle.create_snaffle(c.harness.playbooks, HOSTS, "jdoe", credential, domain="corp.example", rule_files=files)
+    import asyncio
+
+    from turboharness.mcp_server import build_mcp
+    from turboharness.service import Harness
+
+    async def asked_of_the_assistant() -> str:
+        tool = next(tool for tool in await build_mcp(Harness(settings, runner=runner)).list_tools() if tool.name == "snaffle")
+        return json.dumps(tool.model_dump(mode="json"), default=str)      # its whole definition: parameters and text
+
+    shown = asyncio.run(asked_of_the_assistant())
+    assert "rule_files" not in shown and "rule_mode" not in shown and "hosts" in shown and "timeout_s" in shown

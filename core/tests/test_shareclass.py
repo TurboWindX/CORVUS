@@ -1822,3 +1822,169 @@ def test_a_dry_run_from_the_command_line_writes_hits_and_the_listing_and_reads_n
     assert "KeepCmdCredentials" not in results and "RelayCertByExtension" not in results
     assert "KeepVMDisksByExtension" in results
     assert capsys.readouterr().out.startswith("Dry run: no file was opened. Files listed: %d." % [r[0] for r in rows].count("File"))
+
+
+# -- the operator's own rule files --------------------------------------------------------------------------------
+
+RULE_BS = chr(92)
+
+
+def _rule(**row) -> str:
+    """One rule as Snaffler's rule files hold it. A list is written with TOML literal strings, so a
+    pattern's backslash is itself."""
+    lines = ["[[ClassifierRules]]"]
+    for key, value in row.items():
+        if isinstance(value, list):
+            lines.append("%s = [%s]" % (key, ", ".join("'%s'" % item for item in value)))
+        else:
+            lines.append('%s = "%s"' % (key, value))
+    return "\n".join(lines) + "\n"
+
+
+FILE_RULE = dict(EnumerationScope="FileEnumeration", MatchAction="Snaffle", MatchLocation="FileName", WordList=["a"], Triage="Red")
+BACKUPS = _rule(EnumerationScope="FileEnumeration", RuleName="KeepBackupsByExtension", MatchAction="Snaffle", Description="an operator's rule",
+                MatchLocation="FileExtension", WordListType="Exact", WordList=[RULE_BS + ".bak", RULE_BS + ".old"], Triage="Yellow")
+RELAY = _rule(EnumerationScope="FileEnumeration", RuleName="RelayNotesToFileContent", MatchAction="Relay",
+              MatchLocation="FileExtension", WordListType="Exact", WordList=[RULE_BS + ".notes"], Triage="Yellow",
+              RelayTargets=["FindTotpInNotes"]) + _rule(
+    EnumerationScope="ContentsEnumeration", RuleName="FindTotpInNotes", MatchAction="Snaffle",
+    MatchLocation="FileContentAsString", WordListType="Regex", WordList=["totp[-_ ]?secret"], Triage="Red")
+NO_CERTS = _rule(EnumerationScope="DirectoryEnumeration", RuleName="DiscardCertsFolder", MatchAction="Discard",
+                 MatchLocation="FilePath", WordListType="Contains", WordList=["certs"])
+UNREACHED = "KeepS3UriPrefixInCode.toml"
+
+
+def _snafflers_own() -> list:
+    import tomllib
+
+    return [(path.name, path.read_text(encoding="utf-8")) for path in sorted(sc.RULES_DIR.rglob("*.toml"))
+            if tomllib.loads(path.read_text(encoding="utf-8")).get("ClassifierRules")]
+
+
+def test_an_operators_rule_files_are_read_by_the_reader_that_reads_a_directory():
+    own = _snafflers_own()
+    # Snaffler's own rule files pass the strict reading whole, but for one: a content rule that no relay
+    # names, which never runs -- not in Snaffler either (its default set at commit 50ed783 carries it)
+    with pytest.raises(ValueError, match="KeepS3UriPrefixInCode.toml, rule 1: a ContentsEnumeration rule runs only through a Relay rule"):
+        sc.read_rule_files(own)
+    read = sc.read_rule_files([(name, text) for name, text in own if name != UNREACHED])
+    from_directory = [rule for rule in sc.RuleSet.read(sc.RULES_DIR) if rule.name != "KeepS3UriPrefixInCode"]
+    assert [(r.name, r.scope, r.action, r.location, r.triage, [p.pattern for p in r.patterns]) for r in read] == [
+        (r.name, r.scope, r.action, r.location, r.triage, [p.pattern for p in r.patterns]) for r in from_directory]
+    # a file that holds no rule is a file an operator did not mean to hand over
+    empty = next(sc.RULES_DIR.rglob("KeepShellScriptCredentials.toml")).read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="KeepShellScriptCredentials.toml: a rule file holds a"):
+        sc.read_rule_files([("KeepShellScriptCredentials.toml", empty)])
+    # nothing given: nothing read
+    assert sc.read_rule_files([]) == []
+
+
+def test_an_operators_rule_may_only_say_what_the_classifier_implements():
+    import re
+
+    def file_rule(**changes) -> str:
+        return _rule(**{**FILE_RULE, "RuleName": "R", **changes})
+
+    refused = {
+        "not TOML": ("not toml [", "not TOML a rule file is read from"),
+        "no rule": ("[ClassifierRules]\nx = 1", "a rule file holds a"),
+        "SendToNextScope": (file_rule(MatchAction="SendToNextScope"), "x.toml, rule 1: MatchAction must be one of Discard, Snaffle, Relay, CheckForKeys, which is what this classifier implements (it is 'SendToNextScope')"),
+        "EnterArchive": (file_rule(MatchAction="EnterArchive"), "MatchAction must be one of"),
+        "a scope that is not": (file_rule(EnumerationScope="Computers"), "EnumerationScope must be one of ShareEnumeration, DirectoryEnumeration, FileEnumeration, ContentsEnumeration, PostMatch"),
+        "FileLength": (file_rule(MatchLocation="FileLength"), "MatchLocation must be one this classifier matches for FileEnumeration: FileName, FileExtension, FilePath (it is 'FileLength')"),
+        "FileContentAsBytes on a file rule": (file_rule(MatchLocation="FileContentAsBytes"), "MatchLocation must be one this classifier matches"),
+        "MatchMD5": (file_rule(MatchMD5="ab"), "MatchMD5 is not a key this classifier reads"),
+        "a share by extension": (file_rule(EnumerationScope="ShareEnumeration", MatchLocation="FileExtension"), "MatchLocation must be one this classifier matches for ShareEnumeration: ShareName"),
+        "a folder by name": (file_rule(EnumerationScope="DirectoryEnumeration", MatchLocation="FileName"), "for DirectoryEnumeration: FilePath"),
+        "a triage that is not": (file_rule(Triage="Purple"), "Triage must be one of Black, Red, Yellow, Green, Gray (it is 'Purple')"),
+        "no location": (_rule(EnumerationScope="FileEnumeration", RuleName="R", MatchAction="Snaffle", WordList=["a"], Triage="Red"), "MatchLocation is missing"),
+        "no patterns": (file_rule(WordList=[]), "WordList is a list of patterns, at least one"),
+        "a pattern that does not compile": (_rule(EnumerationScope="ContentsEnumeration", RuleName="C", MatchAction="Snaffle", MatchLocation="FileContentAsString",
+                                      WordListType="Regex", WordList=["a("], Triage="Red"), "a pattern in WordList does not compile"),
+        "a content rule no relay reaches": (_rule(EnumerationScope="ContentsEnumeration", RuleName="C", MatchAction="Snaffle", MatchLocation="FileContentAsString",
+                                     WordListType="Regex", WordList=["a"], Triage="Red"), "a ContentsEnumeration rule runs only through a Relay rule that names it"),
+        "a relay to nowhere": (file_rule(MatchAction="Relay", RelayTargets=["Nope"]), "RelayTargets names a rule that is nowhere: Nope"),
+        "a relay without targets": (file_rule(MatchAction="Relay"), "a Relay rule names in RelayTargets"),
+        "relay targets on a plain rule": (file_rule(RelayTargets=["KeepCmdCredentials"]), "RelayTargets go with a Relay rule"),
+        "a name with a space and a slash": (file_rule(RuleName="a b/c"), "RuleName is a name of letters, digits, dot, dash or underscore"),
+        "CheckForKeys on a share": (file_rule(EnumerationScope="ShareEnumeration", MatchAction="CheckForKeys", MatchLocation="ShareName"), "CheckForKeys is for a FileEnumeration rule"),
+        "a list type that is not": (file_rule(WordListType="Glob"), "WordListType must be one of Exact, EndsWith, StartsWith, Regex, Contains"),
+        "a rule named twice in a file": (file_rule(RuleName="Twice") + file_rule(RuleName="Twice", WordList=["b"]), "x.toml, rule 1: a rule is named twice among the files (Twice)"),
+        "the same rule in two files": ("", "a.toml, rule 1: a rule is named twice among the files (KeepBackupsByExtension)"),
+    }
+    for label, (text, said) in refused.items():
+        files = [("a.toml", BACKUPS), ("b.toml", BACKUPS)] if label == "the same rule in two files" else [("x.toml", text)]
+        with pytest.raises(ValueError, match=re.escape(said)):
+            sc.read_rule_files(files)
+    # Snaffler's vocabulary beyond this engine's, named for what it is: never accepted and silently idle
+    assert sc.RULE_ACTIONS == ("Discard", "Snaffle", "Relay", "CheckForKeys")
+    assert sc.RULE_LOCATIONS["FileEnumeration"] == ("FileName", "FileExtension", "FilePath")
+    assert "FileLength" not in sc.RULE_LOCATIONS["FileEnumeration"] and "FileContentAsBytes" not in sc.RULE_LOCATIONS["ContentsEnumeration"]
+    assert "MatchMD5" not in sc.RULE_KEYS
+
+
+def test_the_operators_rules_are_laid_over_snafflers_or_replace_them():
+    base = sc.RuleSet.load()
+    assert len(base.all) == 88
+    laid = base.with_rules([("mine.toml", BACKUPS), ("relay.toml", RELAY), ("certs.toml", NO_CERTS)], False)
+    assert len(laid.all) == 92 and [rule.name for rule in laid.all.values()][:3] == [
+        "KeepBackupsByExtension", "RelayNotesToFileContent", "FindTotpInNotes"]
+    assert laid.all["KeepVMDisksByExtension"] is base.all["KeepVMDisksByExtension"] and base.all.get("KeepBackupsByExtension") is None
+    # a rule with a default's name takes its place, and nothing else moves
+    same_name = _rule(EnumerationScope="FileEnumeration", RuleName="KeepVMDisksByExtension", MatchAction="Snaffle", MatchLocation="FileExtension",
+                      WordList=[RULE_BS + ".vmdk"], Triage="Yellow")
+    over = base.with_rules([("keep.toml", same_name)], False)
+    assert len(over.all) == 88 and over.all["KeepVMDisksByExtension"].triage == "Yellow" and base.all["KeepVMDisksByExtension"].triage == "Red"
+    # replacing: the operator's rules and nothing else
+    only = base.with_rules([("mine.toml", BACKUPS), ("relay.toml", RELAY)], True)
+    assert sorted(only.all) == ["FindTotpInNotes", "KeepBackupsByExtension", "RelayNotesToFileContent"] and len(base.all) == 88
+    # a relay may name a default rule when the default set stays, and may not when it is replaced
+    to_default = _rule(EnumerationScope="FileEnumeration", RuleName="RelayToDefault", MatchAction="Relay", MatchLocation="FileExtension",
+                       WordList=["a"], RelayTargets=["KeepCmdCredentials"])
+    base.with_rules([("r.toml", to_default)], False)
+    with pytest.raises(ValueError, match="RelayTargets names a rule that is nowhere: KeepCmdCredentials"):
+        base.with_rules([("r.toml", to_default)], True)
+    # a Discard rule needs no triage
+    assert [rule.name for rule in sc.read_rule_files([("d.toml", NO_CERTS)])] == ["DiscardCertsFolder"]
+
+
+def test_the_operators_rules_run_in_the_walk_as_snafflers_do():
+    share = "pub" + BS
+    host = FakeHost(["pub"], {"pub": [sc.Entry("notes.notes", False, 40), sc.Entry("old.bak", False, 5), sc.Entry("keep.txt", False, 3),
+                                       sc.Entry("certs", True), sc.Entry("v.vmdk", False, 9)]},
+                    {share + "notes.notes": b"user alice\r\ntotp_secret = JBSWY3DPEHPK3PXP\r\nend",
+                     share + "old.bak": b"whatever", share + "keep.txt": b"abc", share + "v.vmdk": b"disk"},
+                    comments={"pub": "a public share"})
+    host.dirs[share + "certs"] = [sc.Entry("key.pem", False, 10)]
+    host.files[share + "certs" + BS + "key.pem"] = b"-----BEGIN PRIVATE KEY-----"
+    rules = sc.RuleSet.load().with_rules([("mine.toml", BACKUPS), ("relay.toml", RELAY), ("certs.toml", NO_CERTS)], False)
+    hits, errors, _ = run(host, rules=rules)
+    # laid over: Snaffler's lines (the disk image; the .bak, which its own rule reports too), the
+    # operator's by extension, the relay's content rule with the text around its match, and nothing
+    # under the folder it discards
+    assert sorted(tripped(hits)) == sorted([
+        ("Red", "KeepVMDisksByExtension", "[File]", unc(share + "v.vmdk")),
+        ("Yellow", "KeepDatabaseByExtension", "[File]", unc(share + "old.bak")),
+        ("Yellow", "KeepBackupsByExtension", "[File]", unc(share + "old.bak")),
+        ("Red", "FindTotpInNotes", "[File]", unc(share + "notes.notes"))])
+    assert texts(hits)["FindTotpInNotes"] == "totp_secret" and errors == []
+    assert "key.pem" not in str(hits) + str(errors) and unc(share + "certs") not in str(hits) + str(errors)
+    # replacing: only what the operator's rules say
+    only = sc.RuleSet.load().with_rules([("mine.toml", BACKUPS), ("relay.toml", RELAY), ("certs.toml", NO_CERTS)], True)
+    hits, errors, _ = run(host, rules=only)
+    assert sorted(tripped(hits, every=True)) == sorted([
+        ("Yellow", "KeepBackupsByExtension", "[File]", unc(share + "old.bak")),
+        ("Red", "FindTotpInNotes", "[File]", unc(share + "notes.notes")),
+        ("Green", "ReadableShare", "[Share]", unc("pub"))])
+    # a dry run judges by name with the operator's rules too: the content rule gives no line
+    dry, _, stats = run(host, rules=rules, dry_run=True)
+    assert sorted(tripped(dry)) == sorted([
+        ("Red", "KeepVMDisksByExtension", "[File]", unc(share + "v.vmdk")),
+        ("Yellow", "KeepDatabaseByExtension", "[File]", unc(share + "old.bak")),
+        ("Yellow", "KeepBackupsByExtension", "[File]", unc(share + "old.bak"))])
+    assert stats.read_for == 2 and stats.hit == 2       # to be read: the notes and the .bak; by name: the .bak and the disk image
+    # from the command line: a directory of the files, read as the run reads it
+    parsed = sc.build_parser().parse_args(["--add-rules", "/ws/rules", "smb2+ntlm-password://a:b@h", "10.0.0.9"])
+    assert (parsed.add_rules, parsed.rules) == ("/ws/rules", "")
+    parsed = sc.build_parser().parse_args(["--rules", "/ws/rules", "smb2+ntlm-password://a:b@h", "10.0.0.9"])
+    assert (parsed.add_rules, parsed.rules) == ("", "/ws/rules")

@@ -1325,8 +1325,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             if req.user_names:
                 users_file = workdir / "users.txt"       # too many for a command line; the job's own workspace
                 snaffle.write_users(users_file, req.user_names)
+            rules_dir = None
+            if req.rule_files:
+                # the operator's own rule files: into the job's workspace too, under their own names
+                # (RuleFile refuses a path for one), and read by the classifier from there
+                rules_dir = workdir / "rules"
+                snaffle.write_rules(rules_dir, req.rule_files)
             out = await _exec(job, snaffle.build_argv(req, out_dir=str(out_dir), base=str(base), users_file=users_file
-                                                      and str(users_file)), workdir=workdir)
+                                                      and str(users_file), rules_dir=str(rules_dir) if rules_dir else None),
+                              workdir=workdir)
             if out is None:
                 return
             lines, errors = snaffle.read_results(out_dir)
@@ -1347,6 +1354,9 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 # a count over every row. The listing file dies with the workspace.
                 result["listed"] = snaffle.read_listing(out_dir, hosts={host.lower() for host in req.hosts})
             result["dry_run"] = req.dry_run
+            if req.rule_files:
+                # whose rules ran: the mode, the files and the rules among them (names, no text)
+                result["rules"] = snaffle.rule_summary(req, digests=False)
             result["stats"] = (out or "").strip().splitlines()[-1][:200] if (out or "").strip() else ""
             if job["returncode"] not in (0, None) and not lines:
                 # the tool died and said why in its error output; the URL carries the login

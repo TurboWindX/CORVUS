@@ -81,10 +81,11 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
   --no-known-shares          when the host will not list its shares, do not ask for the
                              well-known names (it is done by default)
   --rules DIR                Snaffler rule files (.toml) that REPLACE the default rule set
-                             (what Snaffler's -p does); the plan passes nothing here yet
+                             (what Snaffler's -p does); the plan passes the operator's own here
+                             when the plan says rule_mode replace
   --add-rules DIR            rule files laid OVER the default set: one with a default rule's
                              name takes its place, any other is added in front; the plan passes
-                             nothing here yet
+                             the operator's own here (rule_files)
   <url> <host>...            the login, then the hosts; the URL's own host is not a target
   -m DIR                     keep every file a rule hit, under DIR, up to -l bytes each
   -l BYTES                   the largest file kept (Snaffler's -l: 10 MB; the plan passes 48 KiB)
@@ -229,11 +230,25 @@ keeps a matched file up to 10 MB (-l), where this keeps 48 KiB (KEEPING FILES); 
 account names itself (-u), where the plan passes them (ACCOUNT NAMES); it reads a config file
 (-z) and writes JSON (-t). A dry run and a listing are not Snaffler.exe's at all (the tool this one
 replaces had them, under the same names, with -l for the listing: here -l is Snaffler's own).
+
+AN OPERATOR'S OWN RULES (read_rule_files, _check_rule). Rules an operator hands a plan are read by
+the same reader as a directory of Snaffler's, strictly: whole, each key one this engine reads, each
+value one it matches (RULE_SCOPES, RULE_ACTIONS, RULE_LOCATIONS, RULE_LIST_TYPES, RULE_TRIAGES --
+what is implemented here, which is less than Snaffler's enumeration on purpose: a rule using
+SendToNextScope, EnterArchive, FileContentAsBytes, FileLength or FileMD5 would be accepted, never
+act, and look like a rule at work). A content rule must be named by a relay among the files, a
+relay's targets must exist, each rule is named once, each pattern must compile. Snaffler's own
+default rule files pass this whole but for one: KeepS3UriPrefixInCode is a content rule that no
+relay names, so it never runs, here or in Snaffler. Not checked: a pattern that backtracks badly
+on a real file (it stalls the run until the job's timeout; Python's regular expressions cannot be
+interrupted). The plan checks when the plan is made (tools/snaffle.py); the run reads the files
+again from the directory the job wrote them to.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import datetime
@@ -368,9 +383,34 @@ class RuleSet:
             raise FileNotFoundError(f"no rule directory at {directory}")
         rules = []
         for path in sorted(directory.rglob("*.toml")):
-            with open(path, "rb") as handle:
-                for row in tomllib.load(handle).get("ClassifierRules", []):
-                    rules.append(Rule(row))
+            rules += cls.from_text(path.name, path.read_text(encoding="utf-8", errors="replace"), strict=False)
+        return rules
+
+    @classmethod
+    def from_text(cls, name: str, text: str, strict: bool = True) -> list[Rule]:
+        """The rules in one rule file's text, as Snaffler's rule files hold them: a
+        [[ClassifierRules]] array. With `strict` -- for rules an operator hands a plan
+        (read_rule_files) -- every rule is in Snaffler's vocabulary and whole, and what is not is
+        refused naming the file, the rule and the key; without it, the file is read as data, as
+        Snaffler's own rule files are (a key this engine does not know is passed over)."""
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            if not strict:
+                raise
+            raise ValueError("%s: not TOML a rule file is read from (%s)" % (name, exc)) from exc
+        rows = data.get("ClassifierRules")
+        if not isinstance(rows, list) or not rows:
+            if not strict:
+                return []
+            raise ValueError("%s: a rule file holds a [[ClassifierRules]] array with at least one rule" % name)
+        rules = []
+        for number, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                raise ValueError("%s: rule %d is not a table" % (name, number))
+            if strict:
+                _check_rule(name, number, row)
+            rules.append(Rule(row))
         return rules
 
     @classmethod
@@ -402,6 +442,16 @@ class RuleSet:
             self.added.append(rule)
             self.all[rule.name] = rule
         return self
+
+    def with_rules(self, files: list, instead: bool) -> "RuleSet":
+        """An operator's rule files, (name, text), checked whole and laid over this rule set -- or
+        replacing it, as Snaffler's -p does (`instead`). A rule with one of this set's names takes
+        its place and any other is added, in front; among the files themselves each rule is named
+        once. Nothing is asked of any host before this returns."""
+        given = read_rule_files(files, known=set() if instead else set(self.all))
+        if instead:
+            return RuleSet(given)
+        return RuleSet(given + [rule for rule in self.all.values() if rule.name not in {r.name for r in given}])
 
     @staticmethod
     def _decide(rules: list[Rule], text: str) -> tuple[bool, list[Rule]]:
@@ -463,6 +513,113 @@ class RuleSet:
             if rule.location == "FilePath" and rule.matches(path):
                 return True
         return False
+
+
+# What this classifier implements of a rule's vocabulary, for rules an operator hands a plan. It is
+# NOT Snaffler's whole enumeration, and that is the point: Snaffler's MatchAction also has
+# SendToNextScope and EnterArchive, and its MatchLocation FileContentAsBytes, FileLength and
+# FileMD5 (with a MatchMD5 key), none of which this engine reads. A rule that used one would be
+# accepted, never act, and look to the operator like a rule at work; so it is refused at plan time,
+# the key named. Snaffler's own default rule set uses none of them (a test holds that).
+RULE_KEYS = ("EnumerationScope", "RuleName", "MatchAction", "RelayTargets", "Description", "MatchLocation",
+             "WordListType", "MatchLength", "WordList", "Triage")
+RULE_SCOPES = ("ShareEnumeration", "DirectoryEnumeration", "FileEnumeration", "ContentsEnumeration", "PostMatch")
+RULE_ACTIONS = ("Discard", "Snaffle", "Relay", "CheckForKeys")
+RULE_TRIAGES = ("Black", "Red", "Yellow", "Green", "Gray")
+RULE_LIST_TYPES = ("Exact", "EndsWith", "StartsWith", "Regex", "Contains")
+# where a rule may look, by scope: what the engine matches for that scope and nothing else
+RULE_LOCATIONS = {
+    "ShareEnumeration": ("ShareName",),
+    "DirectoryEnumeration": ("FilePath",),
+    "FileEnumeration": ("FileName", "FileExtension", "FilePath"),
+    "ContentsEnumeration": ("FileContentAsString",),
+    "PostMatch": ("FileName", "FilePath"),
+}
+RULE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+
+
+def _check_rule(name: str, number: int, row: dict) -> None:
+    """One operator's rule, whole and in the engine's vocabulary, or a ValueError naming the file,
+    the rule and the key. What needs the other rules (a relay's targets, a content rule being
+    reached) is checked in read_rule_files."""
+    where = "%s, rule %d" % (name, number)
+    for key in row:
+        if key not in RULE_KEYS:
+            raise ValueError("%s: %s is not a key this classifier reads (it reads %s)" % (where, key, ", ".join(RULE_KEYS)))
+
+    def said(value) -> str:
+        return repr(value) if isinstance(value, (str, int, float, bool)) or value is None else "not a %s" % type(value).__name__
+
+    scope, action = row.get("EnumerationScope"), row.get("MatchAction")
+    if scope not in RULE_SCOPES:
+        raise ValueError("%s: EnumerationScope must be one of %s (it is %s)" % (where, ", ".join(RULE_SCOPES), said(scope)))
+    if action not in RULE_ACTIONS:
+        raise ValueError("%s: MatchAction must be one of %s, which is what this classifier implements (it is %s)"
+                         % (where, ", ".join(RULE_ACTIONS), said(action)))
+    triage = row.get("Triage")
+    if triage is not None and triage not in RULE_TRIAGES:
+        raise ValueError("%s: Triage must be one of %s (it is %s)" % (where, ", ".join(RULE_TRIAGES), said(triage)))
+    rule_name = row.get("RuleName")
+    if not isinstance(rule_name, str) or not RULE_NAME.match(rule_name):
+        raise ValueError("%s: RuleName is a name of letters, digits, dot, dash or underscore, 80 at most (it is %s)"
+                         % (where, said(rule_name)))
+    allowed_locations = RULE_LOCATIONS[scope]
+    location = row.get("MatchLocation")
+    if location is not None and location not in allowed_locations:
+        raise ValueError("%s: MatchLocation must be one this classifier matches for %s: %s (it is %s)"
+                         % (where, scope, ", ".join(allowed_locations), said(location)))
+    if location is None and action != "Relay":
+        raise ValueError("%s: MatchLocation is missing (for %s it is one of %s)" % (where, scope, ", ".join(allowed_locations)))
+    if action == "CheckForKeys" and scope != "FileEnumeration":
+        raise ValueError("%s: CheckForKeys is for a FileEnumeration rule: the file is parsed as a certificate" % where)
+    if scope == "ContentsEnumeration" and action != "Snaffle":
+        raise ValueError("%s: a ContentsEnumeration rule reports (MatchAction Snaffle); it is reached through a Relay rule" % where)
+    if action == "Relay":
+        targets = row.get("RelayTargets")
+        if not isinstance(targets, list) or not targets or not all(isinstance(t, str) and t for t in targets):
+            raise ValueError("%s: a Relay rule names in RelayTargets the rules it hands the file to" % where)
+    elif row.get("RelayTargets"):
+        raise ValueError("%s: RelayTargets go with a Relay rule" % where)
+    words = row.get("WordList")
+    if not isinstance(words, list) or not words or not all(isinstance(w, str) and w for w in words):
+        raise ValueError("%s: WordList is a list of patterns, at least one" % where)
+    kind = row.get("WordListType")
+    if kind is not None and kind not in RULE_LIST_TYPES:
+        raise ValueError("%s: WordListType must be one of %s (it is %s)" % (where, ", ".join(RULE_LIST_TYPES), said(kind)))
+    try:
+        Rule(row)
+    except re.error as exc:
+        raise ValueError("%s: a pattern in WordList does not compile: %s" % (where, exc)) from exc
+
+
+def read_rule_files(files: list, known: set = frozenset()) -> list[Rule]:
+    """An operator's rule files, as (name, text): their rules in the files' order, each checked
+    whole and against what THIS classifier implements (_check_rule), each named once among them,
+    each relay naming rules that exist, each content rule reached by a relay. `known` is every
+    rule name the set has otherwise (the default set's, when these are laid over it). Raises
+    ValueError naming the file and the rule. What this cannot see: a pattern that compiles and
+    backtracks badly on a real file. That stalls the run until the job's own timeout ends it;
+    Python's regular expressions cannot be interrupted, so there is no cheap test for it here."""
+    rules: list[Rule] = []
+    for name, text in files:
+        for number, rule in enumerate(RuleSet.from_text(name, text, strict=True), 1):
+            rule.where = "%s, rule %d" % (name, number)
+            rules.append(rule)
+    names = set(known) | {rule.name for rule in rules}
+    counts = collections.Counter(rule.name for rule in rules)
+    twice = sorted(name for name, count in counts.items() if count > 1)
+    if twice:
+        raise ValueError("%s: a rule is named twice among the files (%s); name each once -- a rule with a default's "
+                         "name takes its place" % (next(r.where for r in rules if r.name == twice[0]), ", ".join(twice[:5])))
+    reached = {target for rule in rules if rule.action == "Relay" for target in rule.relay_targets}
+    for rule in rules:
+        missing = sorted(set(rule.relay_targets) - names)
+        if missing:
+            raise ValueError("%s: RelayTargets names a rule that is nowhere: %s" % (rule.where, ", ".join(missing[:5])))
+        if rule.scope == "ContentsEnumeration" and rule.name not in reached:
+            raise ValueError("%s: a ContentsEnumeration rule runs only through a Relay rule that names it, and none does"
+                             % rule.where)
+    return rules
 
 
 # -- the text --------------------------------------------------------------------------------
