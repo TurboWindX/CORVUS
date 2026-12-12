@@ -119,6 +119,8 @@ def test_anthropic_wire_streams_thinking_preserves_in_tool_loop_and_sets_cache_b
     # Tool result arrived as a proper user block
     assert seen_bodies[1]["messages"][2]["role"] == "user"
     assert seen_bodies[1]["messages"][2]["content"][0]["type"] == "tool_result"
+    # Default max_tokens gives headroom when thinking shares the output budget
+    assert seen_bodies[0]["max_tokens"] == 16384
 
     res = events[-1]
     assert res["type"] == "result" and res["is_error"] is False
@@ -127,6 +129,39 @@ def test_anthropic_wire_streams_thinking_preserves_in_tool_loop_and_sets_cache_b
     assert res["usage"]["cache_creation_input_tokens"] == 100
     assert res["usage"]["output_tokens"] == 60
     assert res["cost_known"] is False and res["total_cost_usd"] is None
+
+
+def test_anthropic_wire_honors_provider_max_tokens_and_extra_body() -> None:
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        body = _anth_sse(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    wire = AnthropicWire(
+        netguard_config=NetGuardConfig(allow_local=False),
+        resolver=_public_resolver,
+        transport=httpx.MockTransport(handler),
+    )
+    provider = ProviderSpec(
+        name="anthropic_api",
+        wire="anthropic",
+        base_url="https://api.anthropic.com",
+        model="claude-sonnet-4-6",
+        api_key="sk-ant-test",
+        max_tokens=32768,
+        extra_body={"thinking": {"type": "enabled", "budget_tokens": 8000}, "model": "must-not-override"},
+    )
+    asyncio.run(wire.complete(provider, [{"role": "user", "content": "hi"}], []))
+    assert seen_bodies[0]["max_tokens"] == 32768
+    assert seen_bodies[0]["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+    assert seen_bodies[0]["model"] == "claude-sonnet-4-6"
 
 
 def test_anthropic_wire_blocks_redirects() -> None:

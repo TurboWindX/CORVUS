@@ -189,6 +189,7 @@ class AssistantBody(BaseModel):
 class AssistantModelBody(BaseModel):
     provider: str = "anthropic"
     model: str = ""
+    effort: str | None = None
 
 
 class AssistantConfigBody(BaseModel):
@@ -226,6 +227,7 @@ class MurderRoleBody(BaseModel):
     model: str = ""
     limits: dict | None = None
     thinking: bool | None = None
+    effort: str | None = None
 
 
 class MurderStopBody(BaseModel):
@@ -2336,13 +2338,17 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/assistant/model")
     async def assistant_set_model(body: AssistantModelBody, who: str = Depends(operator)) -> dict:
-        result = await assistant_call("POST", "/model", json={"provider": body.provider, "model": body.model})
+        payload: dict = {"provider": body.provider, "model": body.model}
+        if body.effort is not None:
+            payload["effort"] = body.effort
+        result = await assistant_call("POST", "/model", json=payload)
         active_entry = next((p for p in result.get("catalog", []) if p.get("name") == result.get("provider")), None)
         harness.evidence.append(
             "assistant_model_changed",
             {
                 "provider": result.get("provider"),
                 "model": result.get("model"),
+                "effort": result.get("effort"),
                 "third_party": bool(active_entry.get("third_party")) if active_entry else result.get("provider") not in ("", "anthropic"),
             },
             operator=who,
@@ -2439,6 +2445,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             payload["limits"] = body.limits
         if body.thinking is not None:
             payload["thinking"] = body.thinking
+        if body.effort is not None:
+            payload["effort"] = body.effort
         res = await assistant_call("POST", "/murder/role", json=payload)
         harness.evidence.append(
             "crow_role_changed",
@@ -2447,6 +2455,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 "model": res.get("model"),
                 "limits": res.get("limits"),
                 "thinking": res.get("thinking"),
+                "effort": res.get("effort"),
                 "ready": bool(res.get("ready")),
             },
             operator=who,

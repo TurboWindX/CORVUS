@@ -587,6 +587,7 @@ export interface CrowRole {
   local?: boolean;
   local_verified?: boolean;
   thinking?: boolean;
+  effort?: "" | "low" | "medium" | "high" | "max";
   active: number;
   queued: number;
 }
@@ -768,6 +769,7 @@ export interface ProviderInfo {
 export interface ModelChoice {
   provider: string;
   model: string;
+  effort?: "" | "low" | "medium" | "high" | "max";
   third_party_allowed: boolean;
   oauth_signed_in?: boolean;
   codex_signed_in?: boolean;

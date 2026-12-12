@@ -61,7 +61,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .assistant import MCP_SERVER, PROVIDERS, Brain, ModelError
+from .assistant import EFFORT_LEVELS, MCP_SERVER, PROVIDERS, Brain, ModelError, normalize_effort
 from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
 from .codex_cli import normalize_codex_event
 from .crowfence import REFUSED_BY_CORE
@@ -349,14 +349,15 @@ class Murder:
         self._spawn = spawn or asyncio.create_subprocess_exec
         self._clock = clock or time.monotonic
         self._augur_source_override = augur_source
-        self.provider, self.model, self.limits, self.thinking = self._load_role()
+        self.provider, self.model, self.limits, self.thinking, self.effort = self._load_role()
 
     # -- the role: which provider and model the crows run on -------------------------------
 
-    def _load_role(self) -> tuple[str, str, CrowLimits, bool]:
+    def _load_role(self) -> tuple[str, str, CrowLimits, bool, str]:
         provider, model = self.brain.provider, self.brain.model
         limits = CrowLimits()
         thinking = True
+        effort = ""
         try:
             held = json.loads(self._role_file.read_text(encoding="utf-8"))
             provider = held.get("provider") or provider
@@ -364,14 +365,18 @@ class Murder:
             limits = CrowLimits(**{k: v for k, v in (held.get("limits") or {}).items() if k in CrowLimits.model_fields})
             if "thinking" in held:
                 thinking = bool(held["thinking"])
+            raw_effort = str(held.get("effort", "") or "").strip().lower()
+            if raw_effort in EFFORT_LEVELS:
+                effort = raw_effort
         except (OSError, ValueError, TypeError):
             pass
-        return provider, model, limits, thinking
+        return provider, model, limits, thinking, effort
 
     def _save_role(self) -> None:
         self._role_file.write_text(json.dumps({
             "provider": self.provider, "model": self.model,
-            "limits": self.limits.model_dump(), "thinking": self.thinking}), encoding="utf-8")
+            "limits": self.limits.model_dump(), "thinking": self.thinking,
+            "effort": self.effort}), encoding="utf-8")
 
     def role(self) -> dict:
         """The crow role as the Assistant tab shows it: never a token."""
@@ -383,7 +388,7 @@ class Murder:
         return {"provider": self.provider, "label": spec.label, "model": self.model,
                 "runtime": spec.runtime, "cost_known": cost_known,
                 "local": spec.local, "local_verified": is_provider_local_verified(self.brain, self.provider),
-                "thinking": self.thinking,
+                "thinking": self.thinking, "effort": self.effort,
                 "limits": self.limits.model_dump(), "ready": ready, "why": why,
                 "active": sum(1 for c in self.crows.values() if c.status == RUNNING),
                 "queued": sum(1 for c in self.crows.values() if c.status == QUEUED)}
@@ -395,6 +400,7 @@ class Murder:
         limits: CrowLimits | None = None,
         *,
         thinking: bool | None = None,
+        effort: str | None = None,
     ) -> dict:
         """Choose the crows' provider and model. A third-party provider needs the same opt-in as
         the brain's; a third-party role cannot be set while crows are running (the running ones
@@ -412,7 +418,8 @@ class Murder:
             raise ModelError(f"{spec.label} needs a model id for the crows")
         if any(c.status == RUNNING for c in self.crows.values()):
             raise ModelError("crows are running: wait for them to end before changing their model")
-        self.provider, self.model = provider, model
+        next_effort = normalize_effort(effort) if effort is not None else self.effort
+        self.provider, self.model, self.effort = provider, model, next_effort
         if limits is not None:
             self.limits = limits
         if thinking is not None:
@@ -513,6 +520,8 @@ class Murder:
         ]
         if self.model:
             argv += ["--model", self.model]
+        if self.effort:
+            argv += ["--effort", self.effort]
         return argv
 
     def prompt(self, run: CrowRun) -> str:
@@ -611,9 +620,11 @@ class Murder:
 
     def _augur_extra_body(self) -> dict[str, Any]:
         """Request-body extras for local AUGUR crows (never populated for hosted providers)."""
-        if self.thinking:
-            return {}
-        return {"reasoning_effort": "none"}
+        if not self.thinking:
+            return {"reasoning_effort": "none"}
+        if self.effort:
+            return {"reasoning_effort": "high" if self.effort == "max" else self.effort}
+        return {}
 
     async def _augur_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         """In-process AUGUR MCP-only event source for OpenAI-wire providers."""
@@ -666,6 +677,7 @@ class Murder:
             session_id=None,
             ephemeral=True,
             bearer_token=run.token or "",
+            effort=self.effort,
         )
         env = self.brain.codex_env(bearer_token=run.token or "")
         proc = await self._spawn(
@@ -945,6 +957,7 @@ class CrowRoleBody(BaseModel):
     model: str = Field(default="", max_length=200)
     limits: CrowLimits | None = None
     thinking: bool | None = None
+    effort: str | None = Field(default=None, max_length=16)
 
 
 class MurderStopBody(BaseModel):
@@ -964,7 +977,7 @@ def mount(app: Any, murder: Murder) -> Murder:
     @app.post("/murder/role")
     async def set_crow_role(body: CrowRoleBody) -> dict:
         try:
-            return murder.set_role(body.provider, body.model, body.limits, thinking=body.thinking)
+            return murder.set_role(body.provider, body.model, body.limits, thinking=body.thinking, effort=body.effort)
         except ModelError as exc:
             raise HTTPException(422, str(exc)) from exc
 

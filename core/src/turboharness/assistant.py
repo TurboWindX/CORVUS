@@ -474,8 +474,21 @@ PROVIDERS: dict[str, Provider] = {
 }
 
 
+EFFORT_LEVELS: tuple[str, ...] = ("", "low", "medium", "high", "max")
+
+
 class ModelError(ValueError):
     pass
+
+
+def normalize_effort(raw: str | None) -> str:
+    """Validate and normalize an effort level (`""` = provider default, or low/medium/high/max)."""
+    cleaned = (raw or "").strip().lower()
+    if cleaned == "default":
+        cleaned = ""
+    if cleaned not in EFFORT_LEVELS:
+        raise ModelError(f"unknown effort level {raw!r}; expected one of: default, low, medium, high, max")
+    return cleaned
 
 
 def _clip(text: str, limit: int = MAX_TEXT) -> str:
@@ -602,7 +615,7 @@ class Brain:
         self.version: str | None = None
         self.problem = ""
         self._stopped = False
-        self.provider, self.model = self._load_model()
+        self.provider, self.model, self.effort = self._load_model()
         self._init_threads()
         self._load()
 
@@ -908,14 +921,16 @@ class Brain:
             return True, region, "env"
         return False, region, "none"
 
-    def _load_model(self) -> tuple[str, str]:
+    def _load_model(self) -> tuple[str, str, str]:
         with contextlib.suppress(OSError, ValueError):
             saved = json.loads(self._model_file.read_text(encoding="utf-8"))
             provider = str(saved.get("provider", "anthropic"))
             model = str(saved.get("model", ""))
+            raw_effort = str(saved.get("effort", "") or "").strip().lower()
+            effort = raw_effort if raw_effort in EFFORT_LEVELS else ""
             if provider in PROVIDERS and (not PROVIDERS[provider].third_party or self.allow_third_party):
-                return provider, model
-        return "anthropic", ""
+                return provider, model, effort
+        return "anthropic", "", ""
 
     def _ready(self, provider: Provider) -> tuple[bool, str]:
         """Whether a provider can actually run, and why not."""
@@ -1003,6 +1018,7 @@ class Brain:
         return {
             "provider": self.provider,
             "model": self.model,
+            "effort": self.effort,
             "third_party_allowed": self.allow_third_party,
             "oauth_signed_in": self._claude_oauth_signed_in(),
             "codex_signed_in": self._codex_oauth_signed_in(),
@@ -1033,7 +1049,8 @@ class Brain:
                 self.provider, self.model = "anthropic", ""
                 with contextlib.suppress(OSError):
                     self._model_file.write_text(
-                        json.dumps({"provider": self.provider, "model": self.model}), encoding="utf-8"
+                        json.dumps({"provider": self.provider, "model": self.model, "effort": self.effort}),
+                        encoding="utf-8",
                     )
 
         if provider is not None:
@@ -1086,7 +1103,7 @@ class Brain:
 
         return self.available()
 
-    def set_model(self, provider: str, model: str) -> dict:
+    def set_model(self, provider: str, model: str, *, effort: str | None = None) -> dict:
         provider = (provider or "anthropic").strip()
         model = (model or "").strip()
         spec = PROVIDERS.get(provider)
@@ -1104,12 +1121,13 @@ class Brain:
             raise ModelError("model id has unexpected characters")
         if spec.needs_model and not model:
             raise ModelError(f"{spec.label} needs an explicit model id")
-        self.provider, self.model = provider, model
+        next_effort = normalize_effort(effort) if effort is not None else self.effort
+        self.provider, self.model, self.effort = provider, model, next_effort
         with contextlib.suppress(OSError):
             self._model_file.write_text(
-                json.dumps({"provider": provider, "model": model}), encoding="utf-8"
+                json.dumps({"provider": provider, "model": model, "effort": self.effort}), encoding="utf-8"
             )
-        return {"provider": self.provider, "model": self.model}
+        return {"provider": self.provider, "model": self.model, "effort": self.effort}
 
     def augur_spec_for(self, provider_name: str, model: str, *, extra_body: dict[str, Any] | None = None):
         """Build an AUGUR `ProviderSpec` for an explicit API/local provider (never reads Claude OAuth)."""
@@ -1473,6 +1491,8 @@ class Brain:
         ]
         if self.model:
             argv += ["--model", self.model]
+        if self.effort:
+            argv += ["--effort", self.effort]
         if self.session:
             argv += ["--resume", self.session]
         return argv
@@ -1557,7 +1577,8 @@ class Brain:
     ):
         from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
 
-        spec = self.augur_spec_for(self.provider, self.model)
+        extra_body = {"reasoning_effort": "high" if self.effort == "max" else self.effort} if self.effort else None
+        spec = self.augur_spec_for(self.provider, self.model, extra_body=extra_body)
         if self._augur_runner is not None:
             async for ev in self._augur_runner(
                 spec=spec,
@@ -1690,8 +1711,10 @@ class Brain:
         session_id: str | None = None,
         ephemeral: bool = False,
         bearer_token: str | None = None,
+        effort: str | None = None,
     ) -> list[str]:
         tok = bearer_token if bearer_token is not None else os.environ.get("TH_MCP_TOKEN", "").strip()
+        eff = self.effort if effort is None else effort
         return build_codex_argv(
             binary=self.codex,
             model=model if model is not None else self.model,
@@ -1699,6 +1722,7 @@ class Brain:
             bearer_env_var=CODEX_BEARER_ENV if tok else None,
             session_id=session_id,
             ephemeral=ephemeral,
+            effort=eff,
         )
 
     async def _turn_codex(self, text: str) -> None:
@@ -2063,6 +2087,7 @@ class TurnBody(BaseModel):
 class ModelBody(BaseModel):
     provider: str = Field(default="anthropic", max_length=40)
     model: str = Field(default="", max_length=200)
+    effort: str | None = Field(default=None, max_length=16)
 
 
 class ConfigBody(BaseModel):
@@ -2170,7 +2195,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     @app.post("/model")
     async def set_model(body: ModelBody) -> dict:
         try:
-            brain.set_model(body.provider, body.model)
+            brain.set_model(body.provider, body.model, effort=body.effort)
         except ModelError as exc:
             raise HTTPException(400, str(exc)) from exc
         return brain.available()

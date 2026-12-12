@@ -84,6 +84,7 @@ def build_codex_argv(
     bearer_env_var: str | None = None,
     session_id: str | None = None,
     ephemeral: bool = False,
+    effort: str = "",
 ) -> list[str]:
     """Build hardened `codex exec` (or `codex exec resume`) argv for Raven or a Crow.
 
@@ -111,6 +112,10 @@ def build_codex_argv(
     ]
     if bearer_env_var:
         argv += ["-c", f"mcp_servers.turboharness.bearer_token_env_var={_toml_str(bearer_env_var)}"]
+    clean_effort = (effort or "").strip().lower()
+    if clean_effort:
+        codex_effort = "xhigh" if clean_effort == "max" else clean_effort
+        argv += ["-c", f"model_reasoning_effort={_toml_str(codex_effort)}"]
 
     for feat in CODEX_DISABLED_FEATURES:
         argv += ["--disable", feat]

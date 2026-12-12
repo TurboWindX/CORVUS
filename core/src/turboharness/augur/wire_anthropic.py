@@ -29,7 +29,7 @@ from .types import (
 )
 
 ANTHROPIC_VERSION = "2023-06-01"
-DEFAULT_MAX_TOKENS = 8192
+DEFAULT_MAX_TOKENS = 16384
 
 
 def _messages_url(base_url: str) -> str:
@@ -180,9 +180,14 @@ class AnthropicWire:
         system_text, anth_messages = _canonical_to_anthropic(messages)
         anth_tools = _openai_tools_to_anthropic(tools)
 
+        max_tokens = (
+            max(1, int(provider.max_tokens))
+            if provider.max_tokens is not None
+            else self._max_tokens
+        )
         payload: dict[str, Any] = {
             "model": provider.model,
-            "max_tokens": self._max_tokens,
+            "max_tokens": max_tokens,
             "messages": anth_messages,
             "stream": True,
         }
@@ -192,6 +197,9 @@ class AnthropicWire:
             ]
         if anth_tools:
             payload["tools"] = anth_tools
+        for key, value in (provider.extra_body or {}).items():
+            if key not in payload:
+                payload[key] = value
 
         headers: dict[str, str] = {
             "Host": pinned.host_header,

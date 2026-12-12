@@ -411,7 +411,7 @@ def test_the_seam_does_what_its_contract_says(tmp_path):
     workers.mount(app, murder)
     with TestClient(app) as c:              # kept open: the crows run on the app's own loop
         role = c.get("/murder/role").json()
-        assert set(role) == {"provider", "label", "model", "runtime", "cost_known", "local", "local_verified", "thinking", "limits", "ready", "why", "active", "queued"}
+        assert set(role) == {"provider", "label", "model", "runtime", "cost_known", "local", "local_verified", "thinking", "effort", "limits", "ready", "why", "active", "queued"}
         assert c.post("/murder/role", json={"provider": "nope"}).status_code == 422
         assert c.post("/murder/role", json={"provider": "glm", "model": "glm-4.7"}).status_code == 422  # not opted in
         assert c.post("/murder/role", json={"provider": "anthropic", "model": "sonnet"}).json()["model"] == "sonnet"
@@ -548,3 +548,47 @@ def test_augur_crow_system_prompt_strips_tool_manual_and_keeps_rules(tmp_path):
 
     # A workspace CLAUDE.md without a `## Useful tools` heading is preserved whole.
     assert workers.extract_workspace_rules("# Custom\n\nRule 1.\n") == "# Custom\n\nRule 1."
+
+
+def test_per_role_effort_persists_and_wires_to_cli_codex_and_local_augur(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    state = tmp_path / "state"
+    brain = Brain(workspace=workspace, state_dir=state, claude="claude")
+    brain.allow_third_party = True
+    brain.update_config(provider="custom_openai", base_url="http://10.213.251.4:11434/v1", activate=False)
+
+    # Raven default effort is empty -> no --effort flag
+    assert brain.effort == ""
+    assert "--effort" not in brain.command()
+    assert not any("model_reasoning_effort" in a for a in brain.codex_command())
+
+    # Raven effort validates, persists across reload, and wires into Claude CLI & Codex CLI
+    brain.set_model("anthropic", "opus", effort="max")
+    assert brain.effort == "max"
+    assert ["--effort", "max"] == brain.command()[brain.command().index("--effort"):brain.command().index("--effort") + 2]
+    assert 'model_reasoning_effort="xhigh"' in brain.codex_command()
+    reloaded_brain = Brain(workspace=workspace, state_dir=state, claude="claude")
+    assert reloaded_brain.effort == "max"
+
+    with pytest.raises(assistant.ModelError):
+        brain.set_model("anthropic", "opus", effort="turbo")
+
+    # Crow effort is independent of Raven's effort
+    murder = Murder(reloaded_brain)
+    assert murder.effort == ""
+    assert "--effort" not in murder.command(workers.CrowRun(task(), "m1"))
+
+    murder.set_role("anthropic", "sonnet", effort="low")
+    argv = murder.command(workers.CrowRun(task(), "m1"))
+    assert argv[argv.index("--effort"):argv.index("--effort") + 2] == ["--effort", "low"]
+    assert murder._augur_extra_body() == {"reasoning_effort": "low"}
+
+    # thinking=False still takes precedence over effort for local AUGUR crows
+    murder.set_role("custom_openai", "qwen3:4b", thinking=False)
+    assert murder.effort == "low"
+    assert murder._augur_extra_body() == {"reasoning_effort": "none"}
+
+    reloaded_murder = Murder(reloaded_brain)
+    assert reloaded_murder.effort == "low"
+    assert reloaded_murder.thinking is False

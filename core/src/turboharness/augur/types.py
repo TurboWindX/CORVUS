@@ -43,6 +43,9 @@ class ProviderSpec:
     # tools). For a local engine's thinking switch, for instance (reasoning_effort on the
     # OpenAI-compatible route of an Ollama endpoint). Empty for every hosted provider.
     extra_body: dict[str, Any] = field(default_factory=dict)
+    # Optional per-request output token ceiling (used by wires that require max_tokens, e.g.
+    # Anthropic Messages, when thinking shares the output budget). None uses the wire's default.
+    max_tokens: int | None = None
 
 
 @dataclass(frozen=True)

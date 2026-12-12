@@ -94,6 +94,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const [crowTokens, setCrowTokens] = useState(200000);
   const [crowSeconds, setCrowSeconds] = useState(900);
   const [crowThinking, setCrowThinking] = useState(true);
+  const [crowEffort, setCrowEffort] = useState<"" | "low" | "medium" | "high" | "max">("");
   const [crowSaving, setCrowSaving] = useState(false);
   const [crowLoaded, setCrowLoaded] = useState(false);
 
@@ -112,6 +113,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       setCrowSeconds(crowRole.limits.seconds ?? 900);
     }
     setCrowThinking(crowRole.thinking ?? true);
+    setCrowEffort(crowRole.effort ?? "");
     setCrowLoaded(true);
   }, [crowRole, crowLoaded]);
 
@@ -345,6 +347,18 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const crowActiveCount = (crowRole?.active ?? 0) + (crowRole?.queued ?? 0);
   const crowProviderEntry = catalog.find((p) => p.name === (crowProvider || crowRole?.provider || "anthropic"));
 
+  const saveRavenEffort = (nextEffort: "" | "low" | "medium" | "high" | "max") =>
+    act(async () => {
+      setSavedNotice(null);
+      await api<ModelChoice>("/assistant/model", {
+        provider: activeName,
+        model: info?.model ?? "",
+        effort: nextEffort,
+      });
+      await modelPoll.refresh();
+      setSavedNotice(`Saved Raven effort: ${nextEffort || "default"}.`);
+    });
+
   const saveCrowRole = () =>
     act(async () => {
       setCrowSaving(true);
@@ -360,10 +374,12 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             seconds: Math.max(10, Math.min(7200, Math.round(crowSeconds) || 900)),
           },
           thinking: crowThinking,
+          effort: crowEffort,
         });
         setCrowProvider(res.provider);
         setCrowModel(res.model);
         setCrowThinking(res.thinking ?? crowThinking);
+        setCrowEffort(res.effort ?? crowEffort);
         await crowRolePoll.refresh();
         setSavedNotice(
           `Saved Murder worker role: ${res.label ?? res.provider}${res.model ? ` (${res.model})` : ""}.`,
@@ -484,6 +500,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
               <span className="badge kind" title="Execution runtime used for Raven (planner)">
                 {runtimeBadgeLabel(activeEntry?.runtime)}
               </span>
+              {info.effort && (
+                <span className="badge kind" title="Reasoning effort passed to Raven">
+                  effort: {info.effort}
+                </span>
+              )}
               <span className={`badge ${activeBoundary.cls}`}>{activeBoundary.label}</span>
               <span className={`badge ${info.signed_in ? "allow" : "ask"}`}>
                 {info.signed_in ? "ready" : "setup needed"}
@@ -491,6 +512,21 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             </div>
           </div>
           <div className="assistant-summary-actions">
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+              <span className="muted">Effort</span>
+              <select
+                aria-label="Raven effort"
+                value={info.effort ?? ""}
+                disabled={!signedIn}
+                onChange={(e) => void saveRavenEffort(e.target.value as "" | "low" | "medium" | "high" | "max")}
+              >
+                <option value="">Default</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="max">Max</option>
+              </select>
+            </label>
             <button
               type="button"
               disabled={!signedIn || testing}
@@ -531,6 +567,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                 {crowRole.local && crowRole.thinking === false && (
                   <span className="badge kind" title="Sends reasoning_effort: none to local OpenAI-compatible endpoints">
                     thinking off
+                  </span>
+                )}
+                {crowRole.effort && (
+                  <span className="badge kind" title="Reasoning effort passed to Murder of Crows workers">
+                    effort: {crowRole.effort}
                   </span>
                 )}
                 <span className={`badge ${crowRole.ready ? "allow" : "ask"}`}>
@@ -659,6 +700,21 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                 disabled={!signedIn || crowActiveCount > 0}
                 onChange={(e) => setCrowSeconds(Number(e.target.value))}
               />
+            </label>
+
+            <label className="field">
+              <span>Effort</span>
+              <select
+                value={crowEffort}
+                disabled={!signedIn || crowActiveCount > 0}
+                onChange={(e) => setCrowEffort(e.target.value as "" | "low" | "medium" | "high" | "max")}
+              >
+                <option value="">Default</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="max">Max</option>
+              </select>
             </label>
           </div>
 
