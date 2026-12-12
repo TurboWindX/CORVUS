@@ -90,7 +90,9 @@ services:
     image: ollama/ollama:latest
     environment:
       OLLAMA_HOST: 0.0.0.0:11434
-      OLLAMA_KEEP_ALIVE: 15m
+      # How long a model stays in memory after its last use. Loading qwen3:4b from this disk took
+      # 85 s cold (measured 2026-12-12), and every first crow turn after an idle gap paid it.
+      OLLAMA_KEEP_ALIVE: ${TH_LOCAL_LLM_KEEP_ALIVE:-2h}
     volumes:
       - th-local-llm:/root/.ollama
     networks:
