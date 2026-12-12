@@ -343,6 +343,7 @@ RUN cd /tmp \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--dry-run" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--filelist" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dry-run -m /tmp/k 'smb2+ntlm-password://a:b@10.0.0.5' 10.0.0.5 2>&1 | grep -q "dry-run opens no file" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import pathlib, tomllib; import turboharness.shareclass as s; assert s.RULE_ACTIONS == ('Discard', 'Snaffle', 'Relay', 'CheckForKeys'); files = [(p.name, p.read_text()) for p in sorted(s.RULES_DIR.rglob('*.toml')) if tomllib.loads(p.read_text()).get('ClassifierRules') and p.name != 'KeepS3UriPrefixInCode.toml']; assert len(s.read_rule_files(files)) == 87" \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.shareclass as s; assert s.TIMEOUT == 30 and s.FILELIST_MAX == 1000000; o = s.Options(dry_run=True, filelist=True); assert o.dry_run and o.filelist and o.listed == 0" \
     && python -c "from turboharness.tools import snaffle; from turboharness.shareclass import TIMEOUT; assert snaffle.TIMEOUT_S == TIMEOUT == 30 and snaffle.LISTING_ROWS == 1000; assert (snaffle.TIMEOUT_MIN, snaffle.TIMEOUT_MAX) == (5, 600)"
 # The mount point of the pivot-ssh control volume, owned by the uid that service runs as: a new
