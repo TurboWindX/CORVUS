@@ -395,6 +395,12 @@ export function NetworkTab({
                         </td>
                       </tr>
                     )}
+                    {p.agent_commands?.note && (
+                      <tr>
+                        <th>About the agent</th>
+                        <td>{p.agent_commands.note}</td>
+                      </tr>
+                    )}
                     {p.note && (
                       <tr>
                         <th>Status note</th>

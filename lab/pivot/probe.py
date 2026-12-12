@@ -43,7 +43,7 @@ def tcp(where: str) -> str:
         with socket.create_connection((host, int(port)), timeout=4):
             return "CONNECTED"
     except OSError as exc:
-        return f"no ({type(exc).__name__})"
+        return f"no ({type(exc).__name__}{': ' + str(exc.errno) + ' ' + exc.strerror if exc.errno and type(exc) is OSError else ''})"
 
 
 def fetch(url: str) -> str:

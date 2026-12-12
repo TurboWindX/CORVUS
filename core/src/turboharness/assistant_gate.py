@@ -12,8 +12,10 @@ What `assistant-gate` allows out of the assistant container:
 3. `core` on its exact brain IP and TCP port (`TH_CORE_ADDR`, e.g. `10.213.251.2:8787`) — ONLY
    that IP and port, never `runner` or any other port on `core`.
 4. Optional host-local LLM endpoints (`host.docker.internal`) on explicitly allowlisted TCP ports
-   (`11434` Ollama, `1234` LM Studio, `8000` vLLM, configurable via `TH_ASSISTANT_LOCAL_PORTS`)
-   when `TH_ASSISTANT_ALLOW_HOST_LLM` is enabled (`1`, default).
+   (`11434` Ollama, `1234` LM Studio, `8000` vLLM, configurable via `TH_ASSISTANT_LOCAL_PORTS`).
+   Off unless `TH_ASSISTANT_ALLOW_HOST_LLM=1`: the assistant is steered by text that comes off
+   targets, and this is a channel from it to whatever listens on those ports of the operator's
+   own machine. Turn it on when the Crow runs on a model on the host, and name its ports.
 5. DNS (UDP/TCP 53) and HTTPS (TCP 443) to **public** IP addresses ONLY — all private RFC1918,
    link-local/cloud-metadata (`169.254.0.0/16`), CGNAT, loopback, and IPv4-mapped IPv6 ranges are
    dropped before the public HTTPS rule so a compromised assistant cannot reach lab/client targets,
@@ -253,7 +255,7 @@ class AssistantGate:
                     self.local_llm_ip, self.local_llm_port = parse_addr_port(raw_local_llm, 11434)
                 else:
                     self.local_llm_ip, self.local_llm_port = "", 11434
-                allow_host = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "1").strip().lower() not in ("0", "false", "no")
+                allow_host = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "0").strip().lower() in ("1", "true", "yes")
                 self.host_llm_ports = parse_local_ports(os.environ.get("TH_ASSISTANT_LOCAL_PORTS"))
                 self.host_llm_ips = resolve_host_llm_ips() if allow_host else ()
                 text = assistant_ruleset(

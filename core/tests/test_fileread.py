@@ -263,7 +263,7 @@ def _runner(settings, monkeypatch, answer):
     monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
 
     async def gate():
-        return {"locked": True, "interface": "eth1", "problem": "", "generation": 1}
+        return {"locked": True, "selected": "10.213.77.0/24", "interface": "eth1", "problem": "", "generation": 1}
 
     async def table():
         return [{"dst": "10.213.77.0/24", "dev": "eth1"}]

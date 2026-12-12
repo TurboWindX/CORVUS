@@ -292,6 +292,22 @@ def main() -> int:
         refusal, state = runner_job("port_scan", "10.215.77.10", ports=[80])
         check("   while the primary egress adapter still works", state is not None and "open=80" in state["line"], refusal or (state or {}).get("line", ""))
 
+        # -- 12b. a second agent from the admitted address: the proxy cannot tell one process there from another
+        code, card = api("POST", "/api/pivots", {"agent_addr": JUMP, "cidrs": [SLICE]}, token)
+        code, body = api("POST", f"/api/pivots/{card['id']}/approve", {}, token)  # type: ignore[index]
+        check("12b. the card says the agent is admitted by its address", "by its address" in card.get("note", ""), card.get("note", "")[:200])
+        pivot = card["id"]
+        start_agent("jump", body["fingerprint"], "the tunnel", pivot_id=pivot)  # type: ignore[index]
+        check("   one agent calling in: the tunnel is active", pivot_state(pivot) == "active", pivot_state(pivot))
+        compose("exec", "-d", "jump", "sh", "/lab/agent.sh", "start", PROXY, body["fingerprint"])  # type: ignore[index]
+        second_join = wait_for("the pivot to be lost when a second agent joins", lambda: pivot_state(pivot), lambda s: s == "lost", 40)
+        check("   a second process at that address calling in: the pivot is lost, not left to say which one answers",
+              second_join == "lost" and gate_pivots() == [], f"{second_join} | {json.dumps(gate_pivots())[:160]}")
+        left = wait_for("the agents to exit", lambda: agents_on("jump"), lambda s: s == "", 30)
+        check("   and both agents exit with the tunnel", left == "", left[:160])
+        refusal, state = runner_job("port_scan", "10.215.120.10", ports=[80])
+        check("   so a job through it is refused", state is None and ("no route" in refusal or "not up" in refusal), refusal)
+
         # -- 13. the lease: the core stops renewing
         code, body = api("POST", "/api/pivots", {"agent_addr": JUMP, "cidrs": [SLICE]}, token)
         code, body = api("POST", f"/api/pivots/{body['id']}/approve", {}, token)  # type: ignore[index]
@@ -410,7 +426,7 @@ def hops_part() -> None:
     def agent_print() -> str:
         """Start the bind-mode agent on the second jump host and return the fingerprint it printed."""
         inside("jump2", "sh", "/lab/agent.sh", "stop")
-        inside("jump2", "sh", "/lab/agent.sh", "bind", "start", "8443")
+        inside("jump2", "sh", "/lab/agent.sh", "bind", "start", JUMP2, "8443")
         return wait_for("the agent's fingerprint", lambda: inside("jump2", "sh", "/lab/agent.sh", "fingerprint", check=False).strip(),
                         lambda text: len(text) == 64, 20)
 
@@ -446,7 +462,7 @@ def hops_part() -> None:
     # TUN is the only way to it, so the proxy calls it.
     code, second = propose(via_pivot=parent, listen_port=8443)
     check("C2. a ligolo hop is proposed on top of the first: its card says to start the agent in bind mode, and to paste its fingerprint",
-          code == 200 and second["agent_commands"]["linux"] == "./agent -bind 0.0.0.0:8443" and second["via_pivot"] == parent,
+          code == 200 and second["agent_commands"]["linux"] == f"./agent -bind {JUMP2}:8443" and second["via_pivot"] == parent,
           str(second.get("agent_commands"))[:200])
     hop = second["id"]
     refused = approve(hop)
@@ -459,6 +475,8 @@ def hops_part() -> None:
     code, second = propose(via_pivot=parent, listen_port=8443)
     hop = second["id"]
     code, body = approve(hop, agent_fingerprint=printed.upper())
+    check("   and the card says to start it on the second jump host's own address, not on every one",
+          second["agent_commands"]["linux"] == f"./agent -bind {JUMP2}:8443", second["agent_commands"]["linux"])
     check("   with the fingerprint the agent printed (as it printed it, upper case), the proxy calls it through the first hop: active",
           code == 200 and body.get("status") == "active", f"{code} {str(body)[:240]}")
     view = gate_view(hop)
@@ -490,6 +508,11 @@ def hops_part() -> None:
     check("   only the first hop's agent may call in (on 443): the second hop's proxy has no listener anyone may reach",
           "tcp dport 443 accept" in inbound and "12001" not in inbound and "8443" not in inbound, " ".join(inbound.split()))
     through_is_honest("two ligolo hops", "ligolo over ligolo")
+    # asked from a host of the deeper segment itself, where nothing of ours decides who may connect
+    relay = inside("idle2", "sh", "-c", "nc -z -w 4 10.215.140.254 8443; echo rc=$?", check=False).strip().splitlines()[-1]
+    check("   but the agent asks nothing of who connects, so it listens on that one address: a host of the deeper segment this pivot "
+          "just opened cannot reach it on the second jump host's other address (with 0.0.0.0 any host there could have had its tunnel)",
+          relay == "rc=1", relay)  # nc: 0 is connected, 1 is refused
     check("   the second jump host's SSH answers now, through the first hop only",
           "CONNECTED" in inside("runner", "python", "/lab/probe.py", "tcp", f"{JUMP2}:22").strip().splitlines()[-1])
     check("   the proxy of the second hop runs as the same unprivileged uid, with no capability",
@@ -674,6 +697,27 @@ def ssh_part() -> None:
     got = inside("runner", "python", "/lab/probe.py", "fetch", "http://10.215.120.14:8000/big.bin").strip()
     truth = inside("files", "cat", "/srv/big.sha").split()[0]
     check("B5b. 16 MB through the tunnel arrive byte for byte (sha256 equal to the server's)", got.split()[1:2] == [truth], f"{got} | server {truth[:16]}...")
+    # one TCP connection, 4 GiB and a little more each way: both sequence numbers wrap on it. The
+    # first stack compared unbounded integers against 32-bit ones, and such a flow stopped for good
+    STREAM = "10.215.120.16:8100"
+    ready = wait_for("the byte stream server behind the tunnel", lambda: inside("runner", "python", "/lab/stream.py", "get", STREAM, "4096", check=False),
+                     lambda text: len(text.strip()) == 64, 60)
+    check("B5c. the stream server answers through the tunnel", ready.strip() == inside("runner", "python", "/lab/stream.py", "expect", "4096").strip(), ready.strip()[:80])
+    WRAP = 4 * 1024 ** 3 + 64 * 1024 ** 2
+    truth = inside("runner", "python", "/lab/stream.py", "expect", str(WRAP)).strip()
+    started = time.monotonic()
+    got = inside("runner", "python", "/lab/stream.py", "get", STREAM, str(WRAP), check=False).strip()
+    check("B5d. 4 GiB and 64 MiB down one connection arrive byte for byte (the sequence number wrapped)",
+          got == truth, f"{got[:80]} in {time.monotonic() - started:.0f} s")
+    started = time.monotonic()
+    sent = inside("runner", "python", "/lab/stream.py", "put", STREAM, str(WRAP), check=False).strip()
+    check("B5e. and 4 GiB and 64 MiB up one connection arrive byte for byte", sent == truth, f"{sent[:80]} in {time.monotonic() - started:.0f} s")
+    # a client that reads late: the window closes, and the sender has to notice it opening again
+    started = time.monotonic()
+    late = inside("runner", "python", "/lab/stream.py", "late", STREAM, str(4 * 1024 ** 2), "20", check=False).strip()
+    check("B5f. a client that reads nothing for 20 s while 4 MB is sent, then reads, gets every byte",
+          late == inside("runner", "python", "/lab/stream.py", "expect", str(4 * 1024 ** 2)).strip() and time.monotonic() - started < 60,
+          f"{late[:80]} in {time.monotonic() - started:.0f} s")
     closed = inside("runner", "python", "-c", "import socket,time\nfor port in (445, 3389):\n    s=socket.socket(); s.settimeout(6); t=time.time()\n    try: s.connect(('10.215.120.10', port)); print('connect', port, 'ACCEPTED (wrong)')\n    except OSError as e: print('connect', port, type(e).__name__, '%.2fs' % (time.time()-t))")
     check("   and a closed port refuses the connection itself, not after accepting it",
           closed.count("ConnectionRefusedError") == 2 and "ACCEPTED" not in closed, closed.strip().replace("\n", " | "))
@@ -773,6 +817,20 @@ def ssh_part() -> None:
     wait_for("pivot-ssh to end its SSH session", tunnel_processes, lambda p: "ssh" not in p and "pivot_tun" not in p, 20)
     left = inside("pivot-ssh", "sh", "-c", "ls /dev/shm 2>/dev/null; find /dev/shm -type f 2>/dev/null | wc -l")
     check("   and the key's file is gone from pivot-ssh's memory when the pivot is stopped", left.strip().endswith("0"), left.strip()[:120])
+
+    # B15: a jump host that logs in fine and forbids forwarding. ssh closes every request the way a
+    # refusal looks, so without a check every port of every host behind it would read "closed"
+    inside("jump", "sh", "-c", "printf 'AllowTcpForwarding no\n' > /etc/ssh/sshd_config.d/99-lab-no-forwarding.conf; kill -HUP 1")
+    time.sleep(2)
+    card = propose(loot(JUMP_PASSWORD), "B15. on a jump host that forbids forwarding, the pivot is proposed the same way")
+    code, body = api("POST", f"/api/pivots/{card['id']}/approve", {"host_key": next(k["fingerprint"] for k in card["host_keys"] if k["type"] == "ssh-ed25519")}, token)
+    note = str(body.get("detail", "")) if code != 200 else next(
+        (p.get("note", "") for p in api("GET", "/api/pivots", token=token)[1]["pivots"] if p["id"] == card["id"]), "")
+    check("B15. the tunnel is refused, with the reason, instead of going up and calling every port closed",
+          code == 409 and "forwarding" in note and pivot_state(card["id"]) == "failed", f"{code} {pivot_state(card['id'])} | {note[:260]}")
+    left = tunnel_processes()
+    check("   nothing is left running in pivot-ssh", "ssh" not in left and "pivot_tun" not in left, left[:200])
+    inside("jump", "sh", "-c", "rm -f /etc/ssh/sshd_config.d/99-lab-no-forwarding.conf; kill -HUP 1")
 
 
 def _bind_core_port() -> None:

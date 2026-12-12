@@ -227,13 +227,18 @@ def check_pivot_collisions(
     control_net: str | None,
     local_nets: list[str],
     active_pivots: dict[str, list[str]],
+    jump_hosts: dict[str, str] | None = None,
 ) -> str | None:
-    """Enforce the four mandatory route-collision refusals at pivot start.
+    """Enforce the five mandatory route-collision refusals at pivot start.
 
     1. Control network overlap (core <-> runner link must never route into a pivot).
     2. Namespace-local network overlap (primary egress/uplink subnet must not be hijacked).
     3. Containing `agent_addr` (routing the jump host into its own tunnel loops and breaks it).
     4. Overlap with another active pivot's CIDRs.
+    5. Containing the jump host of another active pivot (`jump_hosts`: its id and the address its
+       tunnel is carried by). Rule 3 was only ever run for the new pivot's own jump host, so a
+       rider or a sibling whose CIDRs held another pivot's jump host was started, and its route
+       took that pivot's carrier away: the chain came down.
     """
     try:
         agent_ip = ipaddress.ip_address(agent_addr)
@@ -264,6 +269,16 @@ def check_pivot_collisions(
                     onet = ipaddress.ip_network(other_raw, strict=False)
                     if net.version == onet.version and net.overlaps(onet):
                         return f"CIDR {net} overlaps active pivot {other_id} ({onet}); refused"
+    for other_id, other_addr in (jump_hosts or {}).items():
+        try:
+            other_ip = ipaddress.ip_address(other_addr)
+        except ValueError:
+            continue
+        for raw in cidrs:
+            net = ipaddress.ip_network(raw, strict=False)
+            if other_ip.version == net.version and other_ip in net:
+                return (f"CIDR {net} contains the jump host of active pivot {other_id} ({other_ip}): routing it here "
+                        f"would take that pivot's own tunnel away; refused")
     return None
 
 
@@ -495,17 +510,28 @@ class LigoloProcess:
                 break
             if not raw:
                 break
-            text = _CONTROL_RE.sub("", _ANSI_RE.sub("", raw.decode("utf-8", errors="replace")))
-            buf = (buf + text)[-8192:]
-            for line in text.splitlines():
-                clean = line.strip()
+            # the lines are cut before the control characters go: with them stripped first, one
+            # read was one "line", and a log line the proxy wrote across two reads was never
+            # seen whole (so "Agent dropped" could be missed, and a dead tunnel stayed "active")
+            buf = (buf + raw.decode("utf-8", errors="replace"))[-16384:]
+            *lines, buf = re.split(r"[\r\n]", buf)
+            for line in lines:
+                clean = _CONTROL_RE.sub("", _ANSI_RE.sub("", line)).strip()
                 # the proxy's command line redraws its prompt with backspaces and arrows: keep
                 # what it logged (a line with a time or a level tag, or about an agent), not that
                 if not clean or not _SAYS_SOMETHING.search(clean):
                     continue
                 self.log.append(clean[:240])
                 match = _AGENT_JOIN_RE.search(clean)
-                if match and not self._attached:
+                if match and self._attached and self.state != "lost":
+                    # one agent is admitted per pivot, by the address it calls in from. A second
+                    # one joining, before or after the tunnel started, is another process at that
+                    # address: the proxy would keep the first session, and nothing would say which
+                    # agent answers the tools. The pivot is lost rather than guessed about.
+                    self.log.append(f"[gate] a second agent joined from the admitted address ({match.group(3)}): "
+                                    f"the address is what was admitted, not the agent; tunnel ended")
+                    self.state = "lost"
+                elif match and not self._attached:
                     self._attached = True
                     self.agent_info = {
                         "agent_id": match.group(1),
@@ -784,7 +810,10 @@ class PivotManager:
             active_map = {
                 pid: list(p.cidrs) for pid, p in self._pivots.items() if p.state in ("waiting_agent", "active")
             }
-            if collision := check_pivot_collisions(allowed, agent_norm, control_net, local_nets, active_map):
+            carriers_of = {
+                pid: p.agent_addr for pid, p in self._pivots.items() if p.state in ("waiting_agent", "active")
+            }
+            if collision := check_pivot_collisions(allowed, agent_norm, control_net, local_nets, active_map, carriers_of):
                 raise PivotGateError(collision)
 
             # 3. Resolve carrier IP (never bind 0.0.0.0!).

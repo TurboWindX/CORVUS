@@ -481,7 +481,7 @@ def test_a_refused_request_does_not_echo_what_it_held(settings):
     from fastapi.testclient import TestClient
 
     async def gate():
-        return {"locked": True, "interface": "eth1", "problem": "", "generation": 1}
+        return {"locked": True, "selected": "10.213.77.0/24", "interface": "eth1", "problem": "", "generation": 1}
 
     async def table():
         return []

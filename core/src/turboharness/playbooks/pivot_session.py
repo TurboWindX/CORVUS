@@ -175,6 +175,18 @@ async def propose_pivot(
     approver, note = harness.autonomy.decide(session)
     if approver is not None:
         raise PlaybookError("internal invariant violation: pivots cannot be auto-approved")
+    if session.kind is PivotKind.ssh and session.hop:
+        # the scan that read these keys crossed the pivot before: a hostile first hop shows any
+        # key it likes, and the login goes to whoever holds the one the operator confirms
+        note += (f" The host keys on this card were read by a scan that went through pivot {session.via_pivot}: "
+                 "confirm the fingerprint against the host itself, not against this card.")
+    elif session.kind is PivotKind.ssh:
+        note += " Confirm the host key against the host itself, not against this card: the login is sent to whoever holds the key you name."
+    elif not session.hop:
+        # the proxy admits one agent by the address it calls in from; it cannot tell one process at
+        # that address from another
+        note += (f" The proxy admits {session.agent_addr} by its address: any process there that calls in is taken "
+                 "for the agent, and a second one joining ends the pivot. The agent is the operator's to place.")
     session.note = note
     harness.pivots.add(session)
     harness.evidence.append(

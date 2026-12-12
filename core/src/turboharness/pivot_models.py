@@ -201,11 +201,16 @@ class PivotSession(BaseModel):
         if self.kind is PivotKind.ssh:
             return {}  # nothing to start on the jump host: the tunnel is an SSH session from here
         if self.hop:
-            note = ("it prints its certificate fingerprint when it starts (the line "
+            # It listens on the jump host's own address here, the one the proxy calls it on, never
+            # on every address: an agent in bind mode asks nothing of who connects to it (ligolo-ng
+            # v0.9.3), so on 0.0.0.0 it would offer a tunnel to everything that host reaches, to
+            # every host that can reach that port on it, and for as long as it runs.
+            note = (f"it listens on {self.agent_addr} alone and asks nothing of who connects: stop it when the "
+                    "pivot is stopped. It prints its certificate fingerprint when it starts (the line "
                     "'TLS Certificate fingerprint is: ...'): paste that as agent_fingerprint to approve "
                     "this pivot")
-            return {"linux": f"./agent -bind 0.0.0.0:{self.listen_port}", "windows": f".\\agent.exe -bind 0.0.0.0:{self.listen_port}",
-                    "note": note}
+            return {"linux": f"./agent -bind {self.agent_addr}:{self.listen_port}",
+                    "windows": f".\\agent.exe -bind {self.agent_addr}:{self.listen_port}", "note": note}
         if not self.listen_addr or not self.fingerprint:
             return {}
         return render_agent_commands(

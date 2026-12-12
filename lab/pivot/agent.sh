@@ -13,7 +13,7 @@ case "$1" in
   start) nohup /opt/ligolo-agent -connect "$2" -accept-fingerprint "$3" -reconnect=false >/tmp/agent.log 2>&1 & ;;
   bind)
     case "$2" in
-      start) nohup /opt/ligolo-agent -bind "0.0.0.0:$3" >/tmp/agent.log 2>&1 & ;;
+      start) nohup /opt/ligolo-agent -bind "$3:$4" >/tmp/agent.log 2>&1 & ;;
       *) echo "usage: agent.sh bind start <port>" >&2; exit 2 ;;
     esac ;;
   fingerprint) grep -o 'fingerprint is: [0-9A-Fa-f]*' /tmp/agent.log | head -1 | cut -d' ' -f3 ;;

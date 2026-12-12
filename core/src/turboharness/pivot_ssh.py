@@ -340,11 +340,24 @@ class SshService:
         try:
             tunnel.stack = Child(
                 [sys.executable, "-m", "turboharness.pivot_tun", "--device", tunnel.interface,
-                 "--proxy", f"127.0.0.1:{tunnel.socks_port}", *(["--trace"] if os.environ.get("TH_PIVOT_TRACE") else [])],
+                 "--proxy", f"127.0.0.1:{tunnel.socks_port}", *(["--trace"] if os.environ.get("TH_PIVOT_TRACE") else []),
+                 # the jump host's own SSH port: the one target the proxy must be able to connect.
+                 # A jump host that forbids forwarding closes every request the same way a refusal
+                 # looks, and every port of every host behind it would read "closed"
+                 "--canary", f"{tunnel.host}:{tunnel.port}"],
                 {"PATH": "/usr/bin:/bin"}, tunnel.secrets, tunnel.directory or SHM,
             )
         except PivotSshError as exc:
             return self._lose(tunnel, str(exc))
+        # the stack checks its canary before it reads the TUN, in well under a second when the
+        # proxy connects; one that ends here is a tunnel that would have looked up and said
+        # "closed" for everything
+        settled = time.monotonic() + 3.0
+        while not tunnel._stop.is_set() and time.monotonic() < settled:
+            if not tunnel.stack or not tunnel.stack.alive():
+                ended = " ".join(list(tunnel.stack.log)[-2:]) if tunnel.stack else ""
+                return self._lose(tunnel, "pivot-tun ended" + (f": {ended[:160]}" if ended else ""))
+            time.sleep(0.2)
         if not tunnel._stop.is_set():
             tunnel.state = "connected"
         while not tunnel._stop.is_set():

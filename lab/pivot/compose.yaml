@@ -142,6 +142,14 @@ services:
       && python -m http.server 8000 --directory /srv"
     networks: { inner: { ipv4_address: 10.215.120.14 } }
 
+  # A byte stream on one TCP connection (stream.py, port 8100): 4 GiB and more cross one flow here,
+  # where a sequence number wraps.
+  stream:
+    <<: *tools
+    command: ["python", "/lab/stream.py", "serve", "8100"]
+    volumes: [".:/lab:ro"]
+    networks: { inner: { ipv4_address: 10.215.120.16 } }
+
   # Alive with every port closed: a host discovery must still say "up" for it.
   idle:
     image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc

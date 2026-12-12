@@ -188,7 +188,7 @@ def test_results_are_discarded_when_the_adapter_changes_mid_run(settings, monkey
         return Proc(argv)
 
     monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
-    states = [{"locked": True, "selected": "tun0", "interface": "tun0", "problem": "", "generation": 1}]
+    states = [{"locked": True, "selected": "10.213.77.0/24", "interface": "tun0", "problem": "", "generation": 1}]
 
     async def gate():
         return states[-1]
@@ -512,3 +512,41 @@ def test_wireguard_tunnel_set_up_and_watched(tmp_path, monkeypatch):
     assert "does this kernel have WireGuard" in tunnel.problem and not tunnel.alive()
     tunnel.prepare(may_look_up=True)
     assert "does this kernel have WireGuard" in tunnel.problem  # still on show, no new attempt yet
+
+
+def test_the_control_network_is_never_reached_through_a_tunnel():
+    """A profile's own route line, or one its server pushes, for the core's address would send the
+    runner's replies to the core into the VPN: the core would see silence and the VPN server would
+    see the engagement's results. The routes a VPN installs are its own business (most profiles
+    live on the pushed ones), so this is held by a rule that comes before every line that takes a
+    tunnel for tool traffic, for the egress adapter and for every other tunnel and pivot."""
+    from turboharness.egress import PivotRuleSpec, ruleset
+
+    carriers = [("eth1", "198.51.100.9", 443, "tcp")]
+    pivot = PivotRuleSpec(interface="pivot0", carrier="tun0", agent_addr="10.213.77.20", listen_port=443,
+                          cidrs=("10.220.2.0/24",))
+    lines = [line.strip() for line in ruleset("tun0", "10.213.250.0/29", (), carriers, ["wg1", "tun0"], [pivot]).splitlines()]
+    guard = 'oifname { "pivot0", "tun0", "wg1" } ip daddr 10.213.250.0/29 drop'.replace('"pivot0", "tun0", "wg1"', '"wg1", "tun0", "pivot0"')  # as the chains name them
+    assert guard in lines
+    at = lines.index(guard)
+    assert at < lines.index('oifname "tun0" accept') < lines.index('oifname "pivot0" ip daddr 10.220.2.0/24 accept')
+    assert at < lines.index('oifname "tun0" meta skuid 65533 drop')  # tunnel processes included
+    # replies to the core still go, on the interface the control network is on
+    assert lines.index(guard) < lines.index('ip daddr 10.213.250.0/29 ct state established,related accept')
+    # no tunnel up: no line, and nothing for it to guard
+    assert "10.213.250.0/29 drop" not in ruleset(None, "10.213.250.0/29", (), carriers, [], [])
+    assert "10.213.250.0/29 drop" not in ruleset("eth1", "10.213.250.0/29", (), (), [], [])
+
+
+def test_a_profile_cannot_move_the_dial_or_write_a_file():
+    from turboharness.egress import Profile
+
+    text = PROFILE + ("local 10.213.250.3\nlport 4000\nsocks-proxy 127.0.0.1:1080\nhttp-proxy p.example 8080\n"
+                      "tls-export-cert /usr/local/bin\nroute 10.0.0.0 255.0.0.0\nredirect-gateway def1\npull\n")
+    profile = Profile(text)
+    assert {"local", "lport", "socks-proxy", "http-proxy", "tls-export-cert"} <= set(profile.removed)
+    rendered = profile.render("tun0", [("198.51.100.9", 443, "tcp")], None)
+    for name in ("local", "lport", "socks-proxy", "http-proxy", "tls-export-cert"):
+        assert not any(line == name or line.startswith(name + " ") for line in rendered.splitlines())
+    # the routes it asks for, and the ones its server pushes, are the tunnel's business: kept
+    assert "route 10.0.0.0 255.0.0.0" in rendered and "redirect-gateway def1" in rendered and "pull" in rendered

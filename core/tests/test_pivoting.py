@@ -270,6 +270,15 @@ def test_four_route_collision_refusals():
         ["10.220.2.128/25"], "10.213.77.21", "10.213.250.0/29", ["10.213.77.0/24"],
         {"pivot-1": ["10.220.2.0/24"]},
     )
+    # 5. Contains the jump host of another active pivot: its carrier would be routed into this one
+    assert "contains the jump host of active pivot pivot-1" in check_pivot_collisions(
+        ["10.220.2.20/32"], "10.213.77.21", "10.213.250.0/29", ["10.213.77.0/24"], {"pivot-1": ["10.220.3.0/24"]},
+        {"pivot-1": "10.220.2.20"},  # a rider reaches deeper, over an address the first hop is carried by
+    )
+    assert check_pivot_collisions(
+        ["10.220.2.20/32"], "10.213.77.21", "10.213.250.0/29", ["10.213.77.0/24"], {"pivot-1": ["10.220.3.0/24"]},
+        {"pivot-1": "10.220.2.21"},
+    ) is None
     # Clean non-overlapping CIDR passes
     assert (
         check_pivot_collisions(
@@ -921,7 +930,7 @@ def test_the_runner_reads_the_host_keys_with_one_keyscan_and_nothing_else(tmp_pa
     spawns: list[list[str]] = []
 
     async def fake_gate():
-        return {"locked": True, "interface": "eth1", "problem": "", "generation": 1, "pivots": []}
+        return {"locked": True, "selected": "eth1", "interface": "eth1", "problem": "", "generation": 1, "pivots": []}
 
     async def fake_routes():
         return [{"dst": "10.213.77.0/24", "dev": "eth1"}]
@@ -956,6 +965,26 @@ def test_the_runner_reads_the_host_keys_with_one_keyscan_and_nothing_else(tmp_pa
 
 CLIENT, SERVER = "198.18.0.1", "10.0.0.5"
 
+
+
+def test_the_runner_refuses_when_the_gate_locks_another_adapter_than_the_scope_names(tmp_path: Path, monkeypatch):
+    """The core compares the two when a plan is made. The runner did not, and it holds the scope
+    as it is now while the gate read it a moment ago: in the seconds after an engagement is
+    switched, a target of the new one could have left through the old one's tunnel."""
+    import turboharness.runner as runner_module
+
+    (tmp_path / "scope.yaml").write_text(SCOPE_YAML, encoding="utf-8")  # the adapter is eth1
+    settings = Settings(engagement_dir=tmp_path, data_dir=tmp_path / "data")
+
+    async def other_tunnel():
+        return {"locked": True, "selected": "tun0", "interface": "eth1", "problem": "", "generation": 1, "pivots": []}
+
+    async def routes():
+        return [{"dst": "10.213.77.0/24", "dev": "eth1"}]
+
+    rc = TestClient(create_runner_app(settings, gate=other_tunnel, routes=routes))
+    started = rc.post("/keyscan", json={"host": "10.213.77.20"})
+    assert started.status_code == 409 and "the scope says 'eth1'" in started.json()["detail"], started.text
 
 def _ip(text: str) -> bytes:
     return __import__("socket").inet_aton(text)
@@ -1052,7 +1081,8 @@ def test_the_stack_answers_a_syn_with_what_the_proxy_found(monkeypatch):
         assert reset.flags == 0x14 and reset.seq == 0 and reset.ack == 2001
         assert stack.flows == {}  # a retransmitted SYN asks again: it is answered the same way
 
-        # the proxy's listener itself is gone (the ssh client died): the same answer
+        # the proxy's listener itself is gone (the ssh client died): that says nothing about the
+        # port on the target, so the application gets silence ("filtered"), not "closed"
         async def dead(host, port):
             raise ConnectionRefusedError(111, "Connection refused")
 
@@ -1060,8 +1090,7 @@ def test_the_stack_answers_a_syn_with_what_the_proxy_found(monkeypatch):
         written.clear()
         _segment(stack, 22, 3000, 0x02)
         await asyncio.sleep(0.01)
-        (rst,) = written
-        assert pivot_tun.Packet(rst).flags == 0x14 and pivot_tun.Packet(rst).ack == 3001
+        assert written == []
 
         # a segment of a connection the stack does not have: said so, not ignored
         written.clear()
@@ -1352,7 +1381,10 @@ def test_a_hop_rides_only_a_pivot_that_is_carrying_and_reaches_its_jump_host(set
 
     card = hop().json()
     assert card["via_pivot"] == first["id"] and card["status"] == "pending_approval"
-    assert card["targets"] == [DEEP] and card["agent_commands"]["linux"] == "./agent -bind 0.0.0.0:443"
+    assert card["targets"] == [DEEP] and card["agent_commands"]["linux"] == f"./agent -bind {JUMP2}:443"
+    assert "0.0.0.0" not in card["agent_commands"]["windows"]  # an agent in bind mode asks nothing of who connects
+    assert "asks nothing of who connects" in card["agent_commands"]["note"]
+    assert "by its address" in first["note"]  # the first hop's card says what its proxy admits
     # the jump host of a hop has to be an address of the pivot it rides, the pivot has to exist and
     # to be carrying, and a pivot's own traffic uses only ports firewalls pass
     not_there = hop(agent_addr="10.220.2.200")  # outside the first pivot's CIDR
@@ -1420,7 +1452,7 @@ def test_a_later_ligolo_hop_needs_the_agents_fingerprint_and_stopping_a_pivot_st
     assert approved.status_code == 200 and approved.json()["status"] == "active", approved.text
     assert approved.json()["agent_fingerprint"] == printed.lower()  # as the proxy takes it on its command line
     sent = gate.starts[-1]  # the refused call and this one both rode the first pivot
-    assert harness.pivots.get(hop["id"]).agent_commands()["linux"] == "./agent -bind 0.0.0.0:8443"
+    assert harness.pivots.get(hop["id"]).agent_commands()["linux"] == f"./agent -bind {JUMP2}:8443"
     assert harness.pivots.get(hop["id"]).agent_removed is False  # an agent was started on the second jump host
     # the agents on both jump hosts are the operator's to remove, the refused hop's included
     refused_hop = next(s for s in harness.pivots.list() if s.status is PivotStatus.lost)
@@ -1442,3 +1474,68 @@ def test_a_later_ligolo_hop_needs_the_agents_fingerprint_and_stopping_a_pivot_st
     assert all(harness.pivots.get(p).status is PivotStatus.stopped for p in (ssh["id"], hop["id"], first["id"]))
     assert "rides" in harness.pivots.get(ssh["id"]).note  # its record says which pivot took it down
     assert all(p not in gate.live for p in (ssh["id"], hop["id"], first["id"]))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="select on a pipe: POSIX")
+def test_the_watcher_reads_a_log_line_the_proxy_wrote_across_two_reads():
+    """The control characters were stripped before the text was cut into lines, so one read was
+    one "line": a line the proxy wrote across two reads was never seen whole. An "Agent joined"
+    split that way attached nothing, and an "Agent dropped" split that way left a dead tunnel
+    "active"."""
+    import threading
+    import time as _time
+
+    def watcher():
+        read_end, write_end = os.pipe()
+        proxy = object.__new__(LigoloProcess)
+        proxy.binary, proxy.pid, proxy.fd = "/fake/proxy", None, read_end
+        proxy.state, proxy.problem, proxy.agent_info, proxy.log = "waiting_agent", "", {}, []
+        proxy._stop_event, proxy._attached = threading.Event(), False
+        proxy.dial, proxy._wrong_agent, proxy._call_failed = None, None, False
+        proxy._thread = threading.Thread(target=proxy._watch, daemon=True)
+        proxy._thread.start()
+        return proxy, write_end
+
+    def settled(proxy, state: str) -> bool:
+        deadline = _time.monotonic() + 5
+        while _time.monotonic() < deadline:
+            if proxy.state == state:
+                return True
+            _time.sleep(0.05)
+        return False
+
+    proxy, out = watcher()
+    os.write(out, b'time="2026-12-12T00:00:00Z" level=info msg="Agent joined." id=abc name=wi')
+    os.write(out, b'n-1 remote="10.213.77.20:5000"\r\n\x1b[2K\x1b[1F')
+    assert settled(proxy, "waiting_agent") and proxy._attached and proxy.agent_info["agent_id"] == "abc"
+    os.write(out, b'level=info msg="Starting tunnel to win-1 (10.213.77.20)"\r')
+    os.write(out, b'\n')
+    assert settled(proxy, "active"), proxy.log
+    os.write(out, b'level=warning msg="Lost tunnel connection with age')
+    os.write(out, b'nt (win-1)"\r\n')
+    assert settled(proxy, "lost") and "agent disconnected" in " ".join(proxy.log), proxy.log
+    proxy._stop_event.set()
+    os.close(out)
+
+    # one agent is admitted per pivot: a second one joining, from the address that was admitted,
+    # ends the pivot instead of leaving it to say which of the two answers the tools
+    proxy, out = watcher()
+    os.write(out, b'level=info msg="Agent joined." id=abc name=win-1 remote="10.213.77.20:5000"\r\n')
+    assert settled(proxy, "waiting_agent") and proxy._attached
+    os.write(out, b'level=info msg="Agent joined." id=def name=other remote="10.213.77.20:5001"\r\n')
+    assert settled(proxy, "lost") and any("a second agent joined" in line for line in proxy.log), proxy.log
+    proxy._stop_event.set()
+    os.close(out)
+
+
+def test_a_pivot_id_can_carry_no_path():
+    """An id becomes a directory name in the gate, made world-writable for the proxy's uid."""
+    from turboharness.egress import _PivotStartBody
+
+    good = dict(pivot_id="pivot-0aac40dd", agent_addr="10.213.77.20", cidrs=["10.220.2.0/24"])
+    assert _PivotStartBody(**good).pivot_id == "pivot-0aac40dd"
+    for bad in ("x/../../../usr/local/bin", "a..b", "a b", "-lead", "ab", "a\b"):
+        with pytest.raises(ValidationError):
+            _PivotStartBody(**{**good, "pivot_id": bad})
+    with pytest.raises(ValidationError):
+        _PivotStartBody(**{**good, "via_pivot": "../pivot-1"})

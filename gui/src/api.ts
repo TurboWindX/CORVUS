@@ -363,7 +363,7 @@ export interface PivotSession {
   agent_path: string;
   agent_removed: boolean;
   note: string;
-  agent_commands?: { linux?: string; windows?: string };
+  agent_commands?: { linux?: string; windows?: string; note?: string };
   cleanup_hint?: string;
   ssh_user?: string;
   ssh_port?: number;

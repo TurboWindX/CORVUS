@@ -2458,6 +2458,14 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         interface = egress.get("interface")
         if not egress.get("locked") or egress.get("problem") or not interface:
             raise HTTPException(409, f"egress lock: {egress.get('problem') or 'not active'}. Nothing was sent.")
+        # the gate locks what the scope file said when it last read it, a moment ago. The runner
+        # holds the scope as it is now: in the seconds after an engagement is switched, the two
+        # can differ, and a target of the new engagement routed through the old one's tunnel
+        # would leave by it, under the old one's approval
+        if engine.config.egress.adapter and egress.get("selected") != engine.config.egress.adapter:
+            raise HTTPException(
+                409, f"egress lock is set for {egress.get('selected')!r} but the scope says "
+                f"{engine.config.egress.adapter!r}: the gate has not picked up the scope yet. Nothing was sent.")
         pivot_adapters = {
             p["interface"]: list(p.get("cidrs") or [])
             for p in (egress.get("pivots") or [])

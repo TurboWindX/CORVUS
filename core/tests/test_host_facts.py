@@ -109,7 +109,7 @@ def test_the_runner_reads_the_facts_off_every_netexec_smb_run(settings, monkeypa
         return Proc()
 
     monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
-    locked = {"locked": True, "selected": "10.2.10.0/24", "interface": "eth1", "problem": "", "generation": 1}
+    locked = {"locked": True, "selected": "10.213.77.0/24", "interface": "eth1", "problem": "", "generation": 1}
 
     async def gate():
         return locked

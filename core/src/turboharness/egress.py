@@ -253,6 +253,17 @@ def ruleset(
             raise ValueError(f"bad VPN remote: {address} {port} {proto}")
         via = f'oifname "{_ifname(carrier)}" ' if carrier else (f"oifname != {{ {names} }} " if names else "")
         lines.append(f"    {via}{'ip' if ip.version == 4 else 'ip6'} daddr {ip} {proto} dport {int(port)} accept")
+    if control_net:
+        # The control network is never reached through a tunnel, whatever the routing says: a
+        # profile's own route line, or one its server pushes, for the core's address would send
+        # the runner's replies to it into the VPN, and the core would only see silence. The
+        # routes a VPN installs are its own business (most profiles live on the pushed ones);
+        # this line comes before every line that takes a tunnel for tool traffic.
+        net = ipaddress.ip_network(control_net, strict=False)
+        through = [_ifname(name) for name in tunnels] + sorted({_ifname(p.interface) for p in pivots})
+        if through:
+            fam = "ip" if net.version == 4 else "ip6"
+            lines.append(f"    oifname {_set([chr(34) + name + chr(34) for name in through])} {fam} daddr {net} drop")
     if interface:
         _ifname(interface)
         source = ""
@@ -426,6 +437,13 @@ _DROPPED = {
     "management-query-passwords", "management-client", "user", "group", "chroot", "cd", "persist-tun",
     "auth-user-pass", "auth-retry", "auth-federate", "block-outside-dns", "register-dns", "config", "iproute",
     "connect-retry", "auth-nocache",
+    # ... nor anything that moves the dial: the address it leaves from (`local`, `lport`), a proxy
+    # it would go through (`socks-proxy`, `http-proxy`), or a file it would write as root in the
+    # gate (`tls-export-cert`). The routes a profile asks for, and the ones its server pushes, are
+    # the tunnel's business and are kept: most profiles live on them. What must never go into a
+    # tunnel is the control network, and that is held by the rules (see ruleset), not by trusting
+    # the routing.
+    "local", "lport", "socks-proxy", "http-proxy", "tls-export-cert",
 }
 _PROTO = {"udp": "udp", "udp4": "udp", "udp6": "udp", "tcp": "tcp", "tcp4": "tcp", "tcp6": "tcp",
           "tcp-client": "tcp", "tcp4-client": "tcp", "tcp6-client": "tcp"}
@@ -1172,14 +1190,16 @@ class Gate:
 class _PivotStartBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    pivot_id: str = Field(min_length=3, max_length=64)
+    # letters, digits, "-" and "_" only: an id becomes a directory name in the gate (run_dir /
+    # "pivot-<id>", made world-writable for the proxy's uid), so it can carry no path at all
+    pivot_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
     agent_addr: str
     cidrs: list[str] = Field(min_length=1, max_length=64)
     listen_port: int = Field(default=DEFAULT_PIVOT_PORT, ge=0, le=65535)  # 0: no listener (the ssh transport dials out)
     lease_ttl_s: float = Field(default=DEFAULT_LEASE_TTL_S, ge=15.0, le=300.0)
     carrier: str | None = None
     transport: str = Field(default="ligolo", pattern=r"^(ligolo|ssh)$")
-    via_pivot: str = Field(default="", max_length=64)  # a hop past the first: the pivot it rides
+    via_pivot: str = Field(default="", pattern=r"^(?:[A-Za-z0-9][A-Za-z0-9_-]{2,63})?$")  # a hop past the first: the pivot it rides
     # ... and, for a ligolo agent on such a hop, the fingerprint of the certificate `agent -bind`
     # printed where it started: the proxy takes the agent for that and nothing else
     agent_fingerprint: str = Field(default="", max_length=128)
