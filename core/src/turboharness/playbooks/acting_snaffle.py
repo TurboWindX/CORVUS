@@ -1,4 +1,4 @@
-"""The mass share-classification acting config (pysnaffler), registered from its own module.
+"""The mass share-classification acting config (CORVUS's own share classifier), registered from its own module.
 
 auth_traverse, like spider and read_files: nothing is written to the hosts. `spider` lists the
 interesting files of one host and `read_files` reads the ones that are text; `snaffle` walks every

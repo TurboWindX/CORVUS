@@ -37,7 +37,7 @@ else is read into memory -- never written to disk -- as latin-1, whole; the text
 characters before and after each match, written on one line: a tab and a line feed as \t and \n, a
 backslash as \\, and a carriage return as \\r (two backslashes: it is written out first, and every
 backslash in the text is then doubled). That is how the tool this one replaces wrote them, as seen
-on a real share (lab/snaffle/side_by_side.sh), and the plan reads them that way.
+on a real share (lab/snaffle/check.sh and golden.tsv), and the plan reads them that way.
 
 THE COMMAND LINE, as tools/snaffle.py passes it:
   --no-progress              accepted: this tool prints no progress

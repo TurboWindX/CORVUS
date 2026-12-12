@@ -359,7 +359,7 @@ CORVUS builds on ideas, research, and open-source tooling from across the securi
 - **[pyGPOAbuse](https://github.com/Hackndo/pyGPOAbuse)** ([@Hackndo](https://github.com/Hackndo)) — Group Policy Object abuse from Linux.
 - **[Responder](https://github.com/lgandx/Responder)** ([@lgandx](https://github.com/lgandx)) — LLMNR/NBT-NS/mDNS listener and capture tooling.
 - **[Ligolo-ng](https://github.com/nicocha30/ligolo-ng)** ([@nicocha30](https://github.com/nicocha30)) — userland TUN pivoting without proxychains.
-- **[pysnaffler](https://github.com/skelsec/pysnaffler)** ([@skelsec](https://github.com/skelsec)) & **[Snaffler](https://github.com/SnaffCon/Snaffler)** (SnaffCon) — share classification and its default rule set.
+- **[Snaffler](https://github.com/SnaffCon/Snaffler)** (SnaffCon) — its default rule set is what classifies shares. It is GPL-3.0 data, vendored at commit `50ed783` with Snaffler's licence file and a NOTICE (`core/src/turboharness/rules/snaffler/`); the engine that applies it is CORVUS's own (`turboharness/shareclass.py`). pySnaffler, used for a time, is no longer in the runner image.
 - **[Hashcat](https://hashcat.net/hashcat/)** — offline password cracking.
 - **[GOAD](https://github.com/Orange-Cyberdefense/GOAD)** (Orange Cyberdefense) & **[Ludus](https://ludus.cloud/)** — Active Directory cyber-range environments used to test and validate CORVUS end-to-end.
 - **[CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)** & **[FIRST EPSS](https://www.first.org/epss/)** — vulnerability prioritization feeds powering the **Advisories** tab.

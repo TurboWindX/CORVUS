@@ -44,12 +44,18 @@ CERTIPY_SUBCOMMANDS = ["find", "req", "auth", "account", "ca", "template", "forg
 REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "ticketer.py", "raiseChild.py",
             "findDelegation.py", "rbcd.py", "getST.py", "getTGT.py", "dacledit.py", "owneredit.py",
             "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py",
-            "Responder.py", "pysnaffler"]
+            "Responder.py", "shareclass.py"]
 # argparse renders an option as "-x" or "--long", in the usage line and in the option list.
 OPTION = re.compile(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?![\w-])")
 # `nxc <proto> -L` prints each module as "[*] name   description" under category headings
 # ("ENUMERATION", ...), which are on lines of their own and do not match.
 MODULE_LINE = re.compile(r"^\[\*\]\s+([\w.-]+)\s{2,}")
+# The commit Snaffler's vendored rule set was copied at (core/src/turboharness/rules/snaffler/NOTICE.md
+# names it), read by the manifest so that a bump of the rules without a new manifest is seen.
+NOTICE_COMMIT = re.compile(r"commit\s+`([0-9a-f]{40})`")
+RULES_NOTICE = "/app/src/turboharness/rules/snaffler/NOTICE.md"
+NOTICE_COMMIT_SCRIPT = ("import pathlib, re, sys; "
+                         "print(re.search(sys.argv[1], pathlib.Path(sys.argv[2]).read_text()).group(1))")
 
 
 def run(argv: list[str]) -> tuple[int, str]:
@@ -119,9 +125,6 @@ def main() -> int:
                        # Responder: optparse answers --help and exits before it reads its configuration
                        # or touches its directory, so asking it here writes nothing under /opt/responder
                        ("Responder.py", ["/opt/responder-venv/bin/python", "/opt/responder/Responder.py", "--help"]),
-                       # pysnaffler, in its own venv: argparse prints the help and exits 0 (it is still
-                       # in the image for one commit, as the fallback; no plan runs it)
-                       ("pysnaffler", ["/opt/pysnaffler/bin/pysnaffler", "--help"]),
                        # CORVUS's own share classifier, what the snaffle plan runs: argparse, impacket's
                        # python, the package's source where the runner stage keeps it
                        ("shareclass.py", ["/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py", "--help"])):
@@ -136,13 +139,17 @@ def main() -> int:
                      "import re, pathlib; print(re.search(r\"__version__ = 'Responder ([^']+)'\", "
                      "pathlib.Path('/opt/responder/settings.py').read_text()).group(1))"])
     found["responder"] = out.strip().splitlines()[-1] if code == 0 else "unreadable"
-    # pysnaffler sits in its own venv (core/Dockerfile): its version is read there
-    code, out = run(["/opt/pysnaffler/bin/python", "-c", "import importlib.metadata; print(importlib.metadata.version('pysnaffler'))"])
-    found["pysnaffler"] = out.strip().splitlines()[-1] if code == 0 else "unreadable"
+    # the commit of Snaffler's rule set the share classifier reads, from the NOTICE beside the rules
+    code, out = run(["python", "-c", NOTICE_COMMIT_SCRIPT, NOTICE_COMMIT.pattern, RULES_NOTICE])
+    found["snaffler-rules"] = out.strip().splitlines()[-1][:7] if code == 0 else "unreadable"
     manifest = {"versions": found, "commands": commands, "module_options": module_options}
     print(json.dumps(manifest, indent=1, sort_keys=True))
     unreadable = [c for c in REQUIRED if not commands.get(c, {}).get("ok")]
     unreadable += [f"{proto}: {m}" for proto in NXC_PROTOCOLS if not commands[f"nxc {proto}"]["ok"]]
+    if found["snaffler-rules"] == "unreadable":
+        unreadable.append("snaffler-rules: the NOTICE beside the vendored rule set could not be read")
+    if unreadable:
+        print("could not read: " + ", ".join(unreadable), file=sys.stderr)
     return 1 if unreadable else 0
 
 

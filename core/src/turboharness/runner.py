@@ -1333,12 +1333,12 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             if job["returncode"] not in (0, None) and not lines:
                 # the tool died and said why in its error output; the URL carries the login
                 job["stderr"] = _star(job.get("stderr", ""), _logins(req))
-                job.update(status="failed", snaffle={}, stderr=job.get("stderr") or "pysnaffler did not run")
+                job.update(status="failed", snaffle={}, stderr=job.get("stderr") or "the share classifier did not run")
                 return
             if not lines and errors:
                 # it ran and wrote no result: a login that was refused says so in the error file
                 why = snaffle._clean("; ".join(errors)[:300], 300)
-                job.update(status="failed", snaffle={}, stderr=_star(why, _logins(req)) or "pysnaffler found nothing and said nothing")
+                job.update(status="failed", snaffle={}, stderr=_star(why, _logins(req)) or "the share classifier found nothing and said nothing")
                 return
             if job["status"] != "cancelled":
                 job["status"] = "done"

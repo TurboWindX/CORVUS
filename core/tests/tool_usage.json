@@ -2150,41 +2150,6 @@
    ],
    "ok": true
   },
-  "pysnaffler": {
-   "flags": [
-    "--base-path",
-    "--chars-after-match",
-    "--chars-before-match",
-    "--config",
-    "--dl-per-machine",
-    "--dl-total",
-    "--dry-run",
-    "--errors",
-    "--filelist",
-    "--help",
-    "--keep-files",
-    "--maxfile",
-    "--nfs",
-    "--no-progress",
-    "--out-file",
-    "--rules",
-    "--timeout",
-    "--worker-count",
-    "-b",
-    "-c",
-    "-d",
-    "-e",
-    "-h",
-    "-k",
-    "-l",
-    "-n",
-    "-o",
-    "-r",
-    "-t",
-    "-w"
-   ],
-   "ok": true
-  },
   "raiseChild.py": {
    "flags": [
     "--help",
@@ -2854,7 +2819,7 @@
   "impacket": "0.13.1",
   "netexec": "1.5.1+1401.4c083c32",
   "nxc": "1.5.1",
-  "pysnaffler": "0.0.4",
-  "responder": "3.2.2.0"
+  "responder": "3.2.2.0",
+  "snaffler-rules": "50ed783"
  }
 }

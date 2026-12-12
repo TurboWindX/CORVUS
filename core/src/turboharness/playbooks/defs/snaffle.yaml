@@ -7,7 +7,7 @@
 # content of the files that match -- and triage every hit Black, Red, Yellow, Green or Gray.
 # spider and read_files are the targeted pair (one host, the files worth a look, then their
 # text); snaffle is the wide one ("forty file servers: where do I start"). Nothing is written to
-# the hosts. A file the tool downloads to look at is deleted again at once.
+# the hosts. A file the tool reads to look at is held in its memory only: nothing is written.
 # The hit's metadata goes on the plan; the text around a match goes to the depot, sealed.
 # An authenticated read (auth_traverse).
 id: snaffle
@@ -40,5 +40,5 @@ tradecraft:
 steps:
   - id: snaffle
     title: Classify the shares
-    tool: pysnaffler
+    tool: shareclass.py
     targets_from: plan.targets

@@ -1,101 +1,101 @@
-"""Compare what the two share classifiers wrote about the same share server, line by line.
+"""Check the share classifier's result file against the golden file of the lab's share server.
 
-    python compare.py <old tool's tsv> <CORVUS's tsv> [--table <file>]
+    python compare.py lab/snaffle/golden.tsv <CORVUS's tsv>            # check: exit 0 when the same
+    python compare.py lab/snaffle/golden.tsv <CORVUS's tsv> --add-new # put rows the golden file lacks at its end
 
-A line is compared as (triage, rule, kind, UNC path): the time is the moment each tool happened to
-look, and the size and the last-write time are the server's. The text around a match is compared as
-well, where both tools wrote one. Lines only one tool wrote are listed and classed. A difference is
-EXPECTED when it is one of the two below, each seen and explained on the lab share server; any
-other difference fails the run. With --table, a normalized table of every line is written (triage,
-rule, kind, path, text, who wrote it): the golden file, lab/snaffle/golden.tsv.
+A line is compared as (triage, rule, kind, path) and the text around the match. The time, the size
+and the last-write time are left out: the time is the moment the tool looked, and the others are
+the server's. The path is compared without its host part (the lab's address changes with the
+network the container is given).
 
-Why there are differences at all: the old tool carries a copy of Snaffler's rule set inside its
-own code, frozen at some earlier moment, while CORVUS's reads Snaffler's rule files at commit
-50ed783. Of the 88 rule names, the embedded copy has 81; and a name both have may not hold the
-same patterns.
+The golden file, lab/snaffle/golden.tsv, is what the lab server gave once, line by line: lines
+beginning with # say when and how. Its last column says who wrote each line on that day -- "both"
+when the tool CORVUS's classifier replaced wrote the same line (it was pySnaffler, which is no
+longer in the image), or why it did not. It is history, and it is not compared.
+
+The check fails, naming each line, when the classifier writes a line the golden file does not
+have, does not write one it has, or writes different text around a match. --add-new is for a file
+newly put on the lab server (lab/snaffle/EXPECTED.md says to): it appends the lines the golden
+file has no path for, and never drops or changes a line that is there.
 """
 
 from __future__ import annotations
 
 import collections
+import datetime
+import re
 import sys
 
-# (rule, the end of the path) -> why the old tool does not write this line
-EXPECTED = {
-    ("KeepVMDisksByExtension", ".vmdk"): "a rule Snaffler added since the old tool's rule set was frozen",
-    ("KeepPassOrKeyInCode", "unattend.xml"): "Snaffler gave this rule a pattern for a password inside an XML "
-                                             "element since then; the embedded copy does not have it",
-}
-
-
-def read(path: str) -> list[list[str]]:
-    rows = []
-    with open(path, encoding="utf-8", errors="replace", newline="") as handle:
-        for raw in handle:
-            raw = raw.rstrip("\r\n")
-            if not raw:
-                continue
-            parts = raw.split("\t")
-            if parts[0] == "ERROR" or len(parts) < 9 or parts[4] != "R":
-                continue
-            rows.append(parts)
-    return rows
+HOST = re.compile(r"^\\\\[^\\]+\\")
 
 
 def key(parts: list[str]) -> tuple:
-    return parts[2], parts[3], parts[1], parts[8]
+    return parts[2], parts[3], parts[1], HOST.sub(r"\\<host>\\", parts[8])
 
 
-def why_expected(k: tuple) -> str:
-    for (rule, ending), why in EXPECTED.items():
-        if k[1] == rule and k[3].lower().endswith(ending.lower()):
-            return why
-    return ""
+def read_results(path: str) -> dict[tuple, str]:
+    """The classifier's result file: key -> the text around the match, as one line."""
+    rows: dict[tuple, str] = {}
+    with open(path, encoding="utf-8", errors="replace", newline="") as handle:
+        for raw in handle:
+            parts = raw.rstrip("\r\n").split("\t")
+            if len(parts) < 10 or parts[0] == "ERROR" or parts[4] != "R":
+                continue
+            rows[key(parts)] = "\t".join(parts[9:]).replace("\t", " ")
+    return rows
+
+
+def read_golden(path: str) -> tuple[list[str], dict[tuple, str]]:
+    header: list[str] = []
+    rows: dict[tuple, str] = {}
+    with open(path, encoding="utf-8", newline="") as handle:
+        for raw in handle:
+            raw = raw.rstrip("\r\n")
+            if raw.startswith("#"):
+                header.append(raw)
+                continue
+            parts = raw.split("\t")
+            if len(parts) < 5 or parts[0] == "triage":
+                continue
+            rows[(parts[0], parts[1], parts[2], HOST.sub(r"\\<host>\\", parts[3]))] = parts[4]
+    return header, rows
+
+
+def show(k: tuple) -> str:
+    return "%s %s %s %s" % (k[0], k[1], k[2], k[3])
 
 
 def main() -> int:
-    old_path, new_path = sys.argv[1], sys.argv[2]
-    old, new = read(old_path), read(new_path)
-    old_keys = collections.Counter(map(key, old))
-    new_keys = collections.Counter(map(key, new))
-    both = old_keys & new_keys
-    only_old, only_new = old_keys - new_keys, new_keys - old_keys
-    print("old tool: %d lines | CORVUS's: %d lines | the same (triage, rule, kind, path): %d" % (
-        len(old), len(new), sum(both.values())))
-    texts = {old_path: collections.defaultdict(set), new_path: collections.defaultdict(set)}
-    for name, rows in ((old_path, old), (new_path, new)):
-        for parts in rows:
-            texts[name][key(parts)].add("\t".join(parts[9:]))
-    same_text = sum(1 for k in both.elements() if texts[old_path][k] == texts[new_path][k])
-    print("of those, the same text around the match: %d of %d" % (same_text, sum(both.values())))
-    other_text = sorted({k for k in both if texts[old_path][k] != texts[new_path][k]})
-    for k in other_text:
-        print("   TEXT DIFFERS:", k, "|", sorted(texts[old_path][k])[:1], "|", sorted(texts[new_path][k])[:1])
-    expected = [k for k in sorted(only_new) if why_expected(k)]
-    unexpected_new = [k for k in sorted(only_new) if not why_expected(k)]
-    for k in expected:
-        print("   only CORVUS's, expected (%s):" % why_expected(k), k)
-    for k in unexpected_new:
-        print("   ONLY CORVUS'S, not expected:", k, "x%d" % only_new[k])
-    for k in sorted(only_old):
-        print("   ONLY THE OLD TOOL'S:", k, "x%d" % only_old[k])
-    rules_old = sorted({p[3] for p in old})
-    rules_new = sorted({p[3] for p in new})
-    print("rules each wrote: %d | %d | the same names: %d" % (len(rules_old), len(rules_new), len(set(rules_old) & set(rules_new))))
-    if "--table" in sys.argv:
-        out = sys.argv[sys.argv.index("--table") + 1]
-        with open(out, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write("# triage\trule\tkind\tpath\ttext around the match\twritten by\n")
-            order = lambda k: (k[3].lower(), k[1])
-            for k in sorted(set(old_keys) | set(new_keys), key=order):
-                who = "both" if k in both else ("CORVUS only, expected" if k in new_keys else "old tool only")
-                text = sorted(texts[new_path][k] or texts[old_path][k])
-                shown = ("\t".join(text)).replace("\t", " ")
-                if why_expected(k):
-                    who = "CORVUS only: " + why_expected(k)
-                handle.write("\t".join((k[0], k[1], k[2], k[3], shown, who)) + "\n")
-        print("table written:", out)
-    return 0 if not unexpected_new and not only_old and not other_text else 1
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(args) != 2:
+        print(__doc__.strip().splitlines()[0])
+        print("    python compare.py <golden.tsv> <CORVUS's tsv> [--add-new]")
+        return 2
+    golden_path, result_path = args
+    header, golden = read_golden(golden_path)
+    written = read_results(result_path)
+    missing = sorted(set(golden) - set(written))
+    extra = sorted(set(written) - set(golden))
+    changed = sorted(k for k in set(golden) & set(written) if golden[k] != written[k])
+    print("golden file: %d lines | written now: %d lines | the same (triage, rule, kind, path, text): %d" % (
+        len(golden), len(written), len(set(golden) & set(written)) - len(changed)))
+    for k in missing:
+        print("   MISSING, in the golden file and not written now:", show(k))
+    for k in changed:
+        print("   TEXT DIFFERS:", show(k), "| golden:", golden[k][:90], "| now:", written[k][:90])
+    if "--add-new" in sys.argv:
+        if extra and not missing and not changed:
+            with open(golden_path, "a", encoding="utf-8", newline="\n") as handle:
+                for k in extra:
+                    handle.write("\t".join((k[0], k[1], k[2], k[3], written[k],
+                                            "added " + datetime.date.today().isoformat())) + "\n")
+            print("added to the golden file:", len(extra))
+            return 0
+        print("--add-new only adds lines the golden file has no path for: a missing or changed line is not added")
+        return 1
+    for k in extra:
+        print("   EXTRA, written now and not in the golden file:", show(k), "|", written[k][:90])
+    return 0 if not (missing or extra or changed) else 1
 
 
 if __name__ == "__main__":

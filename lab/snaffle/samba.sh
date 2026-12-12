@@ -1,5 +1,5 @@
 #!/bin/sh
-# A share server for lab/snaffle/smoke.sh: Samba from the distribution, with shares, a user and
+# A share server for lab/snaffle/check.sh: Samba from the distribution, with shares, a user and
 # files of the kinds Snaffler's rules look at. Run it once inside a container:
 #
 #   docker network create th-snaffle-net
@@ -8,8 +8,7 @@
 #   docker exec th-snaffle-smb sh /repo/lab/snaffle/samba.sh
 #   docker inspect th-snaffle-smb --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'
 #
-# This server serves the FILES of its shares (which is what smoke.sh needs past the enumeration:
-# known_shares.py), but under Docker Desktop it does NOT enumerate them: smbd spawns
+# This server serves the FILES of its shares, but under Docker Desktop it does NOT list them, smbd spawns
 # samba-dcerpcd and its rpcd_* workers on demand, and the workers fail with
 # "bind failed on pipe socket /run/samba/ncalrpc/np/<pipe>: Interrupted system call" -- on
 # bookworm (Samba 4.17) as on trixy (4.23), with or without the default seccomp filter. NetExec

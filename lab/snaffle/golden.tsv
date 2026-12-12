@@ -1,9 +1,12 @@
-# The share classifier on the lab's share server (lab/snaffle/samba.sh): every line it and the tool
-# it replaces wrote, as (triage, rule, kind, path) and the text around the match. Made by
-# lab/snaffle/side_by_side.sh on 2026-12-11; the path holds the server's address of that run.
-# The last column says who wrote the line. "CORVUS only" lines are the two known differences: the old
-# tool's embedded rule set is an older Snaffler than the rule files CORVUS reads (compare.py says why).
-# Anything else on a future run is a regression, and compare.py fails on it.
+# What the lab's share server (lab/snaffle/samba.sh) gives: every line CORVUS's share classifier
+# writes about it, as triage, rule, kind, path, the text around the match. The check is
+# lab/snaffle/check.sh: it runs the classifier on the server and fails naming each line that differs
+# from this file. A file newly put on the server is added here with compare.py --add-new, and said
+# in lab/snaffle/EXPECTED.md.
+# The last column is history, and is not compared: on the first run (the two tools side by side,
+# 2026-12-11) "both" means the tool CORVUS's classifier replaced wrote the same line. It was
+# pySnaffler, whose embedded rule set was an older Snaffler's; the two lines it did not write say
+# why. That tool is no longer in the runner image.
 # triage	rule	kind	path	text around the match	written by
 Black	KeepDollarShares	[Share]	\\172.30.0.2\ADMIN$		both
 Black	KeepPassMgrsByExtension	[File]	\\172.30.0.2\ADMIN$\admin.kdbx		both

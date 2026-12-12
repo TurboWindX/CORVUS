@@ -55,7 +55,8 @@ LINES = [
 ]
 
 
-# Two lines the tool really wrote (lab/snaffle/smoke.sh, 2026-12-11): a connection string in a
+# Two lines the tool the plan ran then really wrote (2026-12-11, on the lab's share server): a
+# connection string in a
 # web.config and a keystore by its extension. Never edit these by hand.
 REAL_LINES = [
     "2026-12-11T18:11:16.810246\t[File]\tYellow\tKeepDbConnStringPw\tR\t63\t63.0B\t"
@@ -129,7 +130,7 @@ def test_the_login_rules():
             use_ccache=True, ccache_b64="BIQIBAA==")
 
 
-# -- reading what pysnaffler wrote --------------------------------------------------------------------
+# -- reading what the share classifier writes ---------------------------------------------------------
 
 
 def test_a_result_line_is_read_by_what_it_says():
@@ -206,7 +207,7 @@ class _Proc:
 
 
 def _runner(settings, monkeypatch, answer):
-    """The runner app with pysnaffler replaced by `answer(out_dir) -> _Proc`, which writes what the
+    """The runner app with the share classifier replaced by `answer(out_dir) -> _Proc`, which writes what the
     tool would have written under the directory it was given."""
     spawns: list[dict] = []
 
@@ -391,7 +392,7 @@ def _file_item(h) -> str:
         [{"kind": "file", "value": 'connectionString="User Id=sa;Password=Sql-Pass-9;"', "label": r"\\10.213.77.10\scripts\web.config",
           "found_on": ["10.213.77.10"], "tags": ["triage:yellow", "snaffle"], "meta": {"triage": "Yellow", "rule": "KeepDbConnStringPw"},
           "valid": False}],
-        origin="snaffle:plan-x", tool="pysnaffler", with_ids=True,
+        origin="snaffle:plan-x", tool="shareclass.py", with_ids=True,
     )["ids"][0]
 
 

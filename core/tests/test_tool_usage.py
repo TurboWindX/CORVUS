@@ -194,3 +194,14 @@ def test_every_tool_module_is_accounted_for():
     unchecked = sorted(p.stem for p in TOOLS.glob("*.py")
                        if p.stem not in USES and p.stem not in ("__init__", "relay", "tickets", "ticketlogin"))  # tickets, ticketlogin: no command of their own
     assert not unchecked, f"tool modules with no usage check: {unchecked}"
+
+
+def test_the_manifest_names_the_commit_of_the_vendored_snaffler_rules():
+    """The share classifier reads Snaffler's rule set from the package (core/src/turboharness/rules/
+    snaffler), copied at one commit that the NOTICE beside it names. A rule set bumped without a
+    new manifest would say its options were checked against the old one."""
+    notice = (TOOLS.parent / "rules" / "snaffler" / "NOTICE.md").read_text(encoding="utf-8")
+    commit = re.search(r"`([0-9a-f]{40})`", notice).group(1)
+    assert _manifest()["versions"].get("snaffler-rules") == commit[:7]
+    assert "pysnaffler" not in _manifest()["commands"], "pySnaffler is not in the runner image any more"
+    assert _manifest()["commands"]["shareclass.py"]["ok"]

@@ -16,6 +16,7 @@ real host answers (list shares, list a directory, read a file). What is held dow
 from __future__ import annotations
 
 import datetime
+from pathlib import Path
 import queue
 import threading
 import tomllib
@@ -320,3 +321,96 @@ def test_utf16_text_is_not_matched_and_a_file_that_grew_is_a_skip():
     grow.read = lambda share, path, limit: None            # it grew between the listing and the read
     hits, _, stats = run(grow)
     assert stats.skipped == 1 and hits and all(sc.SIZE_SKIPPED in hit for hit in hits)
+
+
+# -- the golden file: the lab server's answer, replayed without a server ---------------------------------
+
+CR, BS = chr(13), chr(92)
+
+
+def server_host() -> FakeHost:
+    """lab/snaffle/samba.sh's server, file for file (EXPECTED.md)."""
+    files = {
+        "scripts" + BS + "reset.ps1": b'$user = "CORP\\svc_web"\n$pass = "Sm0ke-Pass-2026!"\nInvoke-Something -Credentials $pass\n',
+        "scripts" + BS + "web.config": b'connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"\n',
+        "scripts" + BS + "crlf.ps1": ('$password = "Crlf-Pass-5"' + CR + "\n" + '$path = "C:' + BS + 'temp"' + CR + "\n").encode(),
+        "SYSVOL" + BS + "unattend.xml": b'<?xml version="1.0"?>\n<unattend><Password><Value>Xml-Pass-1</Value></Password></unattend>\n',
+        "Users" + BS + "admin" + BS + "vault.kdbx": bytes(range(256)) + bytes(44),
+        "Users" + BS + "admin" + BS + "vnc.ini": b"[connection]\npassword = Vnc-Pass-3\n",
+        "Users" + BS + "admin" + BS + "utf16.ps1": bytes((255, 254)) + '$password = "U16-Pass-6"'.encode("utf-16-le"),
+        "public" + BS + "readme.txt": b"a readme with nothing in it\n",
+        "public" + BS + "empty.kdbx": b"",
+        "public" + BS + "big.vmdk": b"",
+        "public" + BS + "Windows" + BS + "System32" + BS + "x.kdbx": b"k",
+        "public" + BS + "locked" + BS + "locked.kdbx": b"k",
+        "ADMIN$" + BS + "admin.kdbx": b"k",
+        "print$" + BS + "driver.kdbx": b"k",
+    }
+    users_admin = "Users" + BS + "admin"
+    system32 = "public" + BS + "Windows" + BS + "System32"
+    dirs = {
+        "scripts": [sc.Entry("reset.ps1", False), sc.Entry("web.config", False), sc.Entry("crlf.ps1", False)],
+        "SYSVOL": [sc.Entry("unattend.xml", False)],
+        "Users": [sc.Entry("admin", True)],
+        users_admin: [sc.Entry("vault.kdbx", False), sc.Entry("vnc.ini", False), sc.Entry("utf16.ps1", False)],
+        "public": [sc.Entry("readme.txt", False), sc.Entry("empty.kdbx", False), sc.Entry("big.vmdk", False, 10485761),
+                   sc.Entry("Windows", True), sc.Entry("locked", True)],
+        "public" + BS + "Windows": [sc.Entry("System32", True)],
+        system32: [sc.Entry("x.kdbx", False)],
+        "ADMIN$": [sc.Entry("admin.kdbx", False)],
+        "print$": [sc.Entry("driver.kdbx", False)],
+        "public" + BS + "locked": [sc.Entry("locked.kdbx", False)],
+    }
+    return FakeHost(["scripts", "Users", "SYSVOL", "public", "ADMIN$", "print$"], dirs, files,
+                    unreadable={"public" + BS + "locked"})
+
+
+def _compare(monkeypatch, result: str) -> tuple[int, str]:
+    """Run lab/snaffle/compare.py on a result file against the golden file; (exit code, what it said)."""
+    import contextlib
+    import importlib.util
+    import io
+    import sys
+    lab = Path(__file__).resolve().parents[2] / "lab" / "snaffle"
+    spec = importlib.util.spec_from_file_location("snaffle_compare", lab / "compare.py")
+    compare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compare)
+    monkeypatch.setattr(sys, "argv", ["compare.py", str(lab / "golden.tsv"), result])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = compare.main()
+    return code, out.getvalue()
+
+
+def _write(path, lines: list[str]) -> str:
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        for line in lines:
+            handle.write(line + CR + "\n")
+    return str(path)
+
+
+def test_the_golden_file_is_what_the_lab_server_gives_replayed_in_memory(monkeypatch, tmp_path):
+    host = server_host()
+    hits, errors, stats = run(host, before=160, after=160,
+                              shares=["scripts", "Users", "SYSVOL", "public", "ADMIN$", "print$"])
+    code, said = _compare(monkeypatch, _write(tmp_path / "a.tsv", hits))
+    assert code == 0, said
+    assert "golden file: 8 lines | written now: 8 lines | the same (triage, rule, kind, path, text): 8" in said
+    # what is not written is as much a part of it: the unreadable directory is an error line, and
+    # none of the files that give nothing gives a line
+    assert len(hits) == 8 and len(errors) == 1 and "public" + BS + "locked" in errors[0]
+    assert stats.files == 9 and stats.skipped == 1
+    silent = ("empty.kdbx", "utf16.ps1", "readme.txt", "reset.ps1", "vnc.ini", "x.kdbx", "driver.kdbx")
+    assert not [name for name in silent if any(name in hit for hit in hits)]
+    # a line the golden file has and the run does not write: named, and the check fails
+    code, said = _compare(monkeypatch, _write(tmp_path / "b.tsv", hits[1:]))
+    first = hits[0].split("\t")
+    assert code == 1 and "MISSING, in the golden file and not written now: %s %s %s" % (first[2], first[3], first[1]) in said
+    # a line the golden file does not have: named too
+    extra = list(first)
+    extra[8] = extra[8] + ".copy"
+    code, said = _compare(monkeypatch, _write(tmp_path / "c.tsv", hits + ["\t".join(extra)]))
+    assert code == 1 and "EXTRA, written now and not in the golden file: " in said
+    # and other text around a match
+    code, said = _compare(monkeypatch, _write(tmp_path / "d.tsv", [hit.replace("Sql-Pass-9", "Sql-Pass-8") for hit in hits]))
+    assert code == 1 and "TEXT DIFFERS: Yellow KeepDbConnStringPw [File]" in said

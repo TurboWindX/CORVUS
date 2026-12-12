@@ -3,7 +3,7 @@
 Every file `samba.sh` serves, and what CORVUS's share classifier writes about it. The rule set is
 Snaffler's at commit `50ed783` (the 85 rules the classifier applies), so this table is derived from
 those rule files, checked by `tests/test_shareclass.py` on the same files held in memory, and seen
-on the real server by `side_by_side.sh` (whose full output is `golden.tsv`).
+on the real server by `check.sh`, against `golden.tsv`.
 
 The six files `samba.sh` served first:
 
@@ -33,17 +33,31 @@ What the run reads: every file a rule names or relays (`reset.ps1`, `web.config`
 `unattend.xml`, `vault.kdbx`, `vnc.ini`, `utf16.ps1`, `readme.txt`, `admin.kdbx`), nine, 705 bytes
 in all; one is too large; nothing is written under `-b`.
 
-## Against the tool it replaces
+## How it is checked
 
-`side_by_side.sh` runs pySnaffler (through `known_shares.py`, the shares named: this Samba answers
-no share list under Docker Desktop) and CORVUS's classifier on the same server, and `compare.py`
-reads both. On the run recorded in `golden.tsv`: the old tool wrote 6 lines, CORVUS's 8, and the 6 are the same
-(triage, rule, kind, path), the text around each match included. The two others are the rule
-set's: the old tool carries a copy of Snaffler's rule set frozen inside its own code, and
-`KeepVMDisksByExtension` is a rule added since, while `KeepPassOrKeyInCode` gained its XML
-pattern since. `compare.py` fails on any other difference.
+`check.sh` runs the classifier on the server from inside the runner image, with the command line
+the harness builds (plus `--shares`, because this Samba answers no share list under Docker
+Desktop), and `compare.py` reads its result file against `golden.tsv`: every line, as triage,
+rule, kind and path, and the text around the match. It fails naming each line that differs, is
+missing or is extra. The same check runs without a server in `tests/test_shareclass.py`, on these
+files held in memory.
+
+`check.sh` then runs the plan's own path (`plan.py`): the runner's job, the tool as the image
+carries it, the result files, and the splitting of the result the plan stores -- through the runner app
+with its gate and route table faked, since there is no gate container in this lab. This server
+lists no shares, so the plan as it is fails on it with the tool's reason; `plan.py` then names the
+shares for it (a shim for the lab only) and the job ends `done` with the eight lines.
+
+Where `golden.tsv` came from: the first run, with the classifier and pySnaffler (the tool the
+plan ran before) side by side on the same server. That tool wrote 6 lines, CORVUS's 8, and the 6
+were the same, the text around each match included. The two others were the rule set's doing: the
+old tool carried a copy of Snaffler's rule set frozen inside its code, `KeepVMDisksByExtension`
+is a rule added since, and `KeepPassOrKeyInCode` gained its XML pattern since. Its last column
+still says so, line by line. pySnaffler is no longer in the image.
 
 ## Adding a file
 
-Put it in `samba.sh`, say here what it should give, and add it to the tree in
-`tests/test_shareclass.py` if the rule decision is worth holding down.
+Put it in `samba.sh`, say here what it should give, run `check.sh` (it fails: the new lines are
+extra), look at them, then run `compare.py lab/snaffle/golden.tsv <result> --add-new` to put
+them in the golden file, and add the file to the tree in `tests/test_shareclass.py` so that the
+rule decision is held down there too.

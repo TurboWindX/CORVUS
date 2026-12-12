@@ -40,21 +40,23 @@ is the authority for what it does):
     refused login produces no line at all, which would read as "nothing found".
   * `--no-progress` turns the progress bars off (it is argparse "store_false").
   * A result line: <time>\t[File|Dir|Share]\t<Triage>\t<rule>\tR\t<size>\t<size human>\t<last write>\t
-    <\\host\share\path>\t<text around the match>, ending in CRLF. The fifth column is the
+    <\\host\\share\\path>\t<text around the match>, ending in CRLF. The fifth column is the
     literal `R`, before the size. An error line (-e): ERROR\t<host>\t<what went wrong>.
   * `--chars-before-match` and `--chars-after-match` are 0 by default: the last column is empty
     unless they are given.
-  * `--maxfile` bounds what is downloaded (10 MB by default); a larger file is reported with
+  * `--maxfile` bounds what is read from a file (10 MB by default); a larger one is reported with
     "Skipped due to file size constraints" as its text.
   * Kerberos is not offered: this tool logs in with NTLM (a password or an NT hash) and refuses
     anything else, rather than pass a login it has not seen work.
-VERIFIED, both tools, in the runner image against the same Samba file server, side by side
-(lab/snaffle/side_by_side.sh, compare.py, golden.tsv): six lines, the same from both, the text
-around each match included. Two lines are CORVUS's alone, and both are the rule set's doing: it
-reads Snaffler's rule files at commit 50ed783, and the embedded copy the other tool carries is an
-older Snaffler (lab/snaffle/compare.py names them). The two lines pySnaffler really wrote on
-2026-12-11 are still the fixtures REAL_LINES in tests/test_snaffle.py, reproduced by CORVUS's tool
-field for field (tests/test_shareclass.py). Also seen there:
+VERIFIED in the runner image against a Samba file server. First side by side with pySnaffler, the
+tool this plan ran before (it is no longer in the image): six lines, the same from both, the text
+around each match included; two lines were CORVUS's alone, both the rule set's doing -- it reads
+Snaffler's rule files at commit 50ed783, and the copy the other tool carried inside its code was
+an older Snaffler's. Those eight lines are lab/snaffle/golden.tsv, and lab/snaffle/check.sh now
+runs this tool on the same server and fails on any line that differs (compare.py). The two lines
+pySnaffler really wrote on 2026-12-11 are still the fixtures REAL_LINES in tests/test_snaffle.py,
+reproduced by this tool field for field (tests/test_shareclass.py, which also replays the golden
+file on the same files held in memory). Also seen there:
   * the enumeration of a host's shares (NetShareEnum over the srvsvc pipe) was refused by every
     lab server at hand: impacket's smbserver.py has no such pipe; a bare smbd from the
     distribution does not serve it either (bookworm 4.17 and trixy 4.23: the RPC workers it
@@ -218,7 +220,7 @@ class SnaffleRequest(BaseModel):
 
 def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False) -> list[str]:
     """The share classifier's command line for the hosts. Results and errors go under `out_dir`, inside the
-    job's workspace; the files it downloads to look at go to the workspace too and die with it."""
+    job's workspace; a file it reads to look inside is held in its memory and never written."""
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
         "--no-progress", "-e",
