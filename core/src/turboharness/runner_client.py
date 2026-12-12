@@ -16,6 +16,7 @@ from .tools.cracker import CrackRequest
 from .tools.fileread import FileReadRequest
 from .pivot_ssh import KeyscanRequest
 from .tools.snaffle import SnaffleRequest
+from .tools.pullfile import PullRequest
 from .tools.nmap import NmapRequest
 from .tools.certipy import CertipyAdWriteRequest, CertipyFindRequest, CertipyReqRequest
 from .tools.kerberoast import KerberoastRequest
@@ -123,6 +124,7 @@ class Runner(Protocol):
                         live: Callable[[dict], None] | None = None) -> dict: ...
     async def run_resolve(self, request: ResolveRequest) -> dict: ...
     async def run_snaffle(self, request: SnaffleRequest) -> dict: ...
+    async def run_pullfile(self, request: PullRequest) -> dict: ...
     async def job_file(self, job_id: str, file_id: str) -> RunnerFile: ...
     async def release_files(self, job_id: str) -> int: ...
 
@@ -569,6 +571,13 @@ class HttpRunner:
         """Post a job that runs Snaffler's classifiers over the shares of the hosts. Returns the
         hits (metadata) and the records for the depot: the text around each match, sealed there."""
         return await self._job("/snaffle", request.model_dump(mode="json"), "snaffle", "snaffle")
+
+    async def run_pullfile(self, request: PullRequest) -> dict:
+        """Post a job that pulls the named files off the hosts' shares into the job's hold. Returns
+        one row a file (name, size, digest, where from, and what became of it) and the job's id:
+        metadata only. The bytes never ride the result; the engine takes each file from the
+        runner (job_file) and seals it into the depot, then lets the hold go (release_files)."""
+        return await self._job("/pullfile", request.model_dump(mode="json"), "pullfile", "pull files")
 
     async def job_file(self, job_id: str, file_id: str) -> RunnerFile:
         """Open one file a finished job holds on the runner (GET /jobs/{job}/files/{file_id}), for

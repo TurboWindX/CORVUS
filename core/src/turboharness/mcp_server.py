@@ -48,6 +48,7 @@ from .playbooks.acting_zerologon import create_zerologon
 from .playbooks.acting_secretsdump import create_secretsdump
 from .playbooks.acting_crack import create_crack
 from .playbooks.acting_fileread import create_read_files
+from .playbooks.acting_pullfile import create_pullfile
 from .playbooks.acting_snaffle import create_snaffle
 from .workers import CROW_NEVER
 from .playbooks.acting_resolve import create_resolve
@@ -1080,7 +1081,7 @@ def build_mcp(
         Red, Yellow, Green (T1135, T1552). hosts: up to 16 IPs. credential_id (a depot password, NT
         hash or AES key) or ticket_id, or protocol nfs with no login; a key or a ticket also needs
         domain_controller and hostnames (IP -> DNS name). min_triage: the lowest kept. keep_files:
-        also keep each hit's file in the depot, 48 KiB at most (Snaffler.exe keeps 10 MB). dry_run:
+        also keep each hit's file in the depot, any size (the engagement's quota bounds it). dry_run:
         no file is opened (a file is judged by its name). file_list: a row for every file and folder.
         The text around a match is a depot item. Nothing runs until the operator approves (or a
         mandate covers it). playbook('snaffle')."""
@@ -1110,6 +1111,34 @@ def build_mcp(
         The when and the what-next: playbook('resolve')."""
         try:
             plan = create_resolve(harness.playbooks, domain_controller_ip, refresh=refresh, requested_by="brain")
+        except (PlaybookError, ValueError) as exc:
+            return {"error": str(exc)}
+        return _plan_view(plan, gui_url)
+
+    @tool
+    async def pull_files(hosts: list[str], files: list[str], username: str | None = None,
+                         credential_id: str | None = None, ticket_id: str | None = None, domain: str | None = None,
+                         protocol: str = "smb", nfs_uid: int = 0, nfs_gid: int = 0, nfs_gids: list[int] | None = None,
+                         nfs_privport: bool = True, domain_controller: str | None = None,
+                         hostnames: dict[str, str] | None = None, timeout_s: int = 30) -> dict:
+        r"""Pull named files off the shares of hosts into the depot (T1135, T1552). hosts: up to 16
+        IPs. files: up to 50, each share<path> on every host (SMB: Users\dir\file; NFS:
+        /export\dir\file). The operator approves the exact paths. credential_id (a depot password,
+        NT hash or AES key) or ticket_id, or protocol nfs with no login; a key or a ticket also
+        needs domain_controller and hostnames. No size limit per file: one the engagement's quota
+        or the runner's disk cannot take is refused, with the number. What is taken is sealed in the
+        depot: you see its name, size and digest, never its content. Nothing runs until the
+        operator approves (or a mandate covers it). playbook('pullfile')."""
+        if protocol == "nfs" and (credential_id or ticket_id or username or domain):
+            return {"error": "protocol nfs takes no login: leave credential_id, ticket_id, username and domain out"}
+        if protocol != "nfs" and (credential_id is None) == (ticket_id is None):
+            return {"error": "name exactly one login: credential_id (a depot password, NT hash or AES key) "
+                             "or ticket_id (a depot Kerberos ticket)"}
+        try:
+            plan = create_pullfile(harness.playbooks, hosts, files, username, credential_id, ticket_id, domain,
+                                   protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids,
+                                   nfs_privport=nfs_privport, domain_controller=domain_controller, hostnames=hostnames,
+                                   timeout_s=timeout_s, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)

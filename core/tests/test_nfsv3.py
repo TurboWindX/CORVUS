@@ -100,7 +100,9 @@ def test_the_procedure_numbers_are_the_protocols_and_13_is_not_lookup():
     assert (nfs.NFSPROC3_LOOKUP, nfs.NFSPROC3_READ, nfs.NFSPROC3_READDIR, nfs.NFSPROC3_READDIRPLUS) == (3, 6, 16, 17)
     assert 13 not in (nfs.NFSPROC3_LOOKUP, nfs.NFSPROC3_READ, nfs.NFSPROC3_READDIR, nfs.NFSPROC3_READDIRPLUS)
     assert (nfs.PROGRAM_RPCBIND, nfs.PROGRAM_MOUNT, nfs.PROGRAM_NFS, nfs.IPPROTO_TCP) == (100000, 100005, 100003, 6)
-    assert (nfs.MOUNTPROC3_MNT, nfs.MOUNTPROC3_UMNT, nfs.MOUNTPROC3_EXPORTS, nfs.RPCBPROC3_GETPORT) == (1, 3, 5, 3)
+    assert (nfs.MOUNTPROC3_MNT, nfs.MOUNTPROC3_UMNT, nfs.MOUNTPROC3_EXPORTS) == (1, 3, 5)
+    # rpcbind's procedure 3 under its two names: GETADDR from version 3 on, GETPORT on version 2
+    assert (nfs.RPCBPROC_GETADDR, nfs.PMAPPROC_GETPORT, nfs.VERSION_RPCBIND, nfs.VERSION_PMAP) == (3, 3, 3, 2)
     assert nfs.AUTH_SYS == 1 and nfs.AUTH_NULL == 0 and nfs.USUAL_PORTS == {100003: 2049, 100005: 20048}
 
 
@@ -119,13 +121,22 @@ def opaque(data: bytes, at: int) -> tuple[bytes, int]:
 class Server:
     """Exports a tree: path -> [is_dir, data, uid, gid, mode, mtime]. `deny` holds the paths a
     uid may not read; `deny_mount` the exports the mount daemon refuses; `auth_too_weak` a server
-    that wants another flavor than AUTH_SYS; `no_mapper` one whose port 111 is closed."""
+    that wants another flavor than AUTH_SYS; `no_mapper` one whose port 111 is closed.
+
+    `mapper` is what answers on 111, as the real ones do (libtirpc's rpcbind is what the lab's
+    big-file server runs): "both" takes GETADDR on version 3 and GETPORT on version 2, and refuses
+    anything else as garbage arguments; "v2" has version 2 only, and answers a call to version 3
+    with the mismatch that says so; "silent" takes no call at all (garbage arguments, whatever the
+    shape). The first stand-in here answered version 2's request on version 3, because it was
+    written from the client's own misreading of RFC 1833, and so never showed it."""
 
     def __init__(self, exports=("srv/public", "srv/users"), deny=(), deny_mount=(), auth_too_weak=False,
-                 no_mapper=False, no_usual_ports=False):
+                 no_mapper=False, no_usual_ports=False, mapper="both"):
         self.tree: dict[str, list] = {}
         self.exports, self.deny, self.deny_mount = list(exports), set(deny), set(deny_mount)
         self.auth_too_weak, self.no_mapper, self.no_usual_ports = auth_too_weak, no_mapper, no_usual_ports
+        assert mapper in ("both", "v2", "silent")
+        self.mapper = mapper
         self.handles: dict[bytes, str] = {}
         self.mounted: list[str] = []
         self.calls: list[tuple[int, int, dict]] = []
@@ -179,7 +190,26 @@ class Server:
             assert b + 4 * count == len(body)
         self.calls.append((program, procedure, seen))
         if port == 111:                                  # the mapper is asked for a daemon's port
-            return self.mark(struct.pack(">6I", xid, 1, 0, 0, 0, 0) + self.results(program, version, procedure, seen["args"]))
+            accepted = struct.pack(">5I", xid, 1, 0, 0, 0)   # xid, a reply, accepted, a verifier with nothing in it
+            if program != nfs.PROGRAM_RPCBIND or procedure != nfs.RPCBPROC_GETADDR:
+                state = 3                                # no such procedure: what the whitelist keeps the client from asking
+            elif self.mapper == "silent":
+                state = 4                                # garbage arguments: the mapper will not take the call
+            elif self.mapper == "v2" and version == nfs.VERSION_RPCBIND:
+                return self.mark(accepted + struct.pack(">3I", 2, 2, 2))   # the mismatch: version 2 only
+            elif version not in (nfs.VERSION_RPCBIND, nfs.VERSION_PMAP):
+                return self.mark(accepted + struct.pack(">3I", 2, 2, 3))
+            else:
+                state = 0
+            if state:
+                return self.mark(accepted + struct.pack(">I", state))
+            try:
+                results = self.results(program, version, procedure, seen["args"])
+            except (struct.error, AssertionError, IndexError):
+                # not a request of the shape the mapper reads: refused as garbage arguments, as a
+                # real one refuses one (the first version of this stand-in answered it)
+                return self.mark(accepted + struct.pack(">I", 4))
+            return self.mark(accepted + struct.pack(">I", 0) + results)
         assert port == self.port(program), "a program was called on a port that is not its own"
         if self.auth_too_weak:
             # denied: REPLY, rejected, auth_error, AUTH_TOOWEAK
@@ -193,11 +223,25 @@ class Server:
         return {nfs.PROGRAM_MOUNT: MOUNTD_PORT, nfs.PROGRAM_NFS: NFSD_PORT}[program]
 
     def results(self, program: int, version: int, procedure: int, args: bytes) -> bytes:
-        assert version == 3
         if program == nfs.PROGRAM_RPCBIND:
-            want, at = u32(args, 0)
-            assert u32(args, at)[0] == 3 and u32(args, at + 4)[0] == nfs.IPPROTO_TCP
-            return struct.pack(">I", self.port(want))
+            want, at = u32(args, 0)                       # the program, first on both versions
+            vers, at = u32(args, at)
+            assert vers == 3
+            if version == nfs.VERSION_PMAP:               # GETPORT: a mapping of four numbers, and the port back
+                proto, at = u32(args, at)
+                assert (proto, u32(args, at)[0], at + 4) == (nfs.IPPROTO_TCP, 0, len(args))
+                return struct.pack(">I", self.port(want))
+            assert version == nfs.VERSION_RPCBIND        # GETADDR: an rpcb, and a universal address back
+            netid, at = opaque(args, at)
+            address, at = opaque(args, at)
+            owner, at = opaque(args, at)
+            assert (netid, at) == (b"tcp", len(args))    # as a real rpcbind reads it: any other shape is garbage
+            assert address == b"" and owner == b""
+            port = self.port(want)
+            universal = ("0.0.0.0.%d.%d" % (port >> 8, port & 255)).encode() if port else b""
+            # an XDR string: its length in bytes (the terminator is not counted), then zero padding to four
+            return struct.pack(">I", len(universal)) + universal + b"\0" * (-len(universal) % 4)
+        assert version == 3
         if program == nfs.PROGRAM_MOUNT:
             return self.mount(procedure, args)
         return self.nfs(procedure, args)
@@ -550,8 +594,9 @@ def test_the_client_refuses_every_port_mapper_call_but_getport_before_a_byte_is_
     sent: list[bytes] = []
     rpc._send = sent.append
     rpc.connect = lambda: pytest.fail("a socket was opened for a call that should have been refused")
-    # rpcbind v3 and v4: NULL 0, SET 1, UNSET 2, GETPORT 3, DUMP 4, CALLIT 5, GETTIME 6, then v4's own
-    assert nfs.ALLOWED[nfs.PROGRAM_RPCBIND] == {3: {3}}
+    # rpcbind v2: NULL 0, SET 1, UNSET 2, GETPORT 3, DUMP 4, CALLIT 5; v3 and v4: NULL 0, SET 1,
+    # UNSET 2, GETADDR 3, DUMP 4, CALLIT 5, GETTIME 6, then v4's own
+    assert nfs.ALLOWED[nfs.PROGRAM_RPCBIND] == {3: {3}, 2: {3}}
     for version in (2, 3, 4):
         for procedure in (0, 1, 2, 4, 5, 6, 7, 8):
             with pytest.raises(nfs.Refused, match="it reads, and nothing else"):
@@ -564,10 +609,79 @@ def test_the_client_refuses_every_port_mapper_call_but_getport_before_a_byte_is_
         rpc.call(100021, 4, 1, b"")
     assert sent == []
 
+def test_the_port_is_asked_of_rpcbind_the_way_a_real_one_is_asked_and_a_port_is_read_from_its_address(online):
+    serve = online
+    server = lab_server()
+    serve(HOST, server)
+    session().connect()
+    # the first calls: rpcbind version 3, procedure 3 (GETADDR), once for each daemon, with an rpcb
+    # -- the program, the version, the netid "tcp", and two strings left empty -- and nothing else
+    asked = [seen["args"] for program, _, seen in server.calls if program == nfs.PROGRAM_RPCBIND]
+    assert len(asked) == 2
+    for args, program in zip(asked, (nfs.PROGRAM_NFS, nfs.PROGRAM_MOUNT)):
+        want, at = u32(args, 0)
+        version, at = u32(args, at)
+        netid, at = opaque(args, at)
+        address, at = opaque(args, at)
+        owner, at = opaque(args, at)
+        assert (want, version, netid, address, owner, at) == (program, 3, b"tcp", b"", b"", len(args))
+    # the first version sent version 2's mapping there, and a real rpcbind refuses that as garbage
+    # arguments: the stand-in does too now, so it can never pass again
+    rpc = nfs.Rpc(HOST, 111)
+    rpc.connect()
+    mapping = struct.pack(">4I", nfs.PROGRAM_NFS, 3, nfs.IPPROTO_TCP, 0)
+    with pytest.raises(nfs.RpcError, match="could not take the call .accept state 4") as refused:
+        rpc.call(nfs.PROGRAM_RPCBIND, 3, 3, mapping)
+    assert refused.value.accept == 4
+    rpc.close()
+    # a universal address's port is its last two numbers; a string that names none gives no port
+    assert nfs.port_in("0.0.0.0.8.1") == 2049 and nfs.port_in("::1.4.225") == 1249 and nfs.port_in("127.0.0.1.1.2") == 258
+    assert nfs.port_in("") == 0 and nfs.port_in("tcp") == 0 and nfs.port_in("1.2.x.y") == 0
+
+
+def test_a_port_mapper_of_version_2_only_is_asked_its_own_way_and_one_that_will_not_answer_is_stepped_over(online):
+    serve = online
+    plain = {"uid": 0, "gid": 0, "gids": [], "privport": False}
+    # version 2 only: the call to version 3 comes back as a mismatch, and the mapping is asked on version 2
+    older = lab_server(mapper="v2")
+    sockets = serve("10.0.0.21", older)
+    host = nfs.Host("10.0.0.21", plain, sc.Entry)
+    host.connect()
+    assert host.list_shares() == [("/srv/public", ""), ("/srv/users", "")]
+    asked = [(version, seen["args"]) for _, version, seen in older.calls][:4]
+    assert [struct.unpack(">I", args[:4])[0] for _, args in asked] == [
+        nfs.PROGRAM_NFS, nfs.PROGRAM_NFS, nfs.PROGRAM_MOUNT, nfs.PROGRAM_MOUNT]
+    assert [len(args) for _, args in asked] == [24, 16, 24, 16]      # the rpcb (with its three strings), then the mapping of four numbers
+    assert [s.port for s in sockets] == [111, 111, MOUNTD_PORT, NFSD_PORT]   # the two lookups, then the two daemons
+    host.close()
+    # a mapper that will not take the call at all: the daemons' usual ports, as when 111 is closed
+    silent = lab_server(mapper="silent")
+    sockets = serve("10.0.0.22", silent)                 # the fixture's one list of every socket made
+    made = len(sockets)
+    host = nfs.Host("10.0.0.22", plain, sc.Entry)
+    host.connect()
+    assert host.list_shares() == [("/srv/public", ""), ("/srv/users", "")]
+    # the mapper was asked, and gave nothing to go on: what was connected to afterwards is only the
+    # daemons' usual ports (Host.connect's own probing, tested where that is)
+    assert {s.port for s in sockets[made:]} == {111, MOUNTD_PORT, NFSD_PORT}
+    host.close()
+    # ... and when they are not listening either, that is said with what the mapper answered
+    serve("10.0.0.23", lab_server(mapper="silent", no_usual_ports=True))
+    with pytest.raises(nfs.Unreachable, match="port 111 answered, but gave no port for the NFS daemon .*accept state 4.*, "
+                                             "and it was not on its usual port 2049 either"):
+        nfs.Host("10.0.0.23", plain, sc.Entry).connect()
+    # a mapper that has the daemon on no TCP port still says that, and nothing else is tried
+    empty = lab_server()
+    empty.port = lambda program: 0 if program == nfs.PROGRAM_NFS else {
+        nfs.PROGRAM_RPCBIND: 111, nfs.PROGRAM_MOUNT: MOUNTD_PORT}[program]
+    serve("10.0.0.25", empty)
+    with pytest.raises(nfs.RpcError, match="no NFS daemon registered over TCP .program 100003 version 3"):
+        nfs.Host("10.0.0.25", plain, sc.Entry).connect()
+
 
 def test_the_whitelist_is_the_whole_list_and_has_nothing_that_writes_in_it():
     assert nfs.ALLOWED == {
-        100000: {3: {3}},
+        100000: {3: {3}, 2: {3}},
         100005: {3: {1, 3, 5}},
         100003: {3: {1, 3, 6, 16, 17}},
     }
@@ -577,3 +691,48 @@ def test_the_whitelist_is_the_whole_list_and_has_nothing_that_writes_in_it():
     # LINK 15: NFSv3's; and the mount protocol's UMNTALL (4), which unmounts everything
     assert everything == {1, 3, 5, 6, 16, 17}
     assert everything.isdisjoint({2, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15})   # (RMDIR's 13 among them)
+
+
+def test_a_file_is_handed_to_a_sink_a_chunk_at_a_time_and_its_size_returned(monkeypatch):
+    # for a file too large to be held (a pulled file, a kept one): nothing is held here beyond
+    # one chunk, and the server's refusal comes out of the first read
+    host = nfs.Host("10.0.0.6", {"uid": 0, "gid": 0, "gids": [], "privport": False}, sc.Entry)
+    monkeypatch.setattr(host, "_file", lambda share, path: (b"a handle", None))
+    body = bytes(range(256)) * (3 * 1024)              # 768 KiB: under one chunk
+    asked: list = []
+
+    def read(rpc, handle, offset, count):
+        asked.append((offset, count))                # the handle is whatever _file gave: not kept here
+        piece = body[offset:offset + count]
+        return piece, offset + len(piece) >= len(body)
+
+    monkeypatch.setattr(nfs, "read", read)
+    got: list[bytes] = []
+    assert host.stream("/srv/x", "f", got.append) == len(body) and b"".join(got) == body
+    assert asked == [(0, nfs.READ_CHUNK)] and len(got) == 1
+    # over several chunks: each asked for from where the last ended, until the server said the end
+    big = bytes(range(256)) * (5 * 1024)               # 1.25 MiB: two chunks, the second short
+    asked = []
+
+    def read_big(rpc, handle, offset, count):
+        asked.append((offset, count))
+        piece = big[offset:offset + count]
+        return piece, offset + len(piece) >= len(big)
+
+    monkeypatch.setattr(nfs, "read", read_big)
+    got = []
+    assert host.stream("/srv/x", "f", got.append) == len(big) and got == [big[:nfs.READ_CHUNK], big[nfs.READ_CHUNK:]]
+    assert asked == [(0, nfs.READ_CHUNK), (nfs.READ_CHUNK, nfs.READ_CHUNK)]
+    # (the server says the end with the last chunk it has: it is not asked once more beyond it)
+    # empty: one read says it is at its end, and the sink is not called
+    monkeypatch.setattr(nfs, "read", lambda rpc, handle, offset, count: (b"", True))
+    got = []
+    assert host.stream("/srv/x", "empty", got.append) == 0 and got == []
+
+    def refused(rpc, handle, offset, count):
+        raise nfs.RpcError("nfs", "status 13 (NFS3ERR_ACCES)")
+
+    monkeypatch.setattr(nfs, "read", refused)
+    with pytest.raises(nfs.RpcError, match="NFS3ERR_ACCES"):
+        host.stream("/srv/x", "locked", got.append)
+    assert callable(host.read) and nfs.READ_CHUNK == 1 << 20

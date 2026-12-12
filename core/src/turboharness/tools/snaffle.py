@@ -72,17 +72,22 @@ is the authority for what it does):
     its path column is the stored file's path, then `#_as_#`, then the pointer's path without
     `.INI` (so a hash-named file is read with the rules of a `Deploy.ps1`).
   * KEEPING THE FILES A RULE HITS (`keep_files`, `keep_max_files`; Snaffler's -m). The classifier
-    copies every file a rule hit under the job's workspace (`-m`, `-l 49152`, `--keep-count N`),
-    the job reads them back, bounded again there (the path under the workspace, the size, the
-    digest), and returns them inside its result as base64; the ingest files each into the depot,
-    sealed, as a file item tied to its hit (`file_loot_id` on the hit, `hit_loot_id` on the item).
-    THE LIMIT, IN PLAIN WORDS: at most 48 KiB a file and 20 files a plan (50 at most). That is
-    BELOW Snaffler.exe, whose -l keeps up to 10 MB. A kept file is a depot item, and a depot item's
-    value is at most 64 KiB (depot.MAX_VALUE); a binary file rides as base64, which grows by a
-    third, so 48 KiB of file. Scripts, configs, answer files, small keystores and certificates fit;
-    disk images and dumps (vmdk, vhdx, dmp) do not. A hit whose file was not kept says so on the
-    hit (`file_kept` false, `file_why`: too big, over the count, could not be read), never in the
-    hit line's own text, which is the client's text around the match and stays as it was.
+    streams every file a rule hit (`-m`, `--keep-count N`) into the job's HOLD on the runner's
+    disk, a chunk at a time; the job's result says what it kept as METADATA only (`files`: id,
+    name, size, digest, where it came from, `status: kept`) and never a byte; the core takes each
+    file from the runner (GET /jobs/{job}/files/{file_id}), seals it into the depot, and releases
+    the hold (runner.py, "a job's files"). A hit carries `file_id` beside `file_kept`.
+    NO MAXIMUM PER FILE, ANYWHERE: not in the tool, not in the result, not in the endpoint.
+    Snaffler.exe's -l caps a kept file at 10 MB; here a kept file is any size the disk can take.
+    What bounds a plan's keeping: the count (20 files a plan, 50 at most), the runner's disk (the
+    file's size is stated before a byte is taken, and 2 GiB are kept in reserve: a file the disk
+    cannot take is a row that says so with the numbers), and the engagement's quota, which the
+    core enforces before it fetches a file (a file over it is not fetched, and its row says why).
+    A hit whose file was not kept says so on the hit (`file_kept` false, `file_why`: no room on
+    the disk, over the count, could not be read, the disk filled), never in the hit line's own
+    text, which is the client's text around the match and stays as it was.
+    Until 2026-12-12 a kept file rode home inside the job's result as base64, and so was at most
+    48 KiB; that road is gone.
   * ACCOUNT NAMES (`user_names`, or `user_names_from_directory`; Snaffler's -u). Account names to
     look for in files' text; with the second, the ones Snaffler's own tests pick from the directory
     the engagement has collected (Directory.interesting_users: adminCount, a password that never
@@ -195,8 +200,8 @@ Windows file server):
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import mimetypes
 import re
 from pathlib import Path
 from urllib.parse import quote
@@ -231,12 +236,9 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 CONTEXT_CHARS = 160     # on each side of a match: enough to judge a line, not a file
 WORKERS = 16            # the tool's own default is 100 parallel connections
 DOWNLOADS_TOTAL, DOWNLOADS_PER_HOST = 4, 2
-# Keeping the files a rule hit (Snaffler's -m). A kept file becomes an item in CORVUS's depot, and
-# a depot item's value may be 64 KiB (depot.MAX_VALUE): binary has to ride as base64, which grows
-# by a third, so 48 KiB of file is the most that fits. Snaffler.exe's -l keeps up to 10 MB: this
-# is below it, on purpose and for that reason -- scripts, configs, answer files, small keystores
-# and certificates fit; disk images and dumps do not.
-KEEP_BYTES = 48 * 1024
+# Keeping the files a rule hit (Snaffler's -m). A kept file goes into the job's hold on the
+# runner's disk and the core seals it into the depot from there: no size limit per file, only
+# the count, the runner's disk and the engagement's quota (the docstring, "KEEPING THE FILES").
 KEEP_FILES = 20              # the most files one plan keeps; 50 at most (fileread's MAX_FILES)
 KEEP_FILES_MAX = 50
 # Account names to look for in files' text (Snaffler's -u)
@@ -244,7 +246,7 @@ USER_MIN_LEN = 6             # Snaffler's DomainUserMinLen
 MAX_USER_NAMES = 5000
 USER_NAME = re.compile(r"^[^\x00-\x1f\x7f]{1,256}$")
 # the first column of the kept-files file: what became of a file a rule hit
-FILE_STATUSES = ("KEPT", "TOO_BIG", "LIMIT", "UNREADABLE", "NOT_WRITTEN", "CHANGED", "NOT_FOUND")
+FILE_STATUSES = ("KEPT", "NO_ROOM", "TOO_BIG", "LIMIT", "UNREADABLE", "NOT_WRITTEN", "CHANGED", "NOT_FOUND")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 # A dry run and a listing (neither is Snaffler.exe's: the tool this plan ran before had them). A dry
 # run opens no file, so no byte of any file leaves the host: a listing of the shares with every
@@ -487,7 +489,7 @@ class SnaffleSpec(BaseModel):
     nfs_gid: int = 0
     nfs_gids: list[int] | None = None      # left out: none; kept on the model as a list
     nfs_privport: bool = True    # a source port under 1024, as many servers require
-    keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, 48 KiB each)
+    keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, any size)
     keep_max_files: int = Field(default=KEEP_FILES, ge=1, le=KEEP_FILES_MAX)
     user_names: list[str] | None = Field(default=None, max_length=MAX_USER_NAMES)   # to look for in files' text
     dry_run: bool = False        # open no file: the shares are walked and every file judged by its name alone
@@ -593,7 +595,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
     nfs_gid: int = 0
     nfs_gids: list[int] | None = None      # left out: none; kept on the model as a list
     nfs_privport: bool = True
-    keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, 48 KiB each)
+    keep_files: bool = False     # keep every file a rule hit (up to keep_max_files of them, any size)
     keep_max_files: int = Field(default=KEEP_FILES, ge=1, le=KEEP_FILES_MAX)
     user_names: list[str] | None = Field(default=None, max_length=MAX_USER_NAMES)   # to look for in files' text
     dry_run: bool = False        # open no file: the shares are walked and every file judged by its name alone
@@ -705,12 +707,13 @@ class SnaffleRequest(TicketLogin, BaseModel):
 
 
 def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False,
-              users_file: str | None = None, rules_dir: str | None = None) -> list[str]:
+              users_file: str | None = None, rules_dir: str | None = None, hold: str | None = None) -> list[str]:
     """The share classifier's command line for the hosts. Results and errors go under `out_dir`, inside the
     job's workspace; a file it reads to look inside is held in its memory and never written. With
     `shares`, only those are walked, asked for by name; without it the host's own list is. With
-    `keep_files`, the files a rule hit are copied under `base` (the job's workspace, shredded with
-    it), 48 KiB each and at most keep_max_files of them; with `user_names`, they are read from
+    `keep_files`, the files a rule hit are streamed under `hold` (the job's hold, which outlives
+    the workspace until the core has taken them), at most keep_max_files of them and of any size;
+    with `user_names`, they are read from
     `users_file`, which the job wrote into its workspace (they are too many for a command line).
     `dry_run` passes --dry-run (no file is opened), `file_list` --filelist, and `timeout_s` is the
     wait on one connection (--timeout), passed as it stands so the command shows it. The operator's
@@ -719,6 +722,8 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         raise ValueError("user_names need users_file: the job writes them into its workspace")
     if req.rule_files and not rules_dir:
         raise ValueError("rule_files need rules_dir: the job writes them into its workspace")
+    if req.keep_files and not hold:
+        raise ValueError("keep_files need hold: the job's hold is where the classifier keeps the files")
     named = ",".join(req.shares) if req.shares else None
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
@@ -733,7 +738,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         *(["--rules" if req.rule_mode == "replace" else "--add-rules", rules_dir] if req.rule_files else []),
         # a Kerberos login: the KDC by address, and each host by the name its ticket is for
         *(["--dc", req.domain_controller, "--hostnames", req.named()] if req.kerberos() else []),
-        *(["-m", base, "-l", str(KEEP_BYTES), "--keep-count", str(req.keep_max_files)] if req.keep_files else []),
+        *(["-m", hold, "--keep-count", str(req.keep_max_files)] if req.keep_files else []),
         *(["--users", users_file, "--user-min-len", str(USER_MIN_LEN)] if req.user_names else []),
         "-b", base, "-o", out_dir,
         req.url(mask),
@@ -743,7 +748,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     # (on Windows it would carry a colon and backslashes): both are exempt from the structural
     # check; the share names are checked where the request is made (a share may be named with
     # spaces, a dollar or brackets). Every other argument must be plain.
-    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, users_file, rules_dir}
+    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, users_file, rules_dir, hold}
     for arg in argv:
         if arg in exempt:
             continue
@@ -755,7 +760,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
 def render_command(req: SnaffleRequest) -> str:
     """The command the plan shows."""
     return " ".join(build_argv(req, out_dir="<workspace>/out", base="<workspace>/dl", mask=True,
-                                users_file="<workspace>/users.txt", rules_dir="<workspace>/rules"))
+                                users_file="<workspace>/users.txt", rules_dir="<workspace>/rules", hold="<hold>"))
 
 
 # -- reading what the classifier wrote -------------------------------------------------------------------------------------------------------------------------------
@@ -893,7 +898,7 @@ def read_file_rows(out_dir: Path) -> list[dict]:
     for path in sorted(out_dir.glob("Snaffler_files_*.tsv")):
         for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
             parts = raw.split("\t")
-            if len(parts) < 8 or parts[0] not in ("KEPT", "TOO BIG", "LIMIT", "UNREADABLE", "NOT WRITTEN"):
+            if len(parts) < 8 or parts[0] not in ("KEPT", "NO ROOM", "TOO BIG", "LIMIT", "UNREADABLE", "NOT WRITTEN"):
                 continue
             unc = parts[1]
             found = _UNC.match(unc) or _NFS_PATH.match(unc)
@@ -909,49 +914,48 @@ def read_file_rows(out_dir: Path) -> list[dict]:
     return rows
 
 
-def load_kept(base: Path, rows: list[dict], limit: int = KEEP_BYTES, count: int = KEEP_FILES_MAX) -> list[dict]:
-    """The files the classifier kept, as base64, read from under the job's workspace and bounded
-    again here, where it matters: a row's file is taken only if it is where the row says (a path
-    under `base`, with no `..` and no root), is no larger than `limit`, and has the digest the row
-    gives; a row whose file fails one of these is marked and its file is not returned."""
-    kept: list[dict] = []
-    root = base.resolve()
+def held_files(hold: Path, rows: list[dict], count: int = KEEP_FILES_MAX) -> list[dict]:
+    """The files the classifier kept, as METADATA for the job's result: no byte of a file is in
+    what comes back (a result is polled whole; the core takes each file from the runner's
+    endpoint). Bounded again here, where it matters: a row's file is one of them only if it is
+    where the row says (under `hold`, with no `..` and no root) and is a file on the disk; its
+    size is the disk's own (the row's is the host's listing, kept beside as `listed`: a file
+    that changed in between says both), and its digest is the one the classifier computed as it
+    wrote the file. `kept` is the file's path under the hold, for the runner alone: the job
+    strikes it off before the result goes anywhere. At most `count` files; a row past it is
+    LIMIT."""
+    held: list[dict] = []
+    root = hold.resolve()
     for row in rows:
         if row["status"] != "KEPT":
             continue
-        if len(kept) >= count:
+        if len(held) >= count:
             row["status"], row["why"] = "LIMIT", "over the count the plan set"
             continue
-        target = base / row["kept"]
+        target = hold / row["kept"]
         try:
-            inside = target.resolve().is_relative_to(root) and ".." not in target.parts
+            inside = target.resolve().is_relative_to(root) and ".." not in target.parts and target.is_file()
         except OSError:
             inside = False
         if not inside:
             row["status"], row["why"] = "NOT_FOUND", "not where the classifier said it put it"
             continue
-        try:
-            data = target.read_bytes()
-        except OSError:
-            row["status"], row["why"] = "NOT_FOUND", "not under the job's workspace"
-            continue
-        digest = hashlib.sha256(data).hexdigest()
-        if len(data) > limit:
-            row["status"], row["why"] = "TOO_BIG", "larger than the %d bytes the plan keeps" % limit
-            continue
-        if row["sha256"] and row["sha256"] != digest:
-            row["status"], row["why"] = "CHANGED", "not the file the classifier read (its digest differs)"
-            continue
-        row["sha256"], row["size"] = digest, str(len(data))
-        kept.append({"host": row["host"], "share": row["share"], "path": row["path"], "unc": row["unc"],
-                     "size": str(len(data)), "sha256": digest, "rules": row["rules"], "b64": base64.b64encode(data).decode("ascii")})
-    return kept
+        size = target.stat().st_size
+        name = row["path"].rsplit("\\", 1)[-1]
+        held.append({"id": "f%d" % (len(held) + 1), "status": "kept", "host": row["host"], "share": row["share"],
+                     "path": row["path"], "unc": row["unc"], "name": name, "size": size,
+                     "listed": int(row["size"]) if row["size"].isdigit() else size,
+                     "sha256": row["sha256"], "rules": row["rules"], "mime": mimetypes.guess_type(name)[0] or "",
+                     "kept": row["kept"]})
+        row["held"] = held[-1]["id"]
+    return held
 
 
 def tie_files(hits: list[dict], rows: list[dict]) -> dict:
-    """Say on each hit what became of its file (file_kept, file_why), from the kept-files rows, and
-    count the rows by what became of them. A hit whose file has no row (the plan did not ask to
-    keep files) is left as it is."""
+    """Say on each hit what became of its file (file_kept, file_why, and file_id when it was
+    kept: what the core fetches it by), from the kept-files rows, and count the rows by what
+    became of them. A hit whose file has no row (the plan did not ask to keep files) is left as
+    it is."""
     by_unc: dict[str, dict] = {}
     for row in rows:
         by_unc.setdefault(row["unc"], row)
@@ -964,6 +968,8 @@ def tie_files(hits: list[dict], rows: list[dict]) -> dict:
             continue
         hit["file_kept"] = row["status"] == "KEPT"
         hit["file_why"] = "" if hit["file_kept"] else (row["why"] or row["status"].lower())
+        if hit["file_kept"]:
+            hit["file_id"] = row.get("held", "")
     return {"file_counts": counts, "file_rows": len(rows)}
 
 

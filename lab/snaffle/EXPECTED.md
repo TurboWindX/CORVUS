@@ -134,27 +134,27 @@ on these files held in memory.
    would have asked every directory it looked up to be removed. The stand-in server in
    `tests/test_nfsv3.py` parses with its own readers, not the client's, for that reason.
 6. **Keeping the files a rule hit, and looking for an account's name**: the command line of run 2
-   with `-m <dir> -l 49152 --keep-count 20 --users <file> --user-min-len 6` (what the plan passes
-   when it asks to keep files and names accounts; Snaffler's `-m`, `-l` and `-u`). The users file
-   holds `svc_web` and `adm`.
+   with `-m <dir> --keep-count 20 --users <file> --user-min-len 6` (no `-l` size limit; what the
+   plan passes when it asks to keep files and names accounts; Snaffler's `-m` and `-u`). The users
+   file holds `svc_web` and `adm`.
    * the hit lines are the golden file's 31 and one more: Red `KeepDomainUserNames` on
      `scripts\reset.ps1`, which holds `"CORP\svc_web"`. `adm` is under the six characters of
      `DomainUserMinLen` and is not looked for.
    * a third file, `Snaffler_files_<time>.tsv`, one row per file a rule hit -- status, path, size,
-     the limit, the rules, where it was kept, its SHA-256, and why if it was not kept -- 18 rows,
-     with lines ending CRLF as Snaffler's own files do:
-     17 `KEPT` (several rules hit one file, so the rows are fewer than the hits) and one `TOO BIG`
-     for `public\big.vmdk`: 10485761 bytes against the limit of 49152, "over the size limit:
-     10.0MiB, the limit is 48.0KiB". Under the keeping directory there are 17 files, each at
-     `host/share/path`.
-   * a kept file is the server's own: the row's digest for `scripts\web.config` is checked against
-     the digest of the same file read again over SMB with impacket.
+     the limit (`0`, unbounded), the rules, where it was kept, its SHA-256, and why if it was not
+     kept -- 18 rows, with lines ending CRLF as Snaffler's own files do: all **18 `KEPT`** (several
+     rules hit one file, so the rows are fewer than the hits), including `public\big.vmdk`
+     (`10485761` bytes, one byte over 10 MiB). Under the keeping directory there are 18 files, each
+     at `host/share/path`.
+   * kept files are the server's own: the rows' digests for `scripts\web.config`
+     (`5272c922ecc01b2ad05879e2c3c3ae859a7d7464b312b4d3f5f6acfddce5685b`) and `public\big.vmdk`
+     (`0c2725e0d4ae4ae669bdd6c88b253997198efb67d962d217c52e6cbfd318fe0c`) are checked against the
+     digests of the same files read again over SMB with impacket.
 
-   On the limit. Snaffler's `-l` defaults to 10 MB and its `-m` copies every hit's file to disk.
-   The plan keeps at most 48 KiB a file and 20 files, because a kept file comes back inside the
-   job's result and goes into the depot as one item, and a depot item's value is at most 64 KiB
-   (base64 makes 48 KiB into 64). That is less than Snaffler.exe keeps, and the tool's own help,
-   the plan's text and the README say so.
+   On the limit. Kept files no longer ride inside the job's JSON result as base64: they are
+   streamed into the job's hold directory on the runner's disk and fetched by the core through
+   `GET /jobs/{job}/files/{file_id}`, then released. Only the disk reserve (2 GiB free) and the
+   engagement's file quota bound the pull, so the old 48 KiB `-l` cap is gone (`KEEP_LIMIT = 0`).
 7. **A dry run and a listing**, with `--timeout 20 --dry-run --filelist` added to run 2's command
    line. Neither is Snaffler.exe's: they are what the tool the plan ran before (pySnaffler) called
    `-d/--dry-run` and `-l/--filelist`, and here they are long names only, since `-l` is Snaffler's
@@ -206,6 +206,26 @@ on these files held in memory.
    plan is made. Snaffler's own 85 rule files pass that reading whole but for one:
    `KeepS3UriPrefixInCode` is a content rule that no relay rule names, so it never runs, here or
    in Snaffler (`tests/test_shareclass.py`).
+9. **Pulling a 3 GiB file into a hold (`pullfile.py`)**, when `BIGTARGET` names the lab's big-file
+   server (`samba.sh big` and `ganesha.sh big` in one container with `/srv` on a Docker volume and
+   `CAP_DAC_READ_SEARCH`, serving `backup` / `/srv/byname/backup` with a 3 GiB sparse file of zeros
+   `db-backup-3gb.bak`, `notes.txt` (39 B), and `old/yesterday.txt` (25 B)):
+   * **over SMB and over NFS** (`--budget 20 GiB`), four targets (`db-backup-3gb.bak`, `notes.txt`,
+     `old\yesterday.txt`, `not-there.bak`): `pulled pulled pulled missing`; `f1` is 3,221,225,472
+     bytes to the byte on disk, matching `/dev/zero`, with SHA-256
+     `305b66a59d15b252092fbda9d09711230c429f351897cbd430e7b55a35fd3b97`; `f2` and `f3` carry their
+     own digests and differ; `f4` is `missing` ("the host has no file at that path").
+   * **peak memory**: measured on the 3 GiB pull at **102,576 KiB (~100.2 MiB) in 38 s over SMB**
+     (with cyclic `gc.collect()` every 16 chunks in `ImpacketHost.stream`, vs ~330 MiB in 32 s
+     uncollected — +6 s wall time for a >3x peak RSS drop, independent of file size) and
+     **29,924 KiB (~29.2 MiB) in 12 s over NFS**. The lab check enforces `< 150 MiB` (`153600` KiB)
+     over SMB and `< 64 MiB` (`65536` KiB) over NFS.
+   * **budget refusal (`--budget 1 GiB`)**: `notes.txt` is pulled (`f1`, 39.0B), then
+     `db-backup-3gb.bak` is refused before a byte is read (`f2 no_room`: "the engagement's file
+     quota leaves 1.0GiB for this run, the files before it took 39.0B, and the file is 3.0GiB"),
+     finishing in ~1 s with nothing written for `f2`.
+   * **disk refusal (`--reserve 1 TiB`)**: `db-backup-3gb.bak` is refused before a byte is read
+     (`f1 no_room`: "the disk has <free> free and keeps 1.0TiB in reserve, and the file is 3.0GiB").
 
 `check.sh` is run in a fresh container each time and refuses to run twice in one: nothing of an
 earlier run may be read as this one's, and the script removes no directory.
@@ -220,19 +240,50 @@ third argument, twice more over NFS with no login (`protocol: nfs`, AUTH_SYS ass
 every export, then the exports named; the job ends `done` with the same 25 hits as over SMB. And
 once more with `keep_files`, `keep_max_files: 20` and `user_names: ["svc_web", "adm"]` on the plan
 (the lab has no directory to pick accounts from, so they are named): the job ends `done` with 26
-hits; the command carries `-m <workspace>/dl -l 49152 --keep-count 20 --users
-<workspace>/users.txt --user-min-len 6`; `snaffle.files` in the job's result holds 17 files as
-base64, each with the size and the digest its row gave; 23 hits say `file_kept: true` (17 files,
-some hit by two rules) and one says `file_kept: false` with the disk image's reason; `file_counts`
-is 17 kept and 1 too big over 18 rows; no workspace is left on the disk. `plan.py` names each
-check that does not hold (`NOT SO: ...`). And once more as a dry run with a listing
-(`dry_run`, `file_list`, `timeout_s: 20`): the command carries `--timeout 20 --dry-run --filelist`
-and no `-m`; the job ends `done` with 7 hits (the 13 lines less the six Green share lines); the
-result says `dry_run` and its stats line is the
-dry run's; `listed` holds 44 rows, 6 shares counted, the listing's first rows as the classifier
-wrote them (`web.config`, 63 bytes).
+hits; the command carries `-m <hold> --keep-count 20 --users <workspace>/users.txt --user-min-len 6`
+(no `-l`); `snaffle.files` in the job's result holds 18 metadata rows (no `b64` bytes in the job
+result), including `big.vmdk` (10,485,761 bytes); 24 hits say `file_kept: true` naming their
+`file_id`; `file_counts` is 18 kept over 18 rows; each file is streamed from
+`GET /jobs/{id}/files/{file_id}` and hashed against its manifest digest, then released via
+`POST /jobs/{id}/files/release` (returning `404` afterward and removing the hold directory). And
+once more as a dry run with a listing (`dry_run`, `file_list`, `timeout_s: 20`): the command carries
+`--timeout 20 --dry-run --filelist` and no `-m`; the job ends `done` with 7 hits (the 13 lines less
+the six Green share lines); the result says `dry_run` and its stats line is the dry run's; `listed`
+holds 44 rows, 6 shares counted, the listing's first rows as the classifier wrote them (`web.config`,
+63 bytes). Given the big-file server as a fourth argument, `plan.py` runs `/pullfile` twice: first
+with `file_budget_bytes: 20 GiB` (pulling `db-backup-3gb.bak` and `notes.txt`, `not-there.bak`
+missing, streaming both whole from the runner endpoint with exact digests and releasing the hold),
+and again with `file_budget_bytes: 1 GiB` (`notes.txt` pulled as `f1`, `db-backup-3gb.bak` refused
+as `no_room` with the exact quota numbers and never read, `not-there.bak` missing). `plan.py` names
+each check that does not hold (`NOT SO: ...`).
 
 Seen on the real server (2026-12-12), and what it showed:
+* run 9 and the large-file hold path:
+  * **rpcbind v3 `GETADDR` vs v2 `GETPORT` (NFS)**: on the main lab server rpcbind listens on
+    nothing (so the client fell back to ports 2049/20048), whereas on the big-file server a real
+    rpcbind listens on TCP 111. The first client sent rpcbind v2's four-int mapping to v3's
+    procedure 3 (`GETADDR`), which the real mapper rejected with `accept state 4` (garbage
+    arguments), while the stand-in test had been written from the same misreading. Fixed in
+    `nfsv3.py` to send a proper v3 `rpcb` `GETADDR` (parsing the universal address reply) and fall
+    back to v2 `GETPORT` on `PROG_MISMATCH`; verified pulling 3 GiB over live rpcbind + nfs-ganesha
+    in 12 s at 29.2 MiB peak RSS.
+  * **per-host sub-holds**: multi-host `/pullfile` runs give each host its own sub-hold directory
+    under the job's hold before merging ids, preventing a second host's `f1` from overwriting the
+    first host's `f1`.
+  * **SMB vs NFS peak memory**: over NFS, `pullfile.py` peaks at `29,924 KiB` (~29.2 MiB) for a
+    3 GiB file. Over SMB, impacket's `SMB3Connection.getFile` leaves cyclic packet objects (~4 MiB
+    garbage per 1 MiB chunk) that originally sawed RSS up to ~330 MiB (in 32 s) before Python's
+    cyclic GC ran. Calling `gc.collect()` every 16 chunks in `ImpacketHost.stream()` brought SMB
+    3 GiB peak RSS down to `102,576 KiB` (~100.2 MiB, independent of file size) in 38 s (+6 s cost
+    for >3x lower peak RSS).
+  * **SMB `missing` vs `unreadable`**: impacket's `session.entry()` raises `SessionError`
+    (`STATUS_NO_SUCH_FILE` `0xC000000F`, `STATUS_OBJECT_NAME_NOT_FOUND` `0xC0000034`,
+    `STATUS_BAD_NETWORK_NAME` `0xC00000CC`) for absent files instead of returning `None`, which
+    originally reported missing files as `unreadable`. Mapped those status codes to `missing` while
+    keeping `STATUS_ACCESS_DENIED` (`0xC0000022`) and other errors as `unreadable`.
+  * **run 6 at its new truth**: 18 files kept (including `big.vmdk`, 10,485,761 bytes, digest
+    `0c2725e0d4ae4ae669bdd6c88b253997198efb67d962d217c52e6cbfd318fe0c`), all 18 streamed whole via
+    the runner's `/jobs/{id}/files/{file_id}` endpoint and released cleanly.
 * run 7 and the plan's dry run, three runs, the third with every case shown (exit 0): the classifier's
   side held each time -- 13 lines, 12 of them the golden file's and one the library's own; 44 rows,
   6 shares, 11 folders, 27 files; the refusal at exit 2. What failed in between was the check's

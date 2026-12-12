@@ -1,4 +1,7 @@
 #!/bin/sh
+# With the argument `big`, in the container where samba.sh big has run (its header says: /srv a
+# volume, --cap-add DAC_READ_SEARCH), it exports that one share alone, /srv/byname/backup.
+#
 # An NFSv3 server for lab/snaffle/check.sh: nfs-ganesha (Debian's package) exporting the same
 # files as the Samba lab server (lab/snaffle/samba.sh). Run once inside a container:
 #
@@ -26,17 +29,25 @@
 set -e
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null 2>&1
+MODE="${1:-}"
 apt-get install -y -qq --no-install-recommends nfs-ganesha nfs-ganesha-vfs rpcbind procps >/dev/null 2>&1
 id jdoe >/dev/null 2>&1 || useradd -M -s /bin/bash jdoe
-# the files, exactly as samba.sh lays them down (from its mkdir to the line before smbd is touched)
-sed -n '/^mkdir -p \/srv\/scripts/,/^pkill -x smbd/p' /repo/lab/snaffle/samba.sh | sed '$d' > /tmp/files.sh
-sh /tmp/files.sh
+if [ "$MODE" = "big" ]; then
+   # the one-share server with the 3 GiB file, which samba.sh big laid down before this (in the
+   # same container): exported under the share's name, like any other
+   NAMES="backup:backup"
+else
+   # the files, exactly as samba.sh lays them down (from its mkdir to the line before smbd is touched)
+   sed -n '/^mkdir -p \/srv\/scripts/,/^pkill -x smbd/p' /repo/lab/snaffle/samba.sh | sed '$d' > /tmp/files.sh
+   sh /tmp/files.sh
+   NAMES="scripts:scripts users:Users sysvol:SYSVOL public:public admin:ADMIN$ print:print$ sccm:SCCMContentLib$"
+fi
 # ... and the same tree once more under the names Samba serves it by, which is what the server
 # exports: for NFSv3 an export is a directory's own path (a Pseudo path is for version 4), so
 # /srv/users is "users" to a client unless the directory itself is called Users
 mkdir -p /srv/byname
-for pair in scripts:scripts users:Users sysvol:SYSVOL public:public admin:ADMIN$ print:print$ sccm:SCCMContentLib$; do
-  cp -a "/srv/${pair%%:*}" "/srv/byname/${pair#*:}"
+for pair in $NAMES; do
+  cp -a "/srv/${pair%%:*}" "/srv/byname/${pair#*:}"       # (a sparse file stays sparse: GNU cp keeps its holes)
 done
 mkdir -p /etc/ganesha /var/run/ganesha /var/log/ganesha /run/rpcbind
 # the port mapper: the daemon exits when it has none to register with, even one that -- as
@@ -60,49 +71,21 @@ EXPORT_DEFAULTS {
     SecType = sys;
     Access_Type = RW;
 }
-EXPORT {
-    Export_Id = 1;
-    Path = "/srv/byname/scripts";
-    Pseudo = "/scripts";
-    FSAL { Name = VFS; }
-}
-EXPORT {
-    Export_Id = 2;
-    Path = "/srv/byname/Users";
-    Pseudo = "/Users";
-    FSAL { Name = VFS; }
-}
-EXPORT {
-    Export_Id = 3;
-    Path = "/srv/byname/SYSVOL";
-    Pseudo = "/SYSVOL";
-    FSAL { Name = VFS; }
-}
-EXPORT {
-    Export_Id = 4;
-    Path = "/srv/byname/public";
-    Pseudo = "/public";
-    FSAL { Name = VFS; }
-}
-EXPORT {
-    Export_Id = 5;
-    Path = "/srv/byname/ADMIN$";
-    Pseudo = "/ADMIN$";
-    FSAL { Name = VFS; }
-}
-EXPORT {
-    Export_Id = 6;
-    Path = "/srv/byname/print$";
-    Pseudo = "/print$";
-    FSAL { Name = VFS; }
-}
-EXPORT {
-    Export_Id = 7;
-    Path = "/srv/byname/SCCMContentLib$";
-    Pseudo = "/SCCMContentLib$";
-    FSAL { Name = VFS; }
-}
 CONF
+# one EXPORT a share: its directory under /srv/byname, by the name Samba serves it by
+id=1
+for pair in $NAMES; do
+  cat >> /etc/ganesha/ganesha.conf <<EXPORT
+EXPORT {
+    Export_Id = $id;
+    Path = "/srv/byname/${pair#*:}";
+    Pseudo = "/${pair#*:}";
+    FSAL { Name = VFS; }
+}
+EXPORT
+  id=$((id + 1))
+done
+grep -c "^EXPORT {" /etc/ganesha/ganesha.conf
 pkill -x ganesha.nfsd 2>/dev/null || true
 sleep 1
 cd /tmp

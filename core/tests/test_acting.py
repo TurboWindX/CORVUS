@@ -133,7 +133,8 @@ def test_run_acting_refuses_to_record_a_leaked_secret(settings, runner, monkeypa
 ALL_KINDS = {"collect", "enum", "certipy_find", "certipy_esc", "certipy_adwrite", "kerberoast", "spray",
              "gpp", "spider", "dcsync", "ldap_enum", "remote_exec", "delegation", "shadowcred", "dacl",
              "lsass", "dpapi", "secretsdump", "ticketer", "trust_abuse", "nopac", "zerologon", "crack", "resolve", "read_files", "snaffle",
-             "addcomputer", "coerce", "cert_auth", "mssql", "gettgt", "nxc_reads", "ad_account", "esc5", "dns_records", "gpo_abuse"}
+             "addcomputer", "coerce", "cert_auth", "mssql", "gettgt", "nxc_reads", "ad_account", "esc5", "dns_records", "gpo_abuse",
+             "pullfile"}
 
 
 def test_the_registry_is_complete_whichever_entrypoint_builds_the_engine():

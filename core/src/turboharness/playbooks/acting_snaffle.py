@@ -49,43 +49,27 @@ def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
             note="Snaffler hit: the text around the rule's match; untrusted, read from a share",
         )
         ids = [str(loot_id) for loot_id in (stored.get("ids") or [])]
-    # the kept files, one item a file, each tied to the hit whose file it is (the hit's own id)
-    kept_rows: list[tuple[int, dict]] = []
-    seen: set[str] = set()
-    for number, hit in enumerate(hits):
-        unc = str(hit.get("unc") or "")
-        if not hit.get("file_kept") or not unc or unc in seen:
-            continue
-        file = next((f for f in files if f.get("unc") == unc), None)
-        if file is None:
-            continue
-        seen.add(unc)
-        kept_rows.append((number, file))
-    file_ids: list[str] = []
-    if kept_rows:
-        stored = engine.depot.add_records(
-            [{"kind": "file", "value": str(file.get("b64") or ""), "account": "", "realm": "", "hash_type": "",
-              "label": str(hits[number]["unc"])[:500] + " (the file itself)", "found_on": [str(hits[number].get("host") or "")],
-              "works_on": [], "tags": ["snaffle", "kept_file"],
-              "meta": {"rule": str(file.get("rules") or ""), "size": str(file.get("size") or "0"),
-                       "sha256": str(file.get("sha256") or ""), "encoding": "base64",
-                       "hit_loot_id": ids[number] if number < len(ids) else ""},
-              "valid": False, "line": 0} for number, file in kept_rows],
-            origin=f"snaffle:{plan.id}", tool=snaffle.TOOL, with_ids=True,
-            note="Snaffler hit: the file itself, base64; untrusted, read from a share",
-        )
-        file_ids = [str(loot_id) for loot_id in (stored.get("ids") or [])]
+    # A kept file never passes through here as bytes: the engine took each one from the runner's
+    # hold and sealed it into the depot before this ingest (engine._take_files), and the row in
+    # `files` says what became of it -- `file_kept` and `loot_id` when it was taken, `file_why`
+    # when it was not (over the engagement's quota, the runner would not serve it, the digest did
+    # not match). The hit whose file it is says the same, with the depot id.
+    files_by_id = {str(row.get("id") or ""): row for row in files if isinstance(row, dict)}
+    taken = sum(1 for row in files if row.get("file_kept"))
     shown = []
     for number, hit in enumerate(hits):
         row = {key: hit.get(key) for key in ("host", "share", "path", "triage", "rule", "size", "last_write", "manual_pull")}
         if number < len(ids):
             row["loot_id"] = ids[number]
-        if "file_kept" in hit:
-            row["file_kept"] = bool(hit["file_kept"])
+        kept = files_by_id.get(str(hit.get("file_id") or "")) if hit.get("file_kept") else None
+        if kept is not None:
+            row["file_kept"] = bool(kept.get("file_kept"))
+            row["file_why"] = snaffle._clean(str(kept.get("file_why") or ""), 200)
+            if kept.get("file_kept"):
+                row["file_loot_id"] = str(kept.get("loot_id") or "")
+        elif "file_kept" in hit:
+            row["file_kept"] = False
             row["file_why"] = snaffle._clean(str(hit.get("file_why") or ""), 200)
-        for kept_number, (hit_number, _) in enumerate(kept_rows):
-            if hit_number == number and kept_number < len(file_ids):
-                row["file_loot_id"] = file_ids[kept_number]
         shown.append(row)
     counts = {str(key): int(value) for key, value in (result.get("counts") or {}).items()}
     hosts = sorted({str(hit.get("host")) for hit in shown})
@@ -95,7 +79,7 @@ def _snaffle_ingest(engine, plan, step, result) -> IngestResult:
     }
     if "file_counts" in result:
         # how many hit files were kept, and why the others were not (counts only: no path, no text)
-        body["kept_files"] = len(file_ids)
+        body["kept_files"] = taken
         body["file_counts"] = {str(key): int(value) for key, value in (result.get("file_counts") or {}).items()}
     # a dry run opened no file: said on the result, so nothing downstream expects text around a match
     if result.get("dry_run"):
@@ -185,9 +169,13 @@ def create_snaffle(
     client, AUTH_SYS asserts the uid and gids given (`nfs_uid`, `nfs_gid`, `nfs_gids`, 0 and 0 by
     default) and authenticates nothing; the plan keeps the SMB plan's class (auth_traverse), since
     the same files are exposed. With `shares`, only those are walked (over NFS, the exports' paths).
-    `keep_files` keeps the files a rule hit, at most `keep_max_files` of them and 48 KiB each: each
-    goes into the depot sealed, as a file item tied to its hit. That is below Snaffler.exe, whose
-    -l keeps up to 10 MB: a kept file is a depot item, and a depot item's value is at most 64 KiB.
+    `keep_files` keeps the files a rule hit, at most `keep_max_files` of them and of any size
+    (Snaffler.exe caps a kept file at 10 MB; here nothing does). The job streams each into its
+    hold on the runner, says it in its result as metadata, and the engine takes it from there and
+    seals it into the depot as a file of its own, tied to its hit (`file_loot_id`). What bounds
+    it: the runner's disk (a file it cannot take is a row that says so) and the engagement's file
+    quota, which the engine enforces before it fetches a file (a file over it is not fetched,
+    and its row says why).
     `user_names` are account names looked for in files' text (Snaffler's -u); with
     `user_names_from_directory` they are the ones Snaffler's tests pick from the directory the
     engagement has collected, if there is one.

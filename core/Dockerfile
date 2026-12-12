@@ -320,7 +320,7 @@ RUN pip install --no-cache-dir .
 RUN cd /tmp \
     && python -c "from turboharness.shareclass import RuleSet; print(len(RuleSet.load().all))" | grep -qx 88 \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import cert_reasons; assert cert_reasons(b'not a certificate', 'x.pfx') == ['HasPassword', 'LookNearbyFor.txtFiles']" \
-    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.nfsv3 as n; assert (n.NFSPROC3_LOOKUP, n.NFSPROC3_READDIRPLUS) == (3, 17); assert n.ALLOWED == {100000: {3: {3}}, 100005: {3: {1, 3, 5}}, 100003: {3: {1, 3, 6, 16, 17}}}; import turboharness.shareclass as s; assert s.parse_nfs_url('nfs://10.0.0.5/?privport=1&uid=0&gid=0')['nfs'] == {'uid': 0, 'gid': 0, 'gids': [], 'privport': True}" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.nfsv3 as n; assert (n.NFSPROC3_LOOKUP, n.NFSPROC3_READDIRPLUS) == (3, 17); assert n.ALLOWED == {100000: {3: {3}, 2: {3}}, 100005: {3: {1, 3, 5}}, 100003: {3: {1, 3, 6, 16, 17}}}; import turboharness.shareclass as s; assert s.parse_nfs_url('nfs://10.0.0.5/?privport=1&uid=0&gid=0')['nfs'] == {'uid': 0, 'gid': 0, 'gids': [], 'privport': True}" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'nfs://10.0.0.5/' 10.0.0.5 2>&1 \
        | grep -q "an NFS URL has no login" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help >/dev/null \
@@ -337,8 +337,9 @@ RUN cd /tmp \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'smb2+ntlm-password://CORP\u:p@10.0.0.5' 10.0.0.5 2>&1 \
        | grep -q "go with a Kerberos login only" \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import parse_url, kerberos_arguments; assert kerberos_arguments({**parse_url('smb2+kerberos+ccache://CORP' + chr(92) + 'u@10.0.0.5'), 'dc': '10.0.0.1'}) == {'password': '', 'kdcHost': '10.0.0.1', 'useCache': True}" \
-    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.shareclass as s; assert s.user_names(['svc_web', 'adm', 'svc_web', 'x']) == ['svc_web']; assert s.user_patterns(['svc_web'], 6) == ['(| |' + chr(39) + '|\")(?:svc_web)(| |' + chr(39) + '|\")']; assert (s.KEEP_LIMIT, s.KEEP_COUNT) == (10485760, 20); r = s.RuleSet.load().with_users(['svc_web']); assert r.added and r.added[0].name == 'KeepDomainUserNames' and r.added[0].matches('as CORP' + chr(92) + 'svc_web here') and not r.added[0].matches('the adm account')" \
-    && python -c "from turboharness.tools.snaffle import KEEP_BYTES, KEEP_FILES, KEEP_FILES_MAX; assert (KEEP_BYTES, KEEP_FILES, KEEP_FILES_MAX) == (49152, 20, 50); from turboharness.depot import MAX_VALUE; assert 4 * KEEP_BYTES <= 3 * MAX_VALUE" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.shareclass as s; assert s.user_names(['svc_web', 'adm', 'svc_web', 'x']) == ['svc_web']; assert s.user_patterns(['svc_web'], 6) == ['(| |' + chr(39) + '|\")(?:svc_web)(| |' + chr(39) + '|\")']; assert (s.KEEP_LIMIT, s.KEEP_COUNT) == (0, 20); r = s.RuleSet.load().with_users(['svc_web']); assert r.added and r.added[0].name == 'KeepDomainUserNames' and r.added[0].matches('as CORP' + chr(92) + 'svc_web here') and not r.added[0].matches('the adm account')" \
+    && python -c "from turboharness.tools.snaffle import KEEP_FILES, KEEP_FILES_MAX; import turboharness.tools.snaffle as s; assert (KEEP_FILES, KEEP_FILES_MAX) == (20, 50) and not hasattr(s, 'KEEP_BYTES'); import turboharness.tools.pullfile as p; assert p.MAX_FILES == 50 and p.ACTION_CLASS == s.ACTION_CLASS" \
+    && /opt/impacket/bin/python /app/src/turboharness/pullfile.py --help | grep -q -- "--hold" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--keep-count" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--dry-run" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help | grep -q -- "--filelist" \

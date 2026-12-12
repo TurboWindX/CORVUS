@@ -9,8 +9,9 @@ own and was written from the protocols' documents, none of whose text it takes:
 No library outside the standard library is used (struct, socket).
 
 WHAT IT DOES, over TCP with record marking:
-  * rpcbind GETPORT, for the mount daemon's port (program 100005, version 3) and the NFS
-    daemon's (100003, 3); when the port mapper cannot be reached at all, each daemon's usual
+  * rpcbind GETADDR (version 3; GETPORT on a mapper of version 2 only), for the mount daemon's
+    port (program 100005, version 3) and the NFS daemon's (100003, 3); when the port mapper
+    cannot be reached, or will not answer, each daemon's usual
     port (2049, and 20048 where the server keeps it there), which is what a firewall that drops
     111 looks like;
   * MOUNT: EXPORTS (what the server exports), MNT (a directory's file handle), UMNT;
@@ -18,7 +19,8 @@ WHAT IT DOES, over TCP with record marking:
 A file is opened for reading by reading one byte of it, as Snaffler opens it (File.OpenRead).
 THE CALLS IT CAN MAKE are listed in ALLOWED and enforced where a call goes out: NFS's GETATTR,
 LOOKUP, READ, READDIR and READDIRPLUS; the mount protocol's MNT, UMNT and EXPORTS; rpcbind's
-GETPORT. Nothing that writes, creates, removes or renames exists in this client, and a procedure
+GETADDR (version 3) and GETPORT (version 2), each procedure 3. Nothing that writes, creates,
+removes or renames exists in this client, and a procedure
 number outside that list is refused before a socket is opened.
 Authentication is AUTH_SYS only: a stamp, a machine name, a uid, a gid and the further gids,
 asserted and not proven (RPCSEC_GSS is not built). The uid and gid come from the plan
@@ -31,12 +33,16 @@ WHAT A SERVER SAYS is kept in the error text: the protocol's own status and its 
 (NFS3ERR_ACCES, MNT3ERR_NOENT, an RPC auth_stat), so a refusal is read for what it is.
 
 WHERE IT HAS RUN: against nfs-ganesha 4.3 (Debian's package, NFSv3 over TCP with SecType sys;
-lab/snaffle/ganesha.sh) through lab/snaffle/check.sh, and on a stand-in server in
-tests/test_nfsv3.py. Never against a Windows or a Linux kernel NFS server. What the ganesha lab
-showed wrong in the first version, each now held by a test: the credential's flavor written
-inside its body's length; the arguments left off every call; the listing's entries read in
-READDIR's order instead of READDIRPLUS's; every time read as seconds, seconds, seconds; ACCESS
-taken for an answer about reading.
+lab/snaffle/ganesha.sh) through lab/snaffle/check.sh -- both without a listening port mapper (the
+main lab server, falling back to ports 2049 and 20048) and with a live rpcbind listening on TCP
+port 111 (the big-file lab server, pulling 3 GiB via rpcbind v3 GETADDR) -- and on a stand-in
+server in tests/test_nfsv3.py. Never against a Windows or a Linux kernel NFS server. What the
+ganesha lab showed wrong, each now held by a test: the credential's flavor written inside its
+body's length; the arguments left off every call; the listing's entries read in READDIR's order
+instead of READDIRPLUS's; every time read as seconds, seconds, seconds; ACCESS taken for an answer
+about reading; and rpcbind v2's four-int mapping sent to rpcbind v3's procedure 3 (GETADDR), which
+a live rpcbind refused with accept state 4 (garbage arguments) until GETADDR with a universal
+address reply (and v2 GETPORT fallback on PROG_MISMATCH) was implemented.
 """
 
 from __future__ import annotations
@@ -60,7 +66,12 @@ AUTH_NULL, AUTH_SYS = 0, 1
 NFSPROC3_GETATTR, NFSPROC3_LOOKUP, NFSPROC3_READ = 1, 3, 6
 NFSPROC3_READDIR, NFSPROC3_READDIRPLUS = 16, 17
 MOUNTPROC3_MNT, MOUNTPROC3_UMNT, MOUNTPROC3_EXPORTS = 1, 3, 5
-RPCBPROC3_GETPORT = 3
+# rpcbind's procedure 3 on each of its versions, under two names (RFC 1833): from version 3 on it
+# is GETADDR, whose argument is an rpcb and whose reply a universal address; on version 2, the port
+# mapper's, it is GETPORT, whose argument is a mapping and whose reply the port
+RPCBPROC_GETADDR = PMAPPROC_GETPORT = 3
+VERSION_RPCBIND, VERSION_PMAP = 3, 2
+NETID_TCP = "tcp"
 NF3REG, NF3DIR = 1, 2
 FILETIME_EPOCH = 11644473600          # seconds between 1601 and 1970
 # the status codes whose name an operator will want (RFC 1813, mount: Appendix I)
@@ -99,7 +110,7 @@ DAEMON = {PROGRAM_NFS: "NFS daemon", PROGRAM_MOUNT: "mount daemon", PROGRAM_RPCB
 # protocol's UMNTALL is 4; none of them is here. A procedure not in its program's set raises
 # Refused before a socket is opened.
 ALLOWED = {
-    PROGRAM_RPCBIND: {3: {RPCBPROC3_GETPORT}},
+    PROGRAM_RPCBIND: {VERSION_RPCBIND: {RPCBPROC_GETADDR}, VERSION_PMAP: {PMAPPROC_GETPORT}},
     PROGRAM_MOUNT: {3: {MOUNTPROC3_MNT, MOUNTPROC3_UMNT, MOUNTPROC3_EXPORTS}},
     PROGRAM_NFS: {3: {NFSPROC3_GETATTR, NFSPROC3_LOOKUP, NFSPROC3_READ, NFSPROC3_READDIR, NFSPROC3_READDIRPLUS}},
 }
@@ -190,9 +201,12 @@ class Reader:
 
 
 class RpcError(Exception):
-    """What a server answered, in the protocol's own words."""
+    """What a server answered, in the protocol's own words. `accept` is the reply's accept state
+    when the server took the call and would not run it (RFC 5531: 1 no such program, 2 no such
+    version, 3 no such procedure, 4 garbage arguments, 5 a system error), else None."""
 
-    def __init__(self, where: str, said: str) -> None:
+    def __init__(self, where: str, said: str, accept: int | None = None) -> None:
+        self.accept = accept
         super().__init__(said if where in ("reply", "socket", "rpcbind") else "%s error: %s" % (where, said))
         self.where, self.said = where, said
 
@@ -321,25 +335,64 @@ class Rpc:
         reply.opaque()                             # and its body
         accepted = reply.u32()
         if accepted == 1:
-            raise RpcError("RPC", "the host has no program %d version %d" % (program, version))
+            raise RpcError("RPC", "the host has no program %d version %d" % (program, version), accept=1)
         if accepted == 2:
             raise RpcError("RPC", "the host has program %d only in versions %d to %d, not %d"
-                           % (program, reply.u32(), reply.u32(), version))
+                           % (program, reply.u32(), reply.u32(), version), accept=2)
         if accepted != 0:
-            raise RpcError("RPC", "the host could not take the call (accept state %d)" % accepted)
+            raise RpcError("RPC", "the host could not take the call (accept state %d)" % accepted, accept=accepted)
         return reply.data[reply.at:]
 
 
+def port_in(address: str) -> int:
+    """The port in a universal address (RFC 1833: "0.0.0.0.8.1", the port as two numbers), or 0
+    when the string names none."""
+    numbers = address.split(".")
+    if len(numbers) < 2 or not all(part.isdigit() for part in numbers[-2:]):
+        return 0
+    return (int(numbers[-2]) << 8) | int(numbers[-1])
+
+
 def port_of(host: str, program: int, version: int, **options) -> int:
-    """rpcbind's port for a program over TCP (RFC 1833: procedure 3, rmtcall's little brother)."""
+    """The port a program's version is registered on over TCP, from the port mapper on 111
+    (RFC 1833).
+
+    rpcbind's version 3 and 4 answer procedure 3 as GETADDR: the argument is an rpcb -- the
+    program, the version, the netid ("tcp"), and two strings this call leaves empty -- and the
+    reply is a universal address whose last two numbers are the port. Version 2, the port
+    mapper's, answers it as GETPORT: a mapping (the program, the version, the protocol, a zero)
+    and the port as a number. A mapper of version 2 only says so by the reply's accept state 2,
+    and is then asked its own way.
+
+    WHAT THE FIRST VERSION GOT WRONG (2026-12-12): it sent the mapping to version 3. The lab's
+    main NFS server has no port mapper listening (its port 111 is closed, so the daemons' usual
+    ports were used), and the stand-in server in tests/test_nfsv3.py, written from the same
+    misreading, answered the mapping on version 3 -- so nothing showed it until a server with a
+    real rpcbind refused the call as garbage arguments (accept state 4).
+
+    A port the mapper does not give is not always an error for the walk. When the host has the
+    program registered on no TCP port, that is said (RpcError: the daemon is not there to be
+    asked). When port 111 does not answer, or the mapper will not or cannot answer the call
+    (a version this client does not speak, garbage arguments), Unreachable is raised instead,
+    which is what a closed port 111 raises: the caller tries the daemon's usual port next, and
+    says what the mapper answered if that fails too."""
     rpc = Rpc(host, 111, **options)
     try:
         rpc.connect()
-        ask = Writer().u32(program).u32(version).u32(IPPROTO_TCP).u32(0).bytes()
-        port = Reader(rpc.call(PROGRAM_RPCBIND, 3, RPCBPROC3_GETPORT, ask)).u32()
     except OSError as exc:
         raise Unreachable("rpcbind", "the port mapper's port 111 did not answer (%s), and the %s was not on its usual "
                            "port %d either" % (exc, DAEMON.get(program, "daemon"), USUAL_PORTS.get(program, 0))) from exc
+    try:
+        try:
+            ask = Writer().u32(program).u32(version).string(NETID_TCP).string("").string("").bytes()
+            port = port_in(Reader(rpc.call(PROGRAM_RPCBIND, VERSION_RPCBIND, RPCBPROC_GETADDR, ask)).string())
+        except RpcError as exc:
+            if exc.accept != 2:                # not "another version of the mapper": nothing more to ask here
+                raise Unreachable("rpcbind", "the port mapper's port 111 answered, but gave no port for the %s (%s), "
+                                   "and it was not on its usual port %d either"
+                                   % (DAEMON.get(program, "daemon"), exc, USUAL_PORTS.get(program, 0))) from exc
+            ask = Writer().u32(program).u32(version).u32(IPPROTO_TCP).u32(0).bytes()
+            port = Reader(rpc.call(PROGRAM_RPCBIND, VERSION_PMAP, PMAPPROC_GETPORT, ask)).u32()
     finally:
         rpc.close()
     if not port:
@@ -576,3 +629,18 @@ class Host:
             if at_end or not data:
                 return bytes(held)
             offset += len(data)
+
+    def stream(self, share: str, path: str, sink) -> int:
+        """Hand a file to `sink`, a chunk at a time, and return how many bytes it is: for a file too
+        large to be held (a pulled file, a kept one). Nothing is held here beyond one chunk. ACCESS
+        is not asked first, as in can_read: the first read is that, and what the server refuses
+        it raises."""
+        handle, _ = self._file(share, path)
+        offset = 0
+        while True:
+            data, at_end = read(self.nfsd, handle, offset, READ_CHUNK)
+            if data:
+                sink(data)
+            offset += len(data)
+            if at_end or not data:
+                return offset

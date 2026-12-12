@@ -34,7 +34,7 @@ from ..policy.scope import _SEVERITY, ActionClass, Partition, Piece, ScopeEngine
 from ..egress import egress_problem
 from ..runner_client import Runner, RunnerError
 from ..store import Store
-from ..tools import certipy, nmap, netexec, sharphound, tickets
+from ..tools import certipy, nmap, netexec, pullfile, sharphound, tickets
 from . import acting
 
 
@@ -162,6 +162,7 @@ _SOUGHT = {
     "dpapi": ("secrets_found", "secrets"),
     "secretsdump": ("records_found", "account records"),
     "trust_abuse": ("hashes_found", "account hashes"),
+    "pullfile": ("taken", "files"),  # a pull that took none of its files: refused by quota, disk or a login
 }
 
 
@@ -827,6 +828,11 @@ class PlaybookEngine:
                 "mode": desc.mode, "targets": list(plan.targets), "started": step.started.isoformat(),
                 "percent": None, "task": desc.mode, "open": {}, "finished": [],
             }
+            # A tool that pulls files is told what the engagement's quota still has room for, so it
+            # refuses a file by its size before reading it, instead of spending its disk and its
+            # time on one the depot was always going to refuse. The depot's own check stays.
+            if self.depot is not None and "file_budget_bytes" in getattr(type(request), "model_fields", ()):
+                request.file_budget_bytes = pullfile.file_budget(self.depot)
             try:
                 if desc.live is None:
                     raw = await desc.run(self.runner, request)

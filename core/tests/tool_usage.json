@@ -2117,6 +2117,20 @@
    ],
    "ok": true
   },
+  "pullfile.py": {
+   "flags": [
+    "--budget",
+    "--dc",
+    "--help",
+    "--hold",
+    "--hostnames",
+    "--out",
+    "--reserve",
+    "--timeout",
+    "-h"
+   ],
+   "ok": true
+  },
   "pygpoabuse": {
    "flags": [
     "--FilterEnabled",

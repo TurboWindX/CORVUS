@@ -12,6 +12,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import datetime
+import time
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -350,6 +352,12 @@ def _h(c):
 
 
 def _run(c, **body) -> dict:
+    """Run a plan on a client that is NOT held open. That is right only for a plan whose run never
+    really awaits (the FakeRunner's run_* returns at once). A plan whose run does (a thread
+    hand-off, a real runner) is CANCELLED that way: a TestClient used outside `with` stops the
+    app after every response, and the app's loop, on stopping, cancels every task still on it,
+    the plan's among them. For such a plan hold the client open for its life:
+    `with client(settings, runner) as c:` around approve and settle (test_the_plan_ties_each_hit...)."""
     created = c.post("/api/snaffle", json=body, headers=_h(c))
     assert created.status_code == 200, created.text
     plan = created.json()
@@ -894,55 +902,23 @@ def digest(data: bytes) -> str:
 
 HIT_ONE = "\\\\" + HOSTS[0] + B + "SYSVOL" + B + "scripts" + B + "reset.ps1"
 HIT_TWO = "\\\\" + HOSTS[0] + B + "Users" + B + "admin" + B + "vault.kdbx"
-WHY_BIG = "over the size limit: 300.0B, the limit is 48.0KiB"
-
-
-def test_a_plan_can_ask_to_keep_the_hit_files_and_to_look_for_accounts(tmp_path):
-    asked = _req(keep_files=True, keep_max_files=7, user_names=["svc_sql", "svc_sql", " Administrator "])
-    assert asked.keep_files and asked.keep_max_files == 7
-    assert asked.user_names == ["svc_sql", "Administrator"]       # once each, stripped
-    argv = snaffle.build_argv(asked, out_dir="/ws/out", base="/ws/dl", users_file="/ws/users.txt")
-    at = argv.index("-m")
-    assert argv[at:at + 6] == ["-m", "/ws/dl", "-l", "49152", "--keep-count", "7"]
-    users_at = argv.index("--users")
-    assert argv[users_at:users_at + 3] == ["--users", "/ws/users.txt", "--user-min-len"] and argv[users_at + 3] == "6"
-    assert argv[argv.index("--user-min-len") + 1] == "6" and argv[argv.index("--user-min-len") + 2] == "-b"
-    assert "-m <workspace>/dl -l 49152 --keep-count 7 --users <workspace>/users.txt --user-min-len 6" in snaffle.render_command(asked)
-    # nothing asked: nothing passed, and the names file is not needed
-    plain = snaffle.build_argv(_req(), out_dir="/ws/out", base="/ws/dl")
-    assert not {"-m", "-l", "--keep-count", "--users"} & set(plain)
-    with pytest.raises(ValueError, match="users_file"):
-        snaffle.build_argv(asked, out_dir="/ws/out", base="/ws/dl")
-    # the bounds, and the names
-    for bad in ({"keep_max_files": 0}, {"keep_max_files": 51}, {"user_names": ["bad" + chr(10) + "name"]},
-                {"user_names": ["x" * 257]}):
-        with pytest.raises(ValidationError):
-            _req(keep_files=True, **bad)
-    assert _req(user_names=[]).user_names is None and _req(user_names=None).user_names is None
-    assert snaffle.KEEP_BYTES == 48 * 1024 and snaffle.KEEP_FILES == 20 and snaffle.KEEP_FILES_MAX == 50
-    # the spec keeps all three and passes them through
-    spec = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", keep_files=True,
-                               keep_max_files=3, user_names=["svc_sql"])
-    request = spec.to_request(password="x")
-    assert (request.keep_files, request.keep_max_files, request.user_names) == (True, 3, ["svc_sql"])
-    # the names file the job writes: one a line, inside the job's workspace
-    snaffle.write_users(tmp_path / "users.txt", ["svc_sql", "Administrator", ""])
-    assert (tmp_path / "users.txt").read_bytes() == b"svc_sql\nAdministrator\n"
+WHY_ROOM = "the disk has 1.0GiB free and keeps 2.0GiB in reserve, and the file is 300.0B"
 
 
 class _Kept:
-    """An answer that writes what the classifier writes with -m: its result file (two hits), its
-    kept-files file, and the kept files under the -m directory of the command line it was given."""
+    """An answer that writes what the classifier writes with -m: its result file (three hits), its
+    kept-files file, and the kept files under the directory the command line names after -m --
+    the job's hold, which is not the workspace."""
 
-    def __init__(self, rows: list[tuple], files: dict[str, bytes], malformed: bool = False) -> None:
-        self.rows, self.files, self.malformed, self.spawns = rows, files, malformed, None
+    def __init__(self, rows: list, files: dict, malformed: bool = False, proc=None) -> None:
+        self.rows, self.files, self.malformed, self.proc, self.spawns, self.hold = rows, files, malformed, proc, None, None
 
     def __call__(self, out_dir: Path) -> _Proc:
-        _wrote(_Proc(""))(out_dir)
+        _wrote(self.proc or _Proc(""), results="".join(LINES) if self.proc is None else "")(out_dir)
         argv = self.spawns[-1]["argv"]
-        base = Path(argv[argv.index("-m") + 1])
+        self.hold = Path(argv[argv.index("-m") + 1])
         for rel_path, data in self.files.items():
-            target = base / rel_path
+            target = self.hold / rel_path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
         with open(out_dir / "Snaffler_files_20260106_114259.tsv", "w", encoding="utf-8", newline="") as handle:
@@ -950,131 +926,242 @@ class _Kept:
                 handle.write("\t".join(row) + "\r\n")
             if self.malformed:
                 handle.write("KEPT\tonly-three\tcolumns\r\n")      # not a row: left out
-        return _Proc("Total files downloaded: 1 Totaling 1 B Skipped 1 files because of size constraints\n")
+        return self.proc or _Proc("Total files downloaded: 1 Totaling 1 B Skipped 1 files because of size constraints\n")
 
 
-def test_the_job_returns_what_was_kept_bounded_again_and_tells_each_hit_what_became_of_its_file(settings, monkeypatch):
-    content = b'$pass = "Sn@ffled-Pass-99"\r\n'
+def _run_in(c, body: dict) -> dict:
+    """Start a job and wait for it without leaving the client's context: the runner's background
+    work (the shredding of a hold) runs on the app's own loop, which lives as long as the context."""
+    created = c.post("/snaffle", json=body)
+    assert created.status_code == 200, created.text
+    for _ in range(400):
+        state = c.get(f"/jobs/{created.json()['id']}").json()
+        if state["status"] != "running":
+            return state
+    raise AssertionError("the job did not end")
+
+
+def _within(seconds: float, still_there) -> bool:
+    """Whether `still_there()` came false within `seconds`."""
+    for _ in range(int(seconds / 0.05)):
+        if not still_there():
+            return True
+        time.sleep(0.05)
+    return not still_there()
+
+
+def test_the_job_holds_what_was_kept_returns_metadata_only_and_serves_each_file_by_its_id(settings, monkeypatch, tmp_path):
+    content = b'$pass = "Sn@ffled-Pass-99"\r\n' + b"x" * (300 * 1024)      # far past any limit there was
     under = "10.213.77.10/SYSVOL/scripts/reset.ps1"
+    second = "10.213.77.10/s/changed.kdbx"
     row = "\\\\" + HOSTS[0] + B + "s" + B
     answer = _Kept(rows=[
-        ("KEPT", HIT_ONE, "25", "49152", "PasswordInScript", under, digest(content), ""),      # the listing said 25
-        ("TOO BIG", KEEP, "300", "49152", "KeePassFile", "", "", WHY_BIG),     # the other host's keystore
-        ("KEPT", row + "gone.kdbx", "5", "49152", "R", "10.213.77.10/s/gone.kdbx", "0" * 64, ""),
-        ("KEPT", row + "changed.kdbx", "5", "49152", "R", "10.213.77.10/s/changed.kdbx", "f" * 64, ""),
-        ("KEPT", row + "escape.kdbx", "5", "49152", "R", "../../escape.kdbx", "0" * 64, ""),
-        ("KEPT", row + "absolute.kdbx", "5", "49152", "R", "/etc/passwd", "0" * 64, ""),
-        ("KEPT", row + "large.kdbx", "5", "49152", "R", "10.213.77.10/s/large.kdbx", digest(b"\0" * 49153), ""),
-        ("LIMIT", row + "over.kdbx", "5", "49152", "R", "", "", "over the count: at most 7 files are kept in one run"),
-        ("UNREADABLE", row + "locked.kdbx", "5", "49152", "R", "", "", "STATUS_SHARING_VIOLATION"),
-    ], files={under: content, "10.213.77.10/s/changed.kdbx": b"other", "10.213.77.10/s/large.kdbx": b"\0" * 49153}, malformed=True)
+        ("KEPT", HIT_ONE, "25", "0", "PasswordInScript", under, digest(content), ""),   # the listing said 25
+        ("NO ROOM", KEEP, "300", "0", "KeePassFile", "", "", WHY_ROOM),
+        ("TOO BIG", row + "big.vmdk", "999", "100", "KeePassFile", "", "", "over the size limit: 999.0B, the limit is 100.0B"),
+        ("KEPT", row + "gone.kdbx", "5", "0", "R", "10.213.77.10/s/gone.kdbx", "0" * 64, ""),
+        ("KEPT", row + "escape.kdbx", "5", "0", "R", "../../escape.kdbx", "0" * 64, ""),
+        ("KEPT", row + "absolute.kdbx", "5", "0", "R", "/etc/passwd", "0" * 64, ""),
+        ("LIMIT", row + "over.kdbx", "5", "0", "R", "", "", "over the count: at most 7 files are kept"),
+        ("UNREADABLE", row + "locked.kdbx", "5", "0", "R", "", "", "STATUS_SHARING_VIOLATION"),
+        ("NOT WRITTEN", row + "full.kdbx", "5", "0", "R", "", "", "the disk filled after 4.0KiB"),
+        ("KEPT", row + "changed.kdbx", "5", "0", "KeePassFile", second, "f" * 64, ""),
+    ], files={under: content, second: b"other"}, malformed=True)
+    monkeypatch.setattr(runner_module, "FILE_HOLD_DIR", tmp_path / "holds")
     c, spawns = _runner(settings, monkeypatch, answer)
     answer.spawns = spawns
-    state = _ran(c, _req(keep_files=True, keep_max_files=7).model_dump(mode="json"))
-    assert state["status"] == "done", state.get("stderr")
-    (spawn,) = spawns
-    assert spawn["argv"][spawn["argv"].index("-m") + 1] == spawn["argv"][spawn["argv"].index("-b") + 1]
-    # one file comes back: the one that is where its row says, within the limit, with its digest
-    (kept,) = state["snaffle"]["files"]
-    assert (kept["unc"], kept["size"], kept["sha256"], kept["rules"], kept["b64"]) == (
-        HIT_ONE, str(len(content)), digest(content), "PasswordInScript", b64(content))
-    # each hit is told what became of its file; the count says it for all the rows
-    hits = state["snaffle"]["hits"]                          # a script and a note on the first host, a keystore on the second
-    first = hits[0]
-    second = next(hit for hit in hits if hit["unc"] == KEEP)
-    assert first["file_kept"] is True and first["file_why"] == ""
-    assert second["file_kept"] is False and second["file_why"] == WHY_BIG
-    assert len(hits) == 3 and all("file_kept" not in hit for hit in hits if hit["unc"] not in (HIT_ONE, KEEP))
-    assert state["snaffle"]["file_rows"] == 9 and state["snaffle"]["file_counts"] == {
-        "kept": 1, "too_big": 2, "limit": 1, "unreadable": 1, "not_written": 0, "changed": 1, "not_found": 3}
-    # the file's bytes ride the job's result (for the depot); the login does not; the workspace is gone
-    assert b64(content) in str(state) and "P@ss" not in str(state) and not Path(spawn["cwd"]).exists()
-    # a plan that did not ask: no rows are read, no file comes back, and the hits are as they were
-    c, spawns = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
-    state = _ran(c, _req().model_dump(mode="json"))
-    assert state["snaffle"]["hits"][0].get("file_kept") is None and "files" not in state["snaffle"]
-    assert "-m" not in spawns[0]["argv"] and "users.txt" not in " ".join(spawns[0]["argv"])
-    # where the rows are read from: nothing there is nothing
-    assert snaffle.read_file_rows(Path("nowhere")) == [] and snaffle.load_kept(Path("nowhere"), []) == []
-    # the names file: written into the job's workspace, one a line, before the classifier runs
-    c, spawns = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
-    _ran(c, _req(user_names=["svc_sql", "Administrator"]).model_dump(mode="json"))
-    argv = spawns[0]["argv"]
-    users = Path(argv[argv.index("--users") + 1])
-    assert users.parent == Path(spawns[0]["cwd"]) and not users.exists()   # written in the workspace, shredded with it
+    with c:
+        state = _run_in(c, _req(keep_files=True, keep_max_files=7).model_dump(mode="json"))
+        assert state["status"] == "done", state.get("stderr")
+        result = state["snaffle"]
+        (spawn,) = spawns
+        hold = answer.hold
+        # the hold is not the workspace: the workspace is shredded with the job, the hold stays
+        assert hold == tmp_path / "holds" / state["id"] and hold.is_dir() and not Path(spawn["cwd"]).exists()
+        assert result["job_id"] == state["id"]
+        # what comes back is metadata: two files (the ones where their rows say), and not a byte
+        first, changed = result["files"]
+        assert first == {"id": "f1", "status": "kept", "host": "10.213.77.10", "share": "SYSVOL", "path": "scripts" + B + "reset.ps1",
+                         "unc": HIT_ONE, "name": "reset.ps1", "size": len(content), "listed": 25, "sha256": digest(content),
+                         "rules": "PasswordInScript", "mime": ""}
+        assert (changed["id"], changed["share"], changed["path"], changed["size"], changed["sha256"], changed["rules"]) == (
+            "f2", "s", "changed.kdbx", 5, "f" * 64, "KeePassFile")
+        # not a byte of the file rides the state: only the text around the match (the record's, as ever)
+        assert "x" * 100 not in str(state) and "b64" not in str(state) and "P@ss" not in str(state)
+        # each hit is told what became of its file, and a kept one by which id to fetch it
+        hits = result["hits"]
+        hit_one, hit_keep = hits[0], next(hit for hit in hits if hit["unc"] == KEEP)
+        assert hit_one["file_kept"] is True and hit_one["file_why"] == "" and hit_one["file_id"] == "f1"
+        assert hit_keep["file_kept"] is False and hit_keep["file_why"] == WHY_ROOM and "file_id" not in hit_keep
+        assert len(hits) == 3 and all("file_kept" not in hit for hit in hits if hit["unc"] not in (HIT_ONE, KEEP))
+        assert result["file_rows"] == 10 and result["file_counts"] == {
+            "kept": 2, "no_room": 1, "too_big": 1, "limit": 1, "unreadable": 1, "not_written": 1, "not_found": 3, "changed": 0}
+        # the endpoint: a file by its id, whole, with the size and the digest the job wrote down
+        served = c.get(f"/jobs/{state['id']}/files/f1")
+        assert served.status_code == 200 and served.content == content
+        assert served.headers["content-length"] == str(len(content)) and served.headers["x-th-size"] == str(len(content))
+        assert served.headers["x-th-sha256"] == digest(content) and served.headers["content-type"].startswith("application/octet-stream")
+        assert c.get(f"/jobs/{state['id']}/files/f2").content == b"other"
+        # and for nothing else: an id the job does not hold, another job, a job id that is no id
+        for path in (f"/jobs/{state['id']}/files/f3", "/jobs/000000000000/files/f1", "/jobs/not-an-id/files/f1", "/jobs/x/files/f1"):
+            assert c.get(path).status_code == 404, path
+        # the release: the hold is struck off at once, and shredded behind the answer
+        assert c.post(f"/jobs/{state['id']}/files/release").json() == {"released": 2}
+        assert c.get(f"/jobs/{state['id']}/files/f1").status_code == 404
+        assert c.post(f"/jobs/{state['id']}/files/release").json() == {"released": 0}       # saying it again is nothing
+        assert c.get(f"/jobs/{state['id']}").status_code == 200                             # the job itself is still known
+        assert _within(15, hold.exists)
+        # a job that holds no file: no hold, no files, and nothing served
+        before = sorted(p.name for p in (tmp_path / "holds").iterdir())
+        plain = _run_in(c, _req().model_dump(mode="json"))
+        assert plain["snaffle"].get("files") is None and c.get(f"/jobs/{plain['id']}/files/f1").status_code == 404
+        assert sorted(p.name for p in (tmp_path / "holds").iterdir()) == before
+        assert c.post(f"/jobs/{plain['id']}/files/release").json() == {"released": 0}
 
 
-def test_the_plan_files_each_kept_file_into_the_depot_tied_to_its_hit(settings, runner):
+def test_a_job_that_did_not_end_done_loses_its_hold_at_once(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(runner_module, "FILE_HOLD_DIR", tmp_path / "holds")
+    died = _Kept(rows=[], files={"10.213.77.10/s/half.vmdk": b"half a file"},
+                 proc=_Proc("", 1, "Traceback ... URL: smb2+ntlm-nt://corp.example" + B + "jdoe:" + "ab" * 16 + "@10\n"))
+    c, spawns = _runner(settings, monkeypatch, died)
+    died.spawns = spawns
+    with c:
+        state = _run_in(c, _req(keep_files=True, password=None, nt_hash="ab" * 16).model_dump(mode="json"))
+        assert state["status"] == "failed" and "ab" * 16 not in str(state)
+        assert c.get(f"/jobs/{state['id']}/files/f1").status_code == 404
+        assert _within(15, died.hold.exists)                   # a partial file is never loot
+
+
+def test_a_hold_outlives_its_job_by_an_hour_at_most_and_the_job_is_kept_with_it(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(runner_module, "FILE_HOLD_DIR", tmp_path / "holds")
+    monkeypatch.setattr(runner_module, "FILE_HOLD_S", 0.3)      # the hour, made a moment
+    content = b"a whole file"
+    kept = _Kept(rows=[("KEPT", HIT_ONE, str(len(content)), "0", "PasswordInScript", "10.213.77.10/SYSVOL/scripts/reset.ps1",
+                                      digest(content), "")], files={"10.213.77.10/SYSVOL/scripts/reset.ps1": content})
+    c, spawns = _runner(settings, monkeypatch, kept)
+    kept.spawns = spawns
+    with c:
+        state = _run_in(c, _req(keep_files=True).model_dump(mode="json"))
+        assert state["status"] == "done" and c.get(f"/jobs/{state['id']}/files/f1").content == content
+        assert _within(15, kept.hold.exists)                    # the core neither took nor released it
+        assert c.get(f"/jobs/{state['id']}/files/f1").status_code == 404
+    # the job's own record stays while its hold does, whatever the retention: the core fetches by it
+    old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=600)).isoformat()
+    jobs = {"a": {"id": "a", "status": "done", "finished": old}, "b": {"id": "b", "status": "done", "finished": old},
+            "c": {"id": "c", "status": "running", "finished": None}}
+    runner_module._expire(jobs, 60, held={"b"})
+    assert sorted(jobs) == ["b", "c"]
+    # at the runner's start every directory under the hold's root is an orphan, and goes
+    orphan = tmp_path / "holds" / "0123456789ab"
+    orphan.mkdir(parents=True)
+    (orphan / "f1").write_bytes(b"left by an earlier life")
+    (tmp_path / "holds" / "not-a-job.txt").write_text("not a directory", encoding="utf-8")
+    c, _ = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
+    with c:
+        assert _within(15, orphan.exists) and (tmp_path / "holds" / "not-a-job.txt").exists()
+        # a release for a job this runner never knew shreds what lies in its name, and says zero
+        leftover = tmp_path / "holds" / "000000000000"
+        leftover.mkdir()
+        (leftover / "f1").write_bytes(b"an orphan of an earlier runner")
+        assert c.post("/jobs/000000000000/files/release").json() == {"released": 0}
+        assert _within(15, leftover.exists)
+
+
+def test_the_plan_ties_each_hit_to_the_file_the_depot_took(settings, runner):
     content = b'$pass = "Sn@ffled-Pass-99"\r\n'
     original = runner.run_snaffle
+    fetched: list = []                   # what the engine asked the runner for, and when it let go
+
+    class Held:
+        def __init__(self, data: bytes) -> None:
+            self.data, self.size, self.sha256 = data, len(data), digest(data)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc) -> bool:
+            return False
+
+        @property
+        def chunks(self):
+            return iter([self.data])
+
+    async def job_file(job_id: str, file_id: str) -> Held:
+        fetched.append((job_id, file_id))
+        return Held({"f1": content}[file_id])
+
+    async def release_files(job_id: str) -> int:
+        fetched.append(("released", job_id))
+        return 1
+
+    runner.job_file, runner.release_files = job_file, release_files     # what the engine takes a file with
 
     async def run_snaffle(request) -> dict:
         base = await original(request)
         if not request.keep_files:
             return base                                    # a plan that did not ask: the hits as they are
-        hits = base["hits"]
-        hits[0].update(unc=HIT_ONE, file_kept=True, file_why="")
-        hits[1].update(unc=HIT_TWO, file_kept=False, file_why=WHY_BIG)
-        base["files"] = [{"host": HOSTS[0], "share": "SYSVOL", "path": "scripts" + B + "reset.ps1", "unc": HIT_ONE,
-                          "size": str(len(content)), "sha256": digest(content), "rules": "PasswordInScript", "b64": b64(content)}]
-        base["file_counts"] = {"kept": 1, "too_big": 1}
+        # what the runner's job returns: the rows as metadata, the job's own id, and each hit told
+        # what became of its file. The engine's call takes the files before the ingest runs.
+        base["hits"][0].update(unc=HIT_ONE, file_kept=True, file_why="", file_id="f1")
+        base["hits"][1].update(unc=HIT_TWO, file_kept=False, file_why=WHY_ROOM, file_id="f2")
+        base["files"] = [{"id": "f1", "status": "kept", "host": HOSTS[0], "share": "SYSVOL", "path": "scripts" + B + "reset.ps1",
+                          "name": "reset.ps1", "size": len(content), "sha256": digest(content), "rules": "PasswordInScript"},
+                         {"id": "f2", "status": "no_room", "host": HOSTS[1], "share": "Users", "path": "admin" + B + "vault.kdbx",
+                          "name": "vault.kdbx", "size": None, "sha256": "", "rules": "KeePassFile", "why": WHY_ROOM}]
+        base["job_id"] = "job-7"
+        base["file_counts"] = {"kept": 1, "no_room": 1}
         base["file_rows"] = 2
         return base
 
     runner.run_snaffle = run_snaffle
-    c = client(settings, runner)
-    credential = _ready(c)
-    body = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "credential_id": credential,
-            "keep_files": True, "keep_max_files": 3, "user_names": ["svc_sql", "Administrator"]}
-    plan = c.post("/api/snaffle", json=body, headers=_h(c)).json()
-    command = plan["steps"][0]["command"]
-    assert plan["status"] == "pending_approval"
-    assert "-m <workspace>/dl -l 49152 --keep-count 3 --users <workspace>/users.txt --user-min-len 6" in command
-    made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
-    assert made["keep_files"] is True and made["keep_max_files"] == 3 and made["user_names"] == 2
-    assert made["user_names_from_directory"] is False
-    done = _run(c, **body)
-    assert done["status"] == "done", done["steps"][0].get("error")
-    asked = runner.snaffles[-1]
-    assert asked.keep_files and asked.keep_max_files == 3 and asked.user_names == ["svc_sql", "Administrator"]
-    first, second = done["steps"][0]["result"]["files"][:2]
-    assert first["file_kept"] is True and "file_loot_id" in first and first["file_why"] == ""
-    assert second["file_kept"] is False and "file_loot_id" not in second and second["file_why"] == WHY_BIG
-    result = done["steps"][0]["result"]
-    assert result["kept_files"] == 1 and result["file_counts"] == {"kept": 1, "too_big": 1}
-    # the depot holds five items from this plan: the text around a match for each of its four hits
-    # (two a host), and the file itself, once
-    stored = [i for i in c.harness.loot.items.values() if "snaffle" in i.tags and i.sources[-1].origin.endswith(done["id"])]
-    assert len(stored) == 5
-    (kept,) = [i for i in stored if "kept_file" in i.tags]
-    context = next(i for i in stored if i.id == first["loot_id"])
-    assert kept.id == first["file_loot_id"] and kept.kind.value == "file"
-    assert kept.label == HIT_ONE + " (the file itself)" and kept.found_on == [HOSTS[0]]
-    assert kept.meta == {"rule": "PasswordInScript", "size": str(len(content)), "sha256": digest(content), "encoding": "base64",
-                         "hit_loot_id": first["loot_id"]}
-    assert c.harness.loot.reveal([kept.id], "t")[0]["value"] == b64(content)
-    assert c.harness.loot.reveal([context.id], "t")[0]["value"] == '$pass = "Sn@ffled-Pass-99"'
-    # the file's bytes are nowhere but the depot
-    assert b64(content) not in _everywhere(c, done) and b64(content)[:10] not in json.dumps(done)
-    artifact = json.loads((c.harness.dir / "raw" / done["id"] / "snaffle.json").read_text(encoding="utf-8"))
-    assert artifact["kept_files"] == 1 and "b64" not in json.dumps(artifact) and "files" in artifact
-    # a plan that did not ask: no file item, and the hit rows carry nothing about files
-    plain = _run(c, hosts=HOSTS, username="jdoe", domain="corp.example", credential_id=credential)
-    rows = plain["steps"][0]["result"]["files"]
-    assert rows and all("file_kept" not in row and "file_loot_id" not in row for row in rows)
-    # what is refused when the plan is made
-    for bad in ({"keep_max_files": 0}, {"keep_max_files": 51}, {"user_names": ["bad" + chr(10) + "name"]}):
-        refused = c.post("/api/snaffle", json={"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
-                                               "credential_id": credential, "keep_files": True, **bad}, headers=_h(c))
-        assert refused.status_code == 422, bad
-    # both ways of naming the accounts at once, or the directory's when none was collected
-    both = c.post("/api/snaffle", json={**body, "user_names_from_directory": True}, headers=_h(c))
-    assert both.status_code == 422 and "not both" in both.json()["detail"]
-    no_directory = c.post("/api/snaffle", json={"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
-                                                "credential_id": credential, "user_names_from_directory": True}, headers=_h(c))
-    assert no_directory.status_code == 422 and "collected directory" in no_directory.json()["detail"]
-    # the assistant can ask the same way (the MCP session needs the client's own event loop)
-    with client(settings, runner) as c:                      # the same engagement on disk: the depot item is there
+    # HELD OPEN for the plan's life: the engine takes the kept file on a thread (a real await),
+    # and on a client that is not held open the plan would end "cancelled" with nothing else
+    # said (_run says why)
+    with client(settings, runner) as c:
+        credential = _ready(c)
+        body = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "credential_id": credential,
+                "keep_files": True, "keep_max_files": 3, "user_names": ["svc_sql", "Administrator"]}
+        plan = c.post("/api/snaffle", json=body, headers=_h(c)).json()
+        command = plan["steps"][0]["command"]
+        assert plan["status"] == "pending_approval"
+        assert "-m <hold> --keep-count 3 --users <workspace>/users.txt --user-min-len 6" in command and "-l " not in command
+        made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+        assert made["keep_files"] is True and made["keep_max_files"] == 3 and made["user_names"] == 2
+        assert made["user_names_from_directory"] is False
+        done = _run(c, **body)
+        assert done["status"] == "done", done["steps"][0].get("error")
+        asked = runner.snaffles[-1]
+        assert asked.keep_files and asked.keep_max_files == 3 and asked.user_names == ["svc_sql", "Administrator"]
+        result = done["steps"][0]["result"]
+        first, second = result["files"][:2]
+        # the engine took the kept file from the runner by the job's id and the file's, and let go
+        assert fetched == [("job-7", "f1"), ("released", "job-7")]
+        assert first["file_kept"] is True and first["file_loot_id"] and first["file_why"] == ""
+        assert second["file_kept"] is False and "file_loot_id" not in second and second["file_why"] == WHY_ROOM
+        assert result["kept_files"] == 1 and result["file_counts"] == {"kept": 1, "no_room": 1}
+        # the depot holds the text around a match for each hit, from this ingest, and no file item: the
+        # file itself was sealed by the engine's call, before, and is not this ingest's to file
+        stored = [i for i in c.harness.loot.items.values() if "snaffle" in i.tags and i.sources[-1].origin.endswith(done["id"])]
+        assert len(stored) == len(result["files"]) and not [i for i in stored if "kept_file" in i.tags]
+        artifact = json.loads((c.harness.dir / "raw" / done["id"] / "snaffle.json").read_text(encoding="utf-8"))
+        assert artifact["kept_files"] == 1 and artifact["files"][0]["file_loot_id"] == first["file_loot_id"]
+        # a plan that did not ask: no file row, and the hit rows carry nothing about files
+        plain = _run(c, hosts=HOSTS, username="jdoe", domain="corp.example", credential_id=credential)
+        rows = plain["steps"][0]["result"]["files"]
+        assert rows and all("file_kept" not in row and "file_loot_id" not in row for row in rows)
+        # what is refused when the plan is made
+        for bad in ({"keep_max_files": 0}, {"keep_max_files": 51}, {"user_names": ["bad" + chr(10) + "name"]}):
+            refused = c.post("/api/snaffle", json={"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                                   "credential_id": credential, "keep_files": True, **bad}, headers=_h(c))
+            assert refused.status_code == 422, bad
+        # both ways of naming the accounts at once, or the directory's when none was collected
+        both = c.post("/api/snaffle", json={**body, "user_names_from_directory": True}, headers=_h(c))
+        assert both.status_code == 422 and "not both" in both.json()["detail"]
+        no_directory = c.post("/api/snaffle", json={"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                                    "credential_id": credential, "user_names_from_directory": True}, headers=_h(c))
+        assert no_directory.status_code == 422 and "collected directory" in no_directory.json()["detail"]
+        # the assistant can ask the same way (the MCP session needs the client's own event loop)
+        # the assistant can ask the same way (the MCP session needs the client's own event loop)
         asked = call(c, mcp_session(c), "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
                                                     "credential_id": credential, "keep_files": True, "keep_max_files": 2,
                                                     "user_names": ["svc_sql"]})

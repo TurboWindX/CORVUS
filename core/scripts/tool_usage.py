@@ -44,7 +44,7 @@ CERTIPY_SUBCOMMANDS = ["find", "req", "auth", "account", "ca", "template", "forg
 REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "ticketer.py", "raiseChild.py",
             "findDelegation.py", "rbcd.py", "getST.py", "getTGT.py", "dacledit.py", "owneredit.py",
             "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py",
-            "Responder.py", "shareclass.py"]
+            "Responder.py", "shareclass.py", "pullfile.py"]
 # argparse renders an option as "-x" or "--long", in the usage line and in the option list.
 OPTION = re.compile(r"(?<![\w-])(--?[A-Za-z][\w-]*)(?![\w-])")
 # `nxc <proto> -L` prints each module as "[*] name   description" under category headings
@@ -127,7 +127,9 @@ def main() -> int:
                        ("Responder.py", ["/opt/responder-venv/bin/python", "/opt/responder/Responder.py", "--help"]),
                        # CORVUS's own share classifier, what the snaffle plan runs: argparse, impacket's
                        # python, the package's source where the runner stage keeps it
-                       ("shareclass.py", ["/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py", "--help"])):
+                       ("shareclass.py", ["/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py", "--help"]),
+                       # and CORVUS's own pull of named files off a share, what the pullfile plan runs
+                       ("pullfile.py", ["/opt/impacket/bin/python", "/app/src/turboharness/pullfile.py", "--help"])):
         # hashcat ends its --help with the status -1, like everything it does; the help is on the
         # standard output either way.
         code, text = run(argv)

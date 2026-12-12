@@ -26,7 +26,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .egress import classify_target_routes, route_problems
 from .engagements import resolve_engagement_dir
@@ -36,7 +36,7 @@ from .pivot_ssh import KeyscanRequest, keyscan_argv, parse_keyscan
 from .tools import (
     addcomputer, adaccount, certipy, certlogin, dnsrecords, esc5, gettgt, gpoabuse, cracker, dacl, dcsync, delegation, dpapi, fileread, gpp, kerberoast, ldap_enum, lsass, nmap,
     mssql, netexec, nxc_reads, tickets,
-    nopac, relay, remote_exec, resolver, responder, secretsdump, sharphound, shadowcred, snaffle, spider, spray,
+    nopac, pullfile, relay, remote_exec, resolver, responder, secretsdump, sharphound, shadowcred, snaffle, spider, spray,
     ticketer, trust_abuse,
     zerologon,
 )
@@ -216,6 +216,14 @@ _CHANGES = ("adwrite", "dacl", "delegation", "shadowcred")
 _CRACK_UNWATCHED_S = 300
 _CRACK_POLL_S = 3
 
+# A job's files (a kept file, a pulled one) are served from a hold of the job's own: see "a job's
+# files" in create_runner_app. One file is sent a mebibyte at a time, and a hold outlives its job
+# by this long at most when the core neither seals nor releases it.
+FILE_CHUNK = 1024 * 1024
+FILE_HOLD_S = 3600
+FILE_HOLD_DIR = Path(os.environ.get("TH_FILE_HOLD_DIR") or (Path(tempfile.gettempdir()) / "th-files"))
+_JOB_ID = re.compile(r"^[0-9a-f]{12}$")
+
 
 async def _every(seconds: float, poll) -> None:
     """Call `poll` every `seconds` until the task is cancelled."""
@@ -225,7 +233,7 @@ async def _every(seconds: float, poll) -> None:
 
 
 async def _supervise(job: dict, workdir: Path, steps, *, result_key: str, initial,
-                     procs: dict) -> None:
+                     procs: dict, ended=None) -> None:
     """Run one job's coroutine and make sure of how the job ends, whatever the coroutine does.
 
     The guarantees here are structural rather than per-tool, so no tool's own error handling can
@@ -235,7 +243,10 @@ async def _supervise(job: dict, workdir: Path, steps, *, result_key: str, initia
         wedged in "running" (the core would poll it forever);
       * a job that changed the directory and did not get to revert says so in its stderr even when
         the job failed. The core reads the stderr of a failed job; it does not read its result.
-    `steps(job, workdir)` is the tool's coroutine. `initial` is the job's empty result."""
+    `steps(job, workdir)` is the tool's coroutine. `initial` is the job's empty result.
+    `ended(job)`, when given, is told the job has ended, after its workspace is gone: the app
+    starts the clock on the job's hold of files there, or drops it at once if the job did not
+    end done. It is told whatever else happened here, and nothing it does may fail the job."""
     try:
         await steps(job, workdir)
         if job["status"] == "running":
@@ -256,16 +267,25 @@ async def _supervise(job: dict, workdir: Path, steps, *, result_key: str, initia
         procs.pop(job["id"], None)
         _shred(workdir)
         job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if ended is not None:
+            try:
+                ended(job)
+            except Exception:  # noqa: BLE001 -- a fault in the hold's bookkeeping is not the job's
+                pass
 
 
-def _expire(jobs: dict, seconds: int) -> None:
+def _expire(jobs: dict, seconds: int, held=()) -> None:
     """Forget finished jobs older than `seconds`. A job's result is often made of secrets (a domain's
     NT hashes, recovered passwords), and without this the runner would hold every job of the
     engagement in memory until it restarts. The core polls about once a second and reads a finished
-    job within moments of it ending. Running jobs are never touched."""
+    job within moments of it ending. Running jobs are never touched, and neither is a job whose
+    files are still in their hold: the core fetches them by the job's id, so the job is kept until
+    the hold goes (`held` holds those ids)."""
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=seconds)
     for job_id, job in list(jobs.items()):
         finished = job.get("finished")
+        if job_id in held:
+            continue
         if finished and job["status"] != "running" and datetime.fromisoformat(finished) < cutoff:
             del jobs[job_id]
 
@@ -350,6 +370,93 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     # one-shot `jobs`. Each record holds the live proc, its ephemeral loot dir, and an in-RAM capped
     # stdout buffer (never persisted, never returned raw — parsed to an outcome, then dropped).
     relays: dict[str, dict] = {}
+
+    # -- a job's files: the hold --------------------------------------------------------------------
+    # A job that keeps or pulls files writes them NOT into its workspace, which the supervisor
+    # shreds the moment the job ends, but into a hold of its own under FILE_HOLD_DIR. The core
+    # takes each file from GET /jobs/{job}/files/{file_id}, seals it into the depot, and says so
+    # (POST /jobs/{job}/files/release).
+    #
+    # WHAT A HOLD IS NOT. It is not a store. A file in it is on the runner's disk IN THE CLEAR
+    # from the moment the tool writes it until the core has sealed it: the same as a file in a
+    # job's workspace today, and its life is bounded the same way and by the same three events --
+    # the release, the hour past the job's end (FILE_HOLD_S), and the runner's start (every
+    # directory found there is an orphan then, the job table being empty). A job that does not end
+    # done loses its hold at once: a partial file is never loot.
+    #
+    # `holds` is the runner's own bookkeeping and is never serialized into a job's state: the
+    # directory, the files by their ids (path, size, digest), how many streams are reading from it,
+    # and its expiry timer.
+    holds: dict[str, dict] = {}
+
+    def hold_dir(job_id: str) -> Path:
+        """The job's hold, made on first use. A job that holds no file never has one."""
+        hold = holds.get(job_id)
+        if hold is not None:
+            return hold["dir"]
+        try:
+            FILE_HOLD_DIR.mkdir(parents=True, exist_ok=True)
+            directory = FILE_HOLD_DIR / job_id
+            directory.mkdir(mode=0o700)
+        except OSError as exc:
+            raise HTTPException(507, f"could not make the job's hold for its files: {exc}")
+        holds[job_id] = {"dir": directory, "files": {}, "reading": 0, "timer": None, "finished": None}
+        return directory
+
+    def hold_file(job_id: str, file_id: str, file: Path, size: int, sha256: str) -> None:
+        """Say the job holds a file: `file` on the runner's disk (under the hold), its size and its
+        SHA-256 as the tool wrote them down. Only what is held this way is ever served."""
+        hold = holds.get(job_id)
+        if hold is None:
+            raise HTTPException(507, "the job has no hold for its files")
+        hold["files"][file_id] = {"path": file, "size": size, "sha256": sha256}
+
+    def _shred_behind(directory: Path, reading) -> None:
+        """Zero and remove a hold in the background: for a file of gigabytes the zeroing takes
+        longer than any caller will wait. A stream still reading from it is never cut: the shred
+        starts when the last one has ended."""
+        async def when_quiet() -> None:
+            while reading():
+                await asyncio.sleep(0.25)
+            await asyncio.to_thread(_shred, directory)
+
+        task = asyncio.get_running_loop().create_task(when_quiet())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    def _release(job_id: str) -> int:
+        """Strike the job's hold off: no file of it is served again, and it is shredded behind
+        this. Returns how many files it held. Saying it of a job that holds nothing is nothing."""
+        hold = holds.pop(job_id, None)
+        if hold is None:
+            return 0
+        if hold["timer"] is not None:
+            hold["timer"].cancel()
+        _shred_behind(hold["dir"], lambda: hold["reading"])
+        return len(hold["files"])
+
+    def _job_ended(job: dict) -> None:
+        """The supervisor's word that a job has ended: a job that ended done keeps its hold for an
+        hour for the core to take its files; any other end loses it now."""
+        hold = holds.get(job["id"])
+        if hold is None:
+            return
+        if job["status"] == "done":
+            hold["finished"] = time.monotonic()
+            hold["timer"] = asyncio.get_running_loop().call_later(FILE_HOLD_S, _release, job["id"])
+        else:
+            _release(job["id"])
+
+    def _sweep_orphans() -> None:
+        """Every directory under FILE_HOLD_DIR that no job holds: at the runner's start that is
+        every one of them (the job table is empty), from a life that ended with files unreleased."""
+        if not FILE_HOLD_DIR.is_dir():
+            return
+        for directory in FILE_HOLD_DIR.iterdir():
+            if directory.is_dir() and directory.name not in holds:
+                _shred_behind(directory, lambda: 0)
+
+    app.router.on_startup.append(_sweep_orphans)
 
     def _egress_broke(lock: dict, after: dict) -> str | None:
         """After a run, has the locked adapter changed or the lock dropped? If so the run's
@@ -1331,8 +1438,10 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 # (RuleFile refuses a path for one), and read by the classifier from there
                 rules_dir = workdir / "rules"
                 snaffle.write_rules(rules_dir, req.rule_files)
+            hold = str(hold_dir(job["id"])) if req.keep_files else None   # the job's hold: outlives the workspace
             out = await _exec(job, snaffle.build_argv(req, out_dir=str(out_dir), base=str(base), users_file=users_file
-                                                      and str(users_file), rules_dir=str(rules_dir) if rules_dir else None),
+                                                      and str(users_file), rules_dir=str(rules_dir) if rules_dir else None,
+                                                      hold=hold),
                               workdir=workdir)
             if out is None:
                 return
@@ -1342,13 +1451,17 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             result.update(hits=found["hits"], records=found["records"], counts=found["counts"],
                           total=found["total"], eligible=found["eligible"], truncated=found["truncated"])
             if req.keep_files:
-                # The files a rule hit, as the classifier kept them under the job's workspace: read
-                # here, bounded again (the path under the workspace, the size, the digest), and
-                # returned inside this result as base64 for the depot. Each hit is told what became
-                # of its file. The files themselves die with the workspace.
+                # The files a rule hit, as the classifier streamed them into the job's hold: said
+                # here as metadata only (id, name, size, digest, where from), never a byte, and each
+                # one is entered in the hold's bookkeeping under its id, which is what the endpoint
+                # serves by. Each hit is told what became of its file. The hold is the core's to
+                # empty (release), and goes an hour after the job otherwise.
                 rows = snaffle.read_file_rows(out_dir)
-                files = snaffle.load_kept(base, rows, limit=snaffle.KEEP_BYTES, count=req.keep_max_files)
+                files = snaffle.held_files(Path(hold), rows, count=req.keep_max_files)
+                for kept in files:
+                    hold_file(job["id"], kept["id"], Path(hold) / kept.pop("kept"), kept["size"], kept["sha256"])
                 result.update(files=files, **snaffle.tie_files(found["hits"], rows))
+            result["job_id"] = job["id"]       # what the core fetches the files by, and releases by
             if req.file_list:
                 # what the walk saw, hit or not: names, sizes and times for the plan (bounded), and
                 # a count over every row. The listing file dies with the workspace.
@@ -1394,6 +1507,78 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             if secret:
                 text = text.replace(secret, snaffle.STARS)
         return text
+
+    async def run_pullfile(job: dict, workdir: Path, req: pullfile.PullRequest, lock: dict) -> None:
+        """Pull the named files off the hosts' shares into the job's HOLD, and say what became of
+        each in the result -- as metadata only (id, size, digest, where from), never a byte. The
+        script streams a file a chunk at a time, whole or not at all; a file it holds is entered
+        in the hold's bookkeeping here, which is what the endpoint serves by.
+
+        The script is run once a host (its login names one host), each run into a sub-hold of its
+        own under the job's hold: the script's ids start again at f1 on every host, so a second
+        host's files must never land where the first host's are. The ids on the result are carried
+        on over the hosts' (f1, f2, f3...), so each is unique, and the hold's bookkeeping knows
+        which file on the disk each one is. A host that could not be logged into, or reached, does not
+        fail the others: its files are rows that say why. The job fails when the tool died, or
+        when no host could be logged into at all. The hold is the core's to empty (release) and
+        goes an hour after the job otherwise; a job that does not end done loses it at once
+        (_job_ended). Nothing is written to the hosts."""
+        result = job["pullfile"]
+        try:
+            out_dir, hold = workdir / "out", hold_dir(job["id"])
+            rows: list[dict] = []
+            number, said, errors = 0, "", []
+            for index, host in enumerate(req.login.hosts):
+                # the script's login names the host it is run against, and its DNS name for a
+                # Kerberos ticket: the same request, for this one host
+                one = req.model_copy(update={"login": req.login.model_copy(update={"hosts": [host]})})
+                out_one, under = out_dir / ("h%d" % index), hold / ("h%d" % index)
+                under.mkdir(parents=True, exist_ok=True)      # the script writes into it, by its own ids
+                out = await _exec(job, pullfile.build_argv(req=one, out_dir=str(out_one), hold_dir=str(under)),
+                                  workdir=workdir)
+                if out is None:
+                    return
+                said = (out or "").strip().splitlines()[-1][:200] if (out or "").strip() else said
+                found = pullfile.read_manifest(out_one)
+                if found is None:
+                    # the tool died and said why in its error output; the URL carries the login
+                    job["stderr"] = _star(job.get("stderr", ""), _logins(req.login))
+                    job.update(status="failed", pullfile={}, stderr=job.get("stderr") or "the pull did not write its manifest")
+                    return
+                if found["error"]:
+                    errors.append(found["error"])
+                    # the host's files stay on the result, each with why nothing was read from it
+                    for target in req.files:
+                        share, _, path = target.partition("\\")
+                        rows.append({"id": "", "status": "unreadable", "host": host, "share": share, "path": path,
+                                     "name": path.rsplit("\\", 1)[-1], "unc": "", "listed": None, "size": None,
+                                     "sha256": "", "mime": "", "why": snaffle._clean(found["error"], 300)})
+                    continue
+                for row in found["files"]:
+                    # the script's ids start again at f1 on every host: on the result they carry on
+                    old, number = row["id"], number + 1
+                    row["id"] = "f%d" % number
+                    if row["status"] == pullfile.PULLED:
+                        hold_file(job["id"], row["id"], under / old, row["size"], row["sha256"])
+                    rows.append(row)
+            if errors and len(errors) == len(req.login.hosts):
+                job.update(status="failed", pullfile={}, stderr=_star(errors[0], _logins(req.login)))
+                return
+            pulled = [row for row in rows if row["status"] == pullfile.PULLED]
+            # every row stays on the result, taken or refused: a refusal is the tool's own answer
+            # (the file is not there, the disk cannot take it: with the numbers) and the plan reads it
+            result.update(files=rows, hosts=list(req.login.hosts), pulled=len(pulled),
+                          bytes=sum(row["size"] for row in pulled), refused=len(rows) - len(pulled),
+                          hosts_not_reached=len(errors), job_id=job["id"], stats=said)
+            if job["status"] != "cancelled":
+                job["status"] = "done"
+            after = await gate()
+            if job["status"] == "done" and (broke := _egress_broke(lock, after)):
+                job.update(status="failed", pullfile={}, stderr=broke + "Result discarded; run it again.")
+        except Exception as exc:
+            job.update(status="failed", stderr=job.get("stderr") or f"pullfile failed: {exc}")
+        finally:
+            procs.pop(job["id"], None)
 
     async def run_secretsdump(job: dict, workdir: Path, req: secretsdump.SecretsDumpRequest,
                               lock: dict) -> None:
@@ -2437,6 +2622,14 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                                     "snaffle with a Kerberos login needs the domain controller"))
         return targets
 
+    def _pullfile_targets(req: pullfile.PullRequest) -> list[str]:
+        """The hosts, and for a Kerberos login the domain controller too: the job asks the KDC."""
+        targets = [_address(host, "pullfile needs the hosts") for host in req.login.hosts]
+        if req.login.kerberos():
+            targets.append(_address(req.login.domain_controller,
+                                    "pullfile with a Kerberos login needs the domain controller"))
+        return targets
+
     def _secretsdump_targets(req: secretsdump.SecretsDumpRequest) -> list[str]:
         """The host, and for a Kerberos login the domain controller too: the job talks to the KDC."""
         targets = [_address(req.host, "secretsdump needs the host")]
@@ -2548,7 +2741,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         `ticket` is a Kerberos credential cache (base64) the job logs in with: it is written into
         the workspace before anything starts, so that the first tool already finds KRB5CCNAME.
         """
-        _expire(jobs, settings.job_retention_s)
+        _expire(jobs, settings.job_retention_s, set(holds))
         job_id = uuid.uuid4().hex[:12]
         try:
             workdir = _workspace(job_id, memory=memory)
@@ -2569,7 +2762,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         jobs[job_id] = job
 
         task = asyncio.get_running_loop().create_task(
-            _supervise(job, workdir, steps, result_key=result_key, initial=initial, procs=procs))
+            _supervise(job, workdir, steps, result_key=result_key, initial=initial, procs=procs, ended=_job_ended))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
         return {"id": job_id, "argv": job["argv"]}
@@ -2807,6 +3000,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                       initial={"hosts": request.hosts, "hits": [], "counts": {}, "total": 0, "eligible": 0,
                                "truncated": False, "stats": ""},
                       ticket=request.ccache_b64)     # a ticket login: into the workspace, as KRB5CCNAME names
+
+    @app.post("/pullfile")
+    async def create_pullfile(request: pullfile.PullRequest) -> dict:
+        # An authenticated read (auth_traverse), as snaffle: nothing is written to the hosts.
+        egress = await _gate(_pullfile_targets(request), request.action_class(), read=True)
+        return _start("pullfile", pullfile.render_command(request),
+                      lambda job, wd: run_pullfile(job, wd, request, egress),
+                      initial={"hosts": request.login.hosts, "files": [], "pulled": 0, "bytes": 0, "refused": 0, "stats": ""},
+                      ticket=request.login.ccache_b64)     # a ticket login: into the workspace, as KRB5CCNAME names
 
     @app.post("/secretsdump")
     async def create_secretsdump(request: secretsdump.SecretsDumpRequest) -> dict:
@@ -3071,6 +3273,52 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             raise HTTPException(404, "unknown job")
         job["polled"] = time.monotonic()  # when the core last asked: the crack job's watchdog reads it
         return job
+
+    @app.get("/jobs/{job_id}/files/{file_id}")
+    async def get_job_file(job_id: str, file_id: str):
+        """One file the job holds, as its bytes: a mebibyte at a time from the disk, never read
+        whole. Served for a job this runner ran that ended done, and for a file the job's tool
+        wrote into its hold, and for nothing else (404). The size and the digest the tool wrote
+        down for it ride the headers, for the core to check what it seals against."""
+        job = jobs.get(job_id)
+        hold = holds.get(job_id)
+        if job is None or hold is None or job["status"] != "done" or file_id not in hold["files"]:
+            raise HTTPException(404, "no such file for this job")
+        kept = hold["files"][file_id]
+        try:
+            size = kept["path"].stat().st_size
+        except OSError as exc:
+            raise HTTPException(404, "the file is not where the job put it") from exc
+        if size != kept["size"]:
+            raise HTTPException(404, "the file is not the size the job wrote down for it")
+        hold["reading"] += 1
+
+        def chunks():
+            try:
+                with open(kept["path"], "rb", buffering=0) as handle:
+                    while True:
+                        data = handle.read(FILE_CHUNK)
+                        if not data:
+                            return
+                        yield data
+            finally:
+                hold["reading"] -= 1          # a stream cut off anywhere lets the hold go
+
+        return StreamingResponse(chunks(), media_type="application/octet-stream", headers={
+            "Content-Length": str(size), "X-TH-Size": str(size), "X-TH-Sha256": kept["sha256"]})
+
+    @app.post("/jobs/{job_id}/files/release")
+    async def release_job_files(job_id: str) -> dict:
+        """The core has the job's files (or gives up on them): the hold is struck off at once and
+        shredded behind this answer. A job that holds nothing answers zero; a directory left under
+        FILE_HOLD_DIR in that job's name, from a runner's earlier life, is shredded too."""
+        if not _JOB_ID.match(job_id):
+            raise HTTPException(404, "no such job")
+        released = _release(job_id)
+        leftover = FILE_HOLD_DIR / job_id
+        if not released and leftover.is_dir():
+            _shred_behind(leftover, lambda: 0)
+        return {"released": released}
 
     @app.post("/jobs/{job_id}/cancel")
     async def cancel_job(job_id: str) -> dict:

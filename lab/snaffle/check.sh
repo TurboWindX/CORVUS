@@ -27,13 +27,14 @@
 # SYSVOL and a share that is not there. Run 4: a Kerberos login where there is no KDC (ganesha is
 # not one, nor is the Samba server). Run 5: the same tree over NFS, against the same golden file,
 # when NFSTARGET names the lab's NFS server (lab/snaffle/ganesha.sh); without it the check says so
-# and ends with exit 2. Run 6: the files a rule hit are kept (-m, -l 49152, --keep-count 20) and an
-# account's name is looked for (--users, --user-min-len 6): the golden file's 31 lines and one more
-# (KeepDomainUserNames), 17 files kept and the disk image over the limit, in a third file. Run 7: a
+# and ends with exit 2. Run 6: the files a rule hit are kept (-m, --keep-count 20; no size limit)
+# and an account's name is looked for (--users, --user-min-len 6): the golden file's 31 lines and
+# one more (KeepDomainUserNames), 18 files kept, the disk image among them, in a third file. Run 7: a
 # dry run (--dry-run: no file opened, 13 lines, each one of the golden file's but for the content
 # library's own) and a listing (--filelist: 44 rows, a fourth file), with --timeout on the command line.
 # Run 8: an operator's own rule files, laid over Snaffler's set (--add-rules: 27 lines) and replacing
-# it (--rules: 8 lines).
+# it (--rules: 8 lines). Run 9, when BIGTARGET names the lab's big-file server (samba.sh big):
+# the pull plan's own script pulls a file of 3 GiB over SMB and over NFS into a hold.
 TARGET="${TARGET:-127.0.0.1}"
 PASSWORD="${PASSWORD:-P@ss-w0rd-7}"
 SECRET="$(/opt/impacket/bin/python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PASSWORD")"
@@ -173,15 +174,18 @@ else
 fi
 
 echo "== 6. keeping the files a rule hit (Snaffler's -m), and an account name looked for (its -u)"
-# The command line the harness builds when a plan asks to keep files (tools/snaffle.py: -m, -l
-# 49152, --keep-count) and names an account (--users, --user-min-len 6). The hit lines are the
-# golden file's plus one: the lab's reset.ps1 names CORVUS\svc_web, and svc_web is the account
-# looked for (adm is too short). The kept-files file has a row per file a rule hit: 17 kept, all
-# but the disk image, which is over 48 KiB and says so. Each kept file is what the server holds:
-# the row's digest is checked against the digest of the same file read again over SMB.
+# The command line the harness builds when a plan asks to keep files (tools/snaffle.py: -m and
+# --keep-count, and no -l: a kept file has no size limit) and names an account (--users,
+# --user-min-len 6). The hit lines are the golden file's plus one: the lab's reset.ps1 names
+# CORP\svc_web, and svc_web is the account looked for (adm is too short). The kept-files file has
+# a row per file a rule hit: 18 kept, the disk image among them (10 MB and one byte: over
+# Snaffler's own -l, kept here). Each kept file is what the server holds: the row's digest is
+# checked against the digest of the same file read again over SMB, streamed and hashed as it comes.
+# (Until 2026-12-12 a kept file was capped at 48 KiB and the disk image was a TOO BIG row: a kept
+# file rode home inside the job's result then. It goes into the job's hold now, any size.)
 mkdir -p /ws/keep/k
 printf 'svc_web\nadm\n' > /ws/users.txt
-timeout 300 $OURS $FLAGS -b /ws/dl -o /ws/keep --shares "$LIST" -m /ws/keep/k -l 49152 --keep-count 20 \
+timeout 300 $OURS $FLAGS -b /ws/dl -o /ws/keep --shares "$LIST" -m /ws/keep/k --keep-count 20 \
   --users /ws/users.txt --user-min-len 6 "$URL" "$TARGET"; echo "exit $?"
 keep=0
 echo "-- the one hit line that is not the golden file's (the account-name rule), and then the rest against it:"
@@ -191,29 +195,36 @@ python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/keep/the-re
 [ "$(grep -c "KeepDomainUserNames" /ws/keep/Snaffler_2*[0-9].tsv)" = "1" ] || { echo "   one hit line was expected from the account name"; keep=1; }
 echo "-- the kept-files file: what became of each file a rule hit"
 sed 's/\t/<TAB>/g' /ws/keep/Snaffler_files_*.tsv | cut -c1-170
-[ "$(grep -c "^KEPT" /ws/keep/Snaffler_files_*.tsv)" = "17" ] || { echo "   17 files were expected to be kept"; keep=1; }
-[ "$(grep -c "^TOO BIG" /ws/keep/Snaffler_files_*.tsv)" = "1" ] || { echo "   one file was expected to be over the limit"; keep=1; }
-# (the file's lines end the Windows way, CRLF, as Snaffler's own files do; and dash does not
-# expand a pattern in a redirection, so the file goes through cat)
-cat /ws/keep/Snaffler_files_*.tsv | tr -d '\r' | awk -F'\t' '$1 == "TOO BIG" && $2 ~ /big\.vmdk$/ && $3 == "10485761" && $4 == "49152" && $5 == "KeepVMDisksByExtension" && $8 == "over the size limit: 10.0MiB, the limit is 48.0KiB" { found = 1 } END { exit !found }' \
-  || { echo "   the row over the limit was expected to be the disk image's, with its size and the limit"; keep=1; }
-[ "$(find /ws/keep/k -type f | wc -l)" = "17" ] || { echo "   17 files were expected under the keeping directory"; keep=1; }
+[ "$(grep -c "^KEPT" /ws/keep/Snaffler_files_*.tsv)" = "18" ] || { echo "   18 files were expected to be kept"; keep=1; }
+[ "$(cat /ws/keep/Snaffler_files_*.tsv | wc -l | tr -d ' ')" = "18" ] || { echo "   18 rows were expected, and every one kept"; keep=1; }
+[ "$(find /ws/keep/k -type f | wc -l)" = "18" ] || { echo "   18 files were expected under the keeping directory"; keep=1; }
+[ "$(find /ws/keep/k -type f -name '*.part' | wc -l)" = "0" ] || { echo "   nothing was expected left beside a kept file"; keep=1; }
+[ "$(stat -c %s /ws/keep/k/$TARGET/public/big.vmdk)" = "10485761" ] || { echo "   the disk image was expected kept whole"; keep=1; }
 # a kept file is the server's own: the row's digest, against the digest of the same file read
-# again over SMB (impacket, the classifier's own session; the password as the URL carries it)
-ROW="$(grep "scripts/web.config" /ws/keep/Snaffler_files_*.tsv)"
-KEPT="$(printf '%s' "$ROW" | cut -f6 | tr -d '\r')"
-DIGEST="$(printf '%s' "$ROW" | cut -f7 | tr -d '\r')"
-AGAIN="$(/opt/impacket/bin/python -c 'import hashlib, sys
+# again over SMB (impacket, the classifier's own session; the password as the URL carries it),
+# streamed and hashed as it comes so that a file of any size can be checked so
+again() {
+/opt/impacket/bin/python -c 'import hashlib, sys
 from urllib.parse import unquote
 from impacket.smbconnection import SMBConnection
 login = unquote(sys.argv[2])
 conn = SMBConnection(sys.argv[1], sys.argv[1], sess_port=445, timeout=30)
 conn.login("jdoe", login, "")
-held = bytearray()
-conn.getFile("scripts", "web.config", held.extend, shareAccessMode=7)
-print(hashlib.sha256(held).hexdigest())' "$TARGET" "$SECRET")"
+digest = hashlib.sha256()
+conn.getFile(sys.argv[3], sys.argv[4], digest.update, shareAccessMode=7)
+print(digest.hexdigest())' "$TARGET" "$SECRET" "$1" "$2"
+}
+ROW="$(cat /ws/keep/Snaffler_files_*.tsv | tr -d '\r' | grep 'scripts.web.config')"
+KEPT="$(printf '%s' "$ROW" | cut -f6)"
+DIGEST="$(printf '%s' "$ROW" | cut -f7)"
+AGAIN="$(again scripts web.config)"
 echo "-- the kept web.config: kept under $KEPT; the row's digest $DIGEST; read again over SMB: $AGAIN"
 [ "$DIGEST" = "$AGAIN" ] || { echo "   the kept file's digest was expected to be the server's own"; keep=1; }
+ROW="$(cat /ws/keep/Snaffler_files_*.tsv | tr -d '\r' | grep 'public.big.vmdk')"
+DIGEST="$(printf '%s' "$ROW" | cut -f7)"
+AGAIN="$(again public big.vmdk)"
+echo "-- the kept disk image (10485761 bytes): the row's digest $DIGEST; read again over SMB: $AGAIN"
+[ "$DIGEST" = "$AGAIN" ] && [ -n "$DIGEST" ] || { echo "   the kept disk image's digest was expected to be the server's own"; keep=1; }
 echo "exit $keep"
 
 echo "== 7. a dry run and a listing (--dry-run, --filelist, --timeout): no file is opened"
@@ -351,20 +362,120 @@ python /ws/rules-add/expected.py add /ws/r-add/Snaffler_2*[0-9].tsv || { echo " 
 python /ws/rules-add/expected.py replace /ws/r-only/Snaffler_2*[0-9].tsv || { echo "   replacing: only the shares' own lines and the readme's were expected"; rules=1; }
 echo "exit $rules"
 
+if [ -n "${BIGTARGET:-}" ]; then
+echo "== 9. pulling a file of 3 GiB off a share into a hold (the pull plan's own script: a file of any size)"
+# What the pull plan's job runs (turboharness/pullfile.py): each file stated first, streamed into
+# the hold a chunk at a time, hashed as it goes, and named in a manifest. The server (samba.sh
+# big, in a container of its own) has one share with a 3 GiB file of zeros, a small file and a
+# folder. What is checked: the manifest's digest against the digest of 3 GiB of zeros; the file
+# on the disk, 3 GiB to the byte; the script's peak memory while it pulled (measured ~100 MiB over
+# SMB with cyclic collection every 16 chunks, ~30 MiB over NFS; bounded and independent of file
+# size); and the two refusals that come before a byte is
+# read, each with its numbers: a file over the engagement's budget (--budget), a file the disk
+# cannot take with its reserve (--reserve).
+pull=0
+BIG="$BIGTARGET"
+BIGFILE="db-backup-3gb.bak"
+mkdir -p /ws/pull
+cat > /ws/pull/run.py <<'PY'
+import resource
+import runpy
+import sys
+import time
+
+script, argv = sys.argv[1], sys.argv[2:]
+sys.argv = [script] + argv
+started, code = time.time(), 0
+try:
+    runpy.run_path(script, run_name="__main__")
+except SystemExit as exc:
+    code = exc.code or 0
+print("PEAK_KB %d SECONDS %d" % (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, time.time() - started))
+sys.exit(code)
+PY
+PULL="/opt/impacket/bin/python /ws/pull/run.py /app/src/turboharness/pullfile.py"
+ZEROS="$(head -c 3221225472 /dev/zero | sha256sum | cut -d' ' -f1)"
+echo "-- the server's file is zeros by construction: the digest of 3 GiB of zeros is $ZEROS"
+manifest() {   # $1: the directory; prints id status size sha256 why, a row a line
+python - "$1" "$ZEROS" <<'PY'
+import json, pathlib, sys
+found = sorted(pathlib.Path(sys.argv[1]).glob("pull_*.json"))[-1]
+for row in json.loads(found.read_text(encoding="utf-8"))["files"]:
+    # the digest is ZEROS when it is the digest of 3 GiB of zeros, twelve characters of its own otherwise,
+    # and - for a file that was never read
+    print(row["id"], row["status"], row["size"], "ZEROS" if row["sha256"] == sys.argv[2] else row["sha256"][:12] or "-", row["why"][:150])
+PY
+}
+for proto in smb nfs; do
+  if [ "$proto" = "smb" ]; then
+    U="smb2+ntlm-password://jdoe:${SECRET}@${BIG}"; T="backup"
+  else
+    U="nfs://${BIG}/?privport=1&uid=0&gid=0"; T="/srv/byname/backup"
+  fi
+  echo "-- over $proto, with the engagement's budget at 20 GiB (a fresh engagement's whole quota):"
+  $PULL --out /ws/pull/$proto-out --hold /ws/pull/$proto --timeout 60 --budget 21474836480 "$U" -- \
+     "$T\\$BIGFILE" "$T\\notes.txt" "$T\\old\\yesterday.txt" "$T\\not-there.bak" > /ws/pull/$proto.log 2>&1
+  echo "exit $? | $(grep -v '^PEAK_KB' /ws/pull/$proto.log | tr '\n' ' ')"
+  grep "^PEAK_KB" /ws/pull/$proto.log | sed "s/^/   on $proto: /"
+  manifest /ws/pull/$proto-out
+  [ "$(manifest /ws/pull/$proto-out | cut -d' ' -f2 | tr '\n' ' ')" = "pulled pulled pulled missing " ] \
+    || { echo "   the three files were expected pulled and the fourth missing, over $proto"; pull=1; }
+  # the big file to the byte, with the digest of the server's zeros; the small files with a size and a digest
+  manifest /ws/pull/$proto-out | grep -q "^f1 pulled 3221225472 ZEROS " \
+    || { echo "   the big file was expected pulled, 3221225472 bytes, with the digest of the server's zeros, over $proto"; pull=1; }
+  manifest /ws/pull/$proto-out | grep -E "^f[23] pulled [1-9][0-9]* [0-9a-f]{12} " >/dev/null \
+    || { echo "   the two small files were expected pulled, each with its size and its own digest, over $proto"; pull=1; }
+  cmp /ws/pull/$proto/f2 /ws/pull/$proto/f3 >/dev/null 2>&1 && { echo "   the two small files were expected to differ, over $proto"; pull=1; }
+  [ "$(stat -c %s /ws/pull/$proto/f1)" = "3221225472" ] || { echo "   the file in the hold was expected to be 3 GiB to the byte, over $proto"; pull=1; }
+  cmp /ws/pull/$proto/f1 /dev/zero 2>&1 | head -1 | grep -q "EOF on" || { echo "   the file in the hold was expected to be the server's zeros, over $proto"; pull=1; }
+  if [ "$proto" = "smb" ]; then
+    MAX_KB=153600; MAX_LABEL="150 MiB"
+  else
+    MAX_KB=65536; MAX_LABEL="64 MiB"
+  fi
+  grep "^PEAK_KB" /ws/pull/$proto.log | awk -v max="$MAX_KB" '$2 >= max { bad = 1 } END { exit bad }' \
+    || { echo "   the script's peak memory was expected under $MAX_LABEL while pulling 3 GiB, over $proto"; pull=1; }
+  ls -la /ws/pull/$proto | sed "s/^/   /" | cut -c1-110
+done
+echo "-- a file over the engagement's budget (--budget 1 GiB): never read, said with the numbers"
+START="$(date +%s)"
+$PULL --out /ws/pull/budget-out --hold /ws/pull/budget --timeout 60 --budget 1073741824 "smb2+ntlm-password://jdoe:${SECRET}@${BIG}" -- \
+   "backup\\notes.txt" "backup\\$BIGFILE" > /ws/pull/budget.log 2>&1
+echo "exit $? | $(grep -v '^PEAK_KB' /ws/pull/budget.log | tr '\n' ' ') | took $(( $(date +%s) - START )) s"
+manifest /ws/pull/budget-out
+[ "$(manifest /ws/pull/budget-out | cut -d' ' -f2 | tr '\n' ' ')" = "pulled no_room " ] || { echo "   the small file was expected pulled and the big one no_room"; pull=1; }
+manifest /ws/pull/budget-out | grep -Eq "^f2 no_room None - the engagement's file quota leaves 1\.0GiB for this run, the files before it took [0-9.]+[KMGT]?i?B, and the file is 3\.0GiB" \
+  || { echo "   the refusal was expected to say what the quota leaves, what came before, and the file's size"; pull=1; }
+[ -e /ws/pull/budget/f2 ] && { echo "   nothing of the big file was expected in the hold"; pull=1; }
+[ "$(( $(date +%s) - START ))" -lt 15 ] || { echo "   the refused file was expected never to be read: this took seconds, not the pull's time"; pull=1; }
+echo "-- a file the disk cannot take with its reserve (--reserve 1 TiB): never read, said with the numbers"
+$PULL --out /ws/pull/disk-out --hold /ws/pull/disk --timeout 60 --reserve 1099511627776 "smb2+ntlm-password://jdoe:${SECRET}@${BIG}" -- \
+   "backup\\$BIGFILE" > /ws/pull/disk.log 2>&1
+echo "exit $? | $(grep -v '^PEAK_KB' /ws/pull/disk.log | tr '\n' ' ')"
+manifest /ws/pull/disk-out
+manifest /ws/pull/disk-out | grep -Eq "^f1 no_room None - the disk has [0-9.]+[KMGT]?i?B free and keeps 1\.0TiB in reserve, and the file is 3\.0GiB" \
+  || { echo "   the refusal was expected to say what is free, what is kept in reserve, and the file's size"; pull=1; }
+else
+  echo "   NOT SHOWN in this run: BIGTARGET was not given (lab/snaffle/samba.sh big, in a container of its own)"
+fi
+echo "exit $pull"
+
+[ -n "${BIGTARGET:-}" ] || pull=0
 echo "== through the runner's own job (lab/snaffle/plan.py)"
-cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD" "${NFSTARGET:-}"
+cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD" "${NFSTARGET:-}" "${BIGTARGET:-}"
 plan=$?
 echo "plan exit $plan"
 # exit 0: every case shown and every line right. 1: a line differs, is missing or is extra, or a
 # job did not end as it should. 2: all of that is right, but a case could not be shown (the Samba
 # share list would not wake; the NFS server was not given).
 # (and say which one: a bare exit 1 sent one run looking through 400 lines for nothing)
-for flag in first code one kerb over keep dry rules plan; do
+for flag in first code one kerb over keep dry rules pull plan; do
     eval "value=\$$flag"
     [ "$value" = 0 ] || echo "== exit 1: the case that failed is $flag (its value: $value)"
 done
-[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$dry" = 0 ] && [ "$rules" = 0 ] && [ "$plan" = 0 ] || exit 1
+[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$keep" = 0 ] && [ "$dry" = 0 ] && [ "$rules" = 0 ] && [ "$pull" = 0 ] && [ "$plan" = 0 ] || exit 1
 [ "$unshown" = 0 ] || { echo "== exit 2: right, but the listing case is NOT SHOWN in this run (run it again)"; exit 2; }
 [ -n "${NFSTARGET:-}" ] || { echo "== exit 2: right, but NFS is NOT SHOWN in this run (give NFSTARGET)"; exit 2; }
+[ -n "${BIGTARGET:-}" ] || { echo "== exit 2: right, but the pull of a 3 GiB file is NOT SHOWN in this run (give BIGTARGET)"; exit 2; }
 echo "== exit 0: every case shown"
 exit 0

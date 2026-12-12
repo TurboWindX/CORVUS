@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import ipaddress
 import json
@@ -52,6 +53,24 @@ def nmap_xml(hosts: list[dict]) -> str:
     return "".join(out)
 
 
+class _Held:
+    """A file the fake runner holds, as the engine takes one: its size and digest, and its bytes
+    as chunks (the runner client's RunnerFile is the real thing)."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data, self.size, self.sha256 = data, len(data), hashlib.sha256(data).hexdigest()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    @property
+    def chunks(self):
+        return iter([self.data])
+
+
 class FakeRunner:
     """Stands in for the runner container; answers like a small lab network."""
 
@@ -62,6 +81,8 @@ class FakeRunner:
     }
 
     def __init__(self) -> None:
+        self.pulls: list = []          # pullfile: the requests it was asked
+        self.pulled: dict = {}         # (job id, file id) -> the bytes a fake pull took
         self.requests: list[NmapRequest] = []
         self.collections: list = []
         self.enums: list = []
@@ -509,6 +530,32 @@ class FakeRunner:
         return {"hosts": list(request.hosts), "hits": hits, "records": records,
                 "counts": {"Red": len(request.hosts), "Black": len(request.hosts)}, "total": len(hits),
                 "eligible": len(hits), "truncated": False, "stats": "Total files downloaded: 1 Totaling 1 KB"}
+
+    # -- pullfile: the fake answers like a job that pulled every file asked for (a small content of
+    # its own for each), and serves each one as the runner does: by the job's id and the file's
+    async def run_pullfile(self, request) -> dict:
+        self.pulls.append(request)
+        rows = []
+        for host in request.login.hosts:
+            for target in request.files:
+                share, _, path = target.partition("\\")
+                data = f"pulled off {host}: {target}".encode()
+                fid = f"f{len(rows) + 1}"                  # unique over the hosts, as the runner's job numbers them
+                self.pulled[("fake-job-7", fid)] = data
+                rows.append({"id": fid, "status": "pulled", "host": host, "share": share, "path": path,
+                             "name": path.rsplit("\\", 1)[-1], "size": len(data),
+                             "sha256": hashlib.sha256(data).hexdigest(), "listed": len(data)})
+        return {"hosts": list(request.login.hosts), "files": rows, "job_id": "fake-job-7",
+                "pulled": len(rows), "bytes": sum(row["size"] for row in rows), "refused": 0, "stats": "Pulled"}
+
+    async def job_file(self, job_id: str, file_id: str):
+        data = self.pulled.get((job_id, file_id))
+        if data is None:
+            raise RuntimeError(f"runner has no file {file_id} for job {job_id}")
+        return _Held(data)
+
+    async def release_files(self, job_id: str) -> int:
+        return sum(1 for job, _ in self.pulled if job == job_id)
 
     async def run_fileread(self, request) -> dict:
         self.filereads.append(request)

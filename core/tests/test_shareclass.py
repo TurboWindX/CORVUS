@@ -99,6 +99,17 @@ class FakeHost:
         data = self.files[share + "\\" + path]
         return data if len(data) <= limit else None
 
+    def stream(self, share: str, path: str, sink) -> int:
+        """A file handed to `sink` a chunk at a time, as impacket's getFile and the NFS client's
+        stream do for a kept file: a read, counted as one, and never held whole."""
+        self.read_calls.append((share, path))
+        if share + "\\" + path in self.locked:
+            raise OSError("STATUS_SHARING_VIOLATION")
+        data = self.files[share + "\\" + path]
+        for at in range(0, len(data), 4096):
+            sink(data[at:at + 4096])
+        return len(data)
+
 
 def run(host: FakeHost, rules: sc.RuleSet | None = None, **options) -> tuple[list[str], list[str], sc.Stats]:
     out: queue.Queue = queue.Queue()
@@ -1471,19 +1482,24 @@ def files_of(items: list) -> list:
 def test_a_file_a_rule_hit_is_kept_under_the_directory_with_a_row_saying_so(tmp_path):
     host, smb = lab_tree()
     keep = tmp_path / "kept"
-    items = run_all(host, keep_dir=keep, keep_limit=10 * 1024 ** 2)
+    items = run_all(host, keep_dir=keep)
     rows = files_of(items)
     hit_files = {h.split("\t")[8] for kind, h in items if kind == "hit" and h.split("\t")[1] == "[File]"}
-    # one row per file that a rule hit, each once; the first column says what became of it. Every
-    # one is kept at Snaffler's own limit but the disk image, which is one byte over it
-    assert [row[0] for row in rows].count("KEPT") == 16 and [row[0] for row in rows].count("TOO BIG") == 1
-    assert [row[1] for row in rows if row[0] == "TOO BIG"] == [unc("public" + BS + "big.vmdk")]
+    # one row per file that a rule hit, each once, and every one kept: with no -l there is no size
+    # limit, and the disk image (10 MB and one byte, once over Snaffler's own limit) is kept too
+    assert [row[0] for row in rows].count("KEPT") == 17 and {row[0] for row in rows} == {"KEPT"}
     assert {row[1] for row in rows} == hit_files and len(hit_files) == 17
     web = [row for row in rows if row[1].endswith("scripts" + BS + "web.config")][0]
-    assert web == ["KEPT", unc("scripts" + BS + "web.config"), "63", str(10 * 1024 ** 2), "KeepDbConnStringPw",
+    assert web == ["KEPT", unc("scripts" + BS + "web.config"), "63", "0", "KeepDbConnStringPw",
                    HOST + "/scripts/web.config", sha(smb.files["scripts" + BS + "web.config"]), ""]
     # the file is there, under the host, the share and its path, and it is the file that was hit
     assert (keep / web[5]).read_bytes() == smb.files["scripts" + BS + "web.config"]
+    # the disk image: 10485761 as the host lists it (over Snaffler's -l by one byte), and what the
+    # stand-in holds for it, kept like any other file
+    big = [row for row in rows if row[1].endswith("big.vmdk")][0]
+    held = smb.files["public" + BS + "big.vmdk"]
+    assert big[2] == "10485761" and (keep / big[5]).read_bytes() == held and big[6] == sha(held)
+    assert not list(keep.rglob("*.part"))                 # nothing left beside a kept file's place
     stored = [row for row in rows if "#_as_#" in row[1]]
     assert len(stored) == 1 and stored[0][5] == HOST + "/SCCMContentLib$/FileLib/ABCD/" + SCCM_HASH
     assert stored[0][4] == "KeepCmdCredentials;KeepPassOrKeyInCode"      # a file with two hit lines: kept once, both named
@@ -1518,19 +1534,90 @@ def test_a_file_a_rule_hit_is_kept_under_the_directory_with_a_row_saying_so(tmp_
     # walk goes on (a file that cannot even be open is no hit at all, as over SMB, so no row)
     locked = FakeHost(["s"], {"s": [sc.Entry("vault.kdbx", False, 10), sc.Entry("a.kdbx", False, 3)]},
                       {"s" + BS + "vault.kdbx": b"k" * 10, "s" + BS + "a.kdbx": b"k" * 3})
-    read = locked.read
-    locked.read = lambda share, path, limit: (_ for _ in ()).throw(OSError("STATUS_SHARING_VIOLATION")) \
-        if path == "vault.kdbx" else read(share, path, limit)
+    stream = locked.stream
+    locked.stream = lambda share, path, sink: (_ for _ in ()).throw(OSError("STATUS_SHARING_VIOLATION")) \
+        if path == "vault.kdbx" else stream(share, path, sink)
     items = run_all(locked, keep_dir=tmp_path / "l")
     rows = files_of(items)
     assert sorted((row[0], row[1]) for row in rows) == [
         ("KEPT", unc("s" + BS + "a.kdbx")), ("UNREADABLE", unc("s" + BS + "vault.kdbx"))]
     assert [row[7] for row in rows if row[0] == "UNREADABLE"] == ["STATUS_SHARING_VIOLATION"]
+    assert not list((tmp_path / "l").rglob("*.part"))
     # its hit line is still written, as it was
     assert tripped([h for kind, h in items if kind == "hit"])[0][2:] == ("[File]", unc("s" + BS + "vault.kdbx"))
     # without a directory to keep in: no row at all, and the walk is what it was
     assert files_of(run_all(lab_tree()[0])) == [] and sc.Options().keep_dir is None
-    assert sc.Options().keep_limit == sc.KEEP_LIMIT == 10 * 1024 ** 2 and sc.Options().keep_count == 20
+    assert sc.Options().keep_limit == sc.KEEP_LIMIT == 0 and sc.Options().keep_count == 20
+    assert sc.Options().disk_reserve == sc.DISK_RESERVE == 2 * 1024 ** 3
+
+
+def test_a_kept_file_is_stated_first_and_the_disk_asked_and_a_broken_keep_leaves_nothing(tmp_path):
+    import errno
+    import shutil
+
+    host, smb = lab_tree()
+    # the disk cannot take a file with the reserve left: said with the numbers, and not a byte read.
+    # (a reserve no disk here has: ten terabytes kept back)
+    reserve = 10 * 1024 ** 4
+    items = run_all(host, keep_dir=tmp_path / "noroom", disk_reserve=reserve)
+    rows = files_of(items)
+    free = shutil.disk_usage(str(tmp_path)).free
+    assert len(rows) == 17 and {row[0] for row in rows} == {"NO ROOM"}
+    assert rows[0][7] == "the disk has %s free and keeps %s in reserve, and the file is %s" % (
+        sc.human(free), sc.human(reserve), sc.human(int(rows[0][2])))
+    assert free - reserve < int(rows[0][2])                     # so the refusal is the disk's own answer
+    assert not [p for p in (tmp_path / "noroom").rglob("*") if p.is_file()] and not [p for p in (tmp_path / "noroom").rglob("*.part")]
+    # the reserve itself turns it: with none kept back, the same disk takes the same files
+    assert {row[0] for row in files_of(run_all(lab_tree()[0], keep_dir=tmp_path / "room", disk_reserve=0))} == {"KEPT"}
+
+    class Breaking(FakeHost):
+        """The host's read breaks after two bytes of the file have been handed over."""
+        def stream(self, share, path, sink):
+            self.read_calls.append((share, path))
+            sink(b"k" * 2)
+            raise OSError(errno.EIO, "Connection reset by peer")
+
+    broke = Breaking(["s"], {"s": [sc.Entry("vault.kdbx", False, 5)]}, {"s" + BS + "vault.kdbx": b"k" * 5})
+    rows = files_of(run_all(broke, keep_dir=tmp_path / "broke"))
+    assert rows == [["UNREADABLE", unc("s" + BS + "vault.kdbx"), "5", "0", "KeepPassMgrsByExtension", "", "",
+                     "[Errno 5] Connection reset by peer after 2.0B"]]
+    made = [p for p in (tmp_path / "broke").rglob("*") if p.is_file()]
+    assert made == [] and (tmp_path / "broke" / HOST / "s").is_dir()    # the directories, and not a file in them
+
+
+def test_a_disk_that_fills_while_a_file_is_kept_leaves_nothing_and_says_after_how_much(tmp_path, monkeypatch):
+    import errno
+
+    # the disk's refusal is the write's: the classifier opens its partial file through tempfile, and
+    # the handle here takes the first chunk (4096 bytes, as the stand-in hands them) and then has no
+    # room for the second
+    real = sc.tempfile.NamedTemporaryFile
+
+    class Full:
+        def __init__(self, inner) -> None:
+            self.inner = inner
+
+        def write(self, data):
+            if self.inner.tell() + len(data) > 5000:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return self.inner.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.inner.__exit__(*exc)
+
+    monkeypatch.setattr(sc.tempfile, "NamedTemporaryFile", lambda *args, **kwargs: Full(real(*args, **kwargs)))
+    body = b"k" * 8192
+    host = FakeHost(["s"], {"s": [sc.Entry("vault.kdbx", False, len(body))]}, {"s" + BS + "vault.kdbx": body})
+    rows = files_of(run_all(host, keep_dir=tmp_path / "full"))
+    assert rows == [["NOT WRITTEN", unc("s" + BS + "vault.kdbx"), "8192", "0", "KeepPassMgrsByExtension", "", "",
+                     "the disk filled after 4.0KiB"]]
+    assert not [p for p in (tmp_path / "full").rglob("*") if p.is_file()] and not list((tmp_path / "full").rglob("*.part"))
 
 
 def test_account_names_are_looked_for_in_the_text_of_the_files_that_are_read():
@@ -1988,3 +2075,42 @@ def test_the_operators_rules_run_in_the_walk_as_snafflers_do():
     assert (parsed.add_rules, parsed.rules) == ("/ws/rules", "")
     parsed = sc.build_parser().parse_args(["--rules", "/ws/rules", "smb2+ntlm-password://a:b@h", "10.0.0.9"])
     assert (parsed.add_rules, parsed.rules) == ("", "/ws/rules")
+
+
+def test_a_kept_file_is_handed_over_a_chunk_at_a_time_over_smb_and_never_held():
+    import types
+
+    given = {"pieces": [], "modes": []}
+
+    class Conn:
+        def login(self, *args, **kwargs):
+            pass          # the stand-in is logged in already
+        def getFile(self, share, path, callback, shareAccessMode=0, **_):
+            given["modes"].append((share, path, shareAccessMode))
+            for piece in (b"a" * 4096, b"b" * 40, b""):
+                given["pieces"].append(len(piece))
+                callback(piece)
+
+    stub = types.ModuleType("impacket.smbconnection")
+    stub.SMBConnection = lambda *args, **kwargs: Conn()
+    import sys
+    monkey = pytest.MonkeyPatch()
+    monkey.setitem(sys.modules, "impacket.smbconnection", stub)
+    try:
+        session = sc.ImpacketHost("10.0.0.5", sc.parse_url("smb2+ntlm-password://CORP" + BS + "u:p@10.0.0.5"))
+        session.connect()
+        handed, most = [], 0
+
+        def sink(data):
+            nonlocal most
+            handed.append(data)
+            most = max(most, sum(len(piece) for piece in handed))
+
+        assert session.stream("s", "dir" + BS + "big.vmdk", sink) == 4136
+    finally:
+        monkey.undo()
+    assert b"".join(handed) == b"a" * 4096 + b"b" * 40 and most == 4136      # what the host hands is what the sink gets
+    assert given["modes"] == [("s", "dir" + BS + "big.vmdk", 7)]           # read, write and delete shared
+    # it is the same read the NFS client's own stream is (nfsv3.Host.stream), to the walk: the pull
+    # script and the keeping both call `session.stream` and know no protocol
+    assert hasattr(sc.ImpacketHost, "stream") and sc.DISK_RESERVE == 2 * 1024 ** 3

@@ -59,6 +59,7 @@ from ..playbooks.acting_secretsdump import create_secretsdump
 from ..playbooks.acting_crack import create_crack
 from ..playbooks.acting_fileread import create_read_files
 from ..playbooks.acting_snaffle import create_snaffle
+from ..playbooks.acting_pullfile import create_pullfile
 from ..pivot_models import DEFAULT_PIVOT_PORT
 from ..playbooks.acting_resolve import create_resolve
 from ..playbooks import pivot_session, relay_session
@@ -606,6 +607,23 @@ class ReadFilesBody(BaseModel):
     hostname: str | None = None
 
 
+class PullFileBody(BaseModel):
+    hosts: list[str]              # the hosts whose shares the files come off (addresses): the policy targets
+    files: list[str]              # each share<path>: the share's name (an export's path over NFS), the file's path under it
+    username: str | None = None   # SMB: the account; NFS: none (AUTH_SYS asserts a uid)
+    credential_id: str | None = None  # a depot login that can read the shares: a password, an NT hash or an AES key
+    ticket_id: str | None = None      # or a depot Kerberos ticket, with domain_controller and hostnames
+    domain: str | None = None
+    protocol: str = "smb"
+    nfs_uid: int = 0            # what AUTH_SYS asserts over NFS
+    nfs_gid: int = 0
+    nfs_gids: list[int] | None = None
+    nfs_privport: bool = True   # a source port under 1024, as many servers require
+    domain_controller: str | None = None
+    hostnames: dict[str, str] | None = None
+    timeout_s: int = Field(default=30, ge=5, le=600)   # the wait on one connection, in seconds
+
+
 class SnaffleBody(BaseModel):
     hosts: list[str]              # the hosts whose shares are classified (addresses): the policy targets
     username: str | None = None   # SMB: the account; NFS: none (AUTH_SYS asserts a uid)
@@ -621,7 +639,7 @@ class SnaffleBody(BaseModel):
     nfs_gid: int = 0
     nfs_gids: list[int] | None = None
     nfs_privport: bool = True   # a source port under 1024, as many servers require
-    keep_files: bool = False    # keep the files a rule hit: at most keep_max_files, 48 KiB each, into the depot
+    keep_files: bool = False    # keep the files a rule hit: at most keep_max_files, any size, sealed into the depot
     keep_max_files: int = 20
     user_names: list[str] | None = None       # account names looked for in files' text (Snaffler's -u)
     user_names_from_directory: bool = False   # or the ones Snaffler's tests pick from the collected directory
@@ -1705,6 +1723,22 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 user_names=body.user_names, user_names_from_directory=body.user_names_from_directory,
                 dry_run=body.dry_run, file_list=body.file_list, timeout_s=body.timeout_s,
                 rule_files=body.rule_files, rule_mode=body.rule_mode, requested_by=who,
+            )
+        except (PlaybookError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return created.model_dump(mode="json")
+
+    @app.post("/api/pullfile")
+    async def new_pullfile(body: PullFileBody, who: str = Depends(operator)) -> dict:
+        """Propose pulling the named files off the shares of the hosts (auth_traverse, read-only).
+        The operator approves the exact paths; what is taken goes to the depot sealed, as a file
+        of its own. The login credential stays in the depot."""
+        try:
+            created = create_pullfile(
+                harness.playbooks, body.hosts, body.files, body.username, body.credential_id, body.ticket_id,
+                body.domain, protocol=body.protocol, nfs_uid=body.nfs_uid, nfs_gid=body.nfs_gid,
+                nfs_gids=body.nfs_gids, nfs_privport=body.nfs_privport, domain_controller=body.domain_controller,
+                hostnames=body.hostnames, timeout_s=body.timeout_s, requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

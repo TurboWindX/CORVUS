@@ -87,8 +87,9 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
                              name takes its place, any other is added in front; the plan passes
                              the operator's own here (rule_files)
   <url> <host>...            the login, then the hosts; the URL's own host is not a target
-  -m DIR                     keep every file a rule hit, under DIR, up to -l bytes each
-  -l BYTES                   the largest file kept (Snaffler's -l: 10 MB; the plan passes 48 KiB)
+  -m DIR                     keep every file a rule hit, streamed under DIR, with no size limit
+  -l BYTES                   the largest file kept when one is given (Snaffler's -l is 10 MB;
+                             here none by default: the plan gives none, the disk is what bounds it)
   --keep-count N             the most files kept in one run (20); beyond it each row says LIMIT
   --users FILE               account names to look for in files' text, one a line (Snaffler's -u)
   --user-min-len N           a name shorter than this is not looked for (Snaffler's 6)
@@ -156,14 +157,23 @@ turns that off.
 KEEPING FILES (Snaffler's -m and -l). A file that a rule hit is copied out under the directory
 given, when it can be read and is no larger than -l; a file with several hit lines is copied once.
 With -m a third file is written beside the other two, Snaffler_files_<time>.tsv, one row per file
-a rule hit, tab-separated: KEPT or TOO BIG or UNREADABLE or LIMIT, the path as the hit line has
-it, the size, the limit, the rules that hit it (joined with ;), where it was put under the
-directory (or nothing), its SHA-256 (or nothing), and why it was not kept (or nothing). The hit
-line itself is never changed: its text column is the client's, and it is what the plan seals, so
-the reason a file was not kept is read from the row, not from the line. The count and the limit
-are the plan's to set: a kept file becomes an item in CORVUS's depot, whose value may be 64 KiB,
-so the plan keeps 48 KiB a file and 20 files a run -- Snaffler.exe itself keeps up to 10 MB, and
-that is the one place this is less than it.
+a rule hit, tab-separated: KEPT, NO ROOM, TOO BIG, UNREADABLE, NOT WRITTEN or LIMIT, the path as
+the hit line has it, the size, the limit (0 when none is given), the rules that hit it (joined
+with ;), where it was put under the directory (or nothing), its SHA-256 (or nothing), and why it
+was not kept (or nothing). The hit line itself is never changed: its text column is the client's,
+and it is what the plan seals, so the reason a file was not kept is read from the row, not from
+the line.
+
+A kept file is STREAMED from the host into the directory, a chunk at a time (ImpacketHost.stream,
+nfsv3.Host.stream), hashed as it goes and written beside its place, then moved there when it is
+whole: nothing larger than a chunk is ever in memory, and a file has no size limit. Until
+2026-12-12 a kept file was read whole into memory and capped at 48 KiB, because it rode home
+inside the job's result; now the plan's job writes it into a hold on the runner's disk and the
+core takes it from there (runner.py, "a job's files"). What bounds a keep is the DISK: before a
+byte is taken the file's size is stated and the disk is asked, and a file the disk cannot take
+with DISK_RESERVE (2 GiB) left free is a NO ROOM row with the numbers; a disk that fills or a
+read that breaks mid-file leaves nothing behind (NOT WRITTEN, UNREADABLE: why, and after how
+many bytes). The count is the plan's to set: 20 files a run.
 
 ACCOUNT NAMES (Snaffler's -u). Snaffler collects the accounts worth a look from the directory
 (those with adminCount, a password that does not expire, no Kerberos pre-authentication, or
@@ -226,7 +236,7 @@ had answered to the wrong call: the stand-ins now have impacket's signatures, an
 decides.
 
 STILL NOT WHAT SNAFFLER.EXE DOES: it finds its targets in the directory and follows DFS; it
-keeps a matched file up to 10 MB (-l), where this keeps 48 KiB (KEEPING FILES); it collects the
+caps a kept file at 10 MB (-l), where this keeps any size the disk can take (KEEPING FILES); it collects the
 account names itself (-u), where the plan passes them (ACCOUNT NAMES); it reads a config file
 (-z) and writes JSON (-t). A dry run and a listing are not Snaffler.exe's at all (the tool this one
 replaces had them, under the same names, with -l for the listing: here -l is Snaffler's own).
@@ -252,13 +262,17 @@ import collections
 import concurrent.futures
 import contextlib
 import datetime
+import errno
+import gc
 import hashlib
 import ipaddress
 import os
 import pathlib
 import queue
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import tomllib
 from urllib.parse import unquote
@@ -866,6 +880,19 @@ class _TooLarge(Exception):
     pass
 
 
+class _NotWritten(Exception):
+    """The disk refused a chunk of a file being kept (keep_file): told apart from the host's read
+    breaking, which is an OSError too."""
+    pass
+
+
+def _drop(path: pathlib.Path | None) -> None:
+    """Remove a file if it is there, whatever else is going on (a kept file's partial)."""
+    if path is not None:
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
 def make_host(host: str, login: dict, name: str = "", timeout: int = TIMEOUT):
     """The session a host is walked through: impacket's SMB, or CORVUS's own NFSv3 client
     (nfsv3.py, beside this file; found by path because this module also runs as a script)."""
@@ -1005,23 +1032,43 @@ class ImpacketHost:
             return None
         return bytes(held)
 
+    def stream(self, share: str, path: str, sink) -> int:
+        """Hand a file to `sink`, a chunk at a time, and return how many bytes it is: for a file
+        that is kept (-m), which may be gigabytes and is never held in memory. impacket's own
+        getFile with a callback; what the host refuses it raises. Periodic cyclic GC bounds RSS
+        on multi-GiB transfers where impacket's SMB3 read loop leaves cyclic packet objects."""
+        given = {"size": 0, "chunks": 0}
+
+        def take(data: bytes) -> None:
+            given["size"] += len(data)
+            given["chunks"] += 1
+            sink(data)
+            if given["chunks"] % 16 == 0:
+                gc.collect()
+
+        self.conn.getFile(share, path, take, shareAccessMode=7)   # read, write and delete shared
+        return given["size"]
+
 
 # -- the walk ---------------------------------------------------------------------------------
 
-KEEP_LIMIT = 10 * MIB           # Snaffler's -l (MaxSizeToSnaffle): a matched file up to this is copied out
+KEEP_LIMIT = 0                   # Snaffler's -l (MaxSizeToSnaffle) is 10 MB; here a file has no size limit
 KEEP_COUNT = 20                 # the most files one run keeps; the plan's own bound is the same
 FILELIST_MAX = 1_000_000        # the most rows one run lists (--filelist), over every host; then one row says Cut
+DISK_RESERVE = 2 * 1024 ** 3    # what the disk keeps free after a kept file is written (the plan's own reserve too)
 
 
 class Options:
     def __init__(self, *, maxfile: int = 10 * MIB, before: int = 0, after: int = 0,
                  shares: list[str] | None = None, known_shares: bool = True,
                  keep_dir: pathlib.Path | None = None, keep_limit: int = KEEP_LIMIT, keep_count: int = KEEP_COUNT,
-                 dry_run: bool = False, filelist: bool = False) -> None:
+                 dry_run: bool = False, filelist: bool = False, disk_reserve: int = DISK_RESERVE) -> None:
         self.maxfile, self.before, self.after, self.shares = maxfile, before, after, list(shares or [])
         self.known_shares = known_shares
-        # keeping matched files (-m): into keep_dir, up to keep_limit bytes each, keep_count of them
+        # keeping matched files (-m): streamed into keep_dir; keep_limit bytes each at most when one is
+        # given with -l (0: none), keep_count of them, and the disk must have room for each
         self.keep_dir, self.keep_limit, self.keep_count = keep_dir, max(keep_limit, 0), max(keep_count, 0)
+        self.disk_reserve = max(disk_reserve, 0)
         self.kept: list[pathlib.Path] = []
         # a dry run (--dry-run) opens no file: every rule that needs a file's bytes gives no line
         self.dry_run = dry_run
@@ -1258,11 +1305,11 @@ def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSe
 
 class _Sink:
     """What one file's scan writes: everything passes straight on to the walk's queue, and the
-    hit lines, their rule names and the bytes read for them are kept beside, for keeping the file."""
-    __slots__ = ("out", "hits", "rules", "data")
+    hit lines and their rule names are kept beside, for keeping the file (-m)."""
+    __slots__ = ("out", "hits", "rules")
 
     def __init__(self, out: queue.Queue) -> None:
-        self.out, self.hits, self.rules, self.data = out, [], [], None
+        self.out, self.hits, self.rules = out, [], []
 
     def put(self, item) -> None:
         if item[0] == "hit":
@@ -1313,12 +1360,18 @@ def _scan_by_name(session, host: str, share: str, rel: str, entry: Entry, rules:
 
 def keep_file(session, host: str, share: str, rel: str, entry: Entry, opt: Options, sink: _Sink, gate,
               stats: Stats) -> None:
-    """Snaffler's -m: a file that a rule hit is copied out when it can be read and is no larger
-    than -l. It goes under the directory given, and one row goes to the kept-files file
-    (Snaffler_files_<time>.tsv) saying what became of it -- KEPT with where and its SHA-256, or
-    TOO BIG with its size and the limit, or UNREADABLE, or LIMIT when the run's count is used up.
-    The hit line itself is left as it is: its text column is the client's, and it is what the plan
-    seals; the row is where the plan reads why a file was not kept."""
+    """Snaffler's -m: a file that a rule hit is copied out when it can be read. It is STREAMED
+    from the host into the directory given, a chunk at a time, and never held whole in memory,
+    so it has no size limit (Snaffler's -l is 10 MB; -l given here sets one, and there is none by
+    default): what bounds it is the disk, which is asked before a byte is taken and must keep
+    `disk_reserve` free after the file. One row goes to the kept-files file
+    (Snaffler_files_<time>.tsv) saying what became of it -- KEPT with where it was put and its
+    SHA-256, or NO ROOM with what is free, what is kept in reserve and the file's size, or TOO
+    BIG when -l was given, or UNREADABLE (the read broke), or NOT WRITTEN (the disk filled), or
+    LIMIT when the run's count is used up. A read that breaks leaves nothing behind: the file is
+    written beside its place and moved there only when it is whole. The hit line itself is left
+    as it is: its text column is the client's, and it is what the plan seals; the row is where
+    the plan reads why a file was not kept."""
     unc = sink.hits[0].split("\t")[8]
     rules_hit = ";".join(dict.fromkeys(sink.rules))
 
@@ -1327,32 +1380,70 @@ def keep_file(session, host: str, share: str, rel: str, entry: Entry, opt: Optio
 
     if len(opt.kept) >= opt.keep_count:
         return row("LIMIT", why="over the count: at most %d files are kept in one run" % opt.keep_count)
-    if entry.size > opt.keep_limit:
+    if opt.keep_limit and entry.size > opt.keep_limit:
         return row("TOO BIG", why="over the size limit: %s, the limit is %s" % (human(entry.size), human(opt.keep_limit)))
-    data = sink.data
-    if data is None:                      # matched by its name only: read now, for the keeping
-        if entry.size == 0:
-            data = b""                   # it opened (the scan made sure); there is nothing in it
-        else:
-            try:
-                data = _read(session, share, rel, Options(maxfile=opt.keep_limit), gate, stats)
-            except Exception as exc:  # noqa: BLE001 -- said of in the row, and nothing else happens
-                return row("UNREADABLE", why=reason(exc))
-            if data is None:
-                return row("TOO BIG", why="over the size limit: it grew past %s" % human(opt.keep_limit))
     target = opt.keep_dir / host / leaf(share)
     for part in rel.split("\\"):
         target = target / part
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        free = shutil.disk_usage(str(target.parent)).free
     except OSError as exc:
+        return row("NOT WRITTEN", why=reason(exc))
+    if free - opt.disk_reserve < entry.size:
+        return row("NO ROOM", why="the disk has %s free and keeps %s in reserve, and the file is %s" % (
+            human(free), human(opt.disk_reserve), human(entry.size)))
+    given = {"size": 0, "digest": hashlib.sha256()}
+    partial: pathlib.Path | None = None
+    try:
+        handle = tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, prefix="th-", suffix=".part", delete=False)
+        partial = pathlib.Path(handle.name)
+    except OSError as exc:
+        return row("NOT WRITTEN", why=reason(exc))
+
+    def write(data: bytes) -> None:
+        try:
+            handle.write(data)
+        except OSError as exc:              # the disk's own refusal, told apart from a broken read
+            raise _NotWritten(exc) from exc
+        given["digest"].update(data)
+        given["size"] += len(data)
+
+    def abandon() -> None:
+        """Close what was open and remove the partial: nothing left beside the file's place (on
+        Windows an open file cannot be removed, so closing comes first)."""
+        with contextlib.suppress(OSError):
+            handle.close()
+        _drop(partial)
+
+    try:                                     # the read: the host's to break
+        if gate is None:                     # one file at a time per gate, as every read is
+            session.stream(share, rel, write)
+        else:
+            with gate:
+                session.stream(share, rel, write)
+    except _NotWritten as exc:               # the disk refused a chunk
+        abandon()
+        refused = exc.__cause__
+        said = "the disk filled" if isinstance(refused, OSError) and refused.errno == errno.ENOSPC else reason(refused)
+        return row("NOT WRITTEN", why=said + (" after %s" % human(given["size"]) if given["size"] else ""))
+    except BaseException as exc:             # noqa: BLE001 -- the read broke; said of, the partial removed
+        abandon()
+        return row("UNREADABLE", why=reason(exc) + (" after %s" % human(given["size"]) if given["size"] else ""))
+    try:                                     # the end of the writing: the disk's again
+        with handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(partial, target)
+    except OSError as exc:
+        abandon()
+        _drop(target)
         return row("NOT WRITTEN", why=reason(exc))
     opt.kept.append(target)
     stats.kept += 1
     # where it was put, as one string with forward slashes whatever the run's own system writes
     row("KEPT", kept="/".join([host, leaf(share)] + [part for part in rel.split("\\") if part]),
-        digest=hashlib.sha256(data).hexdigest())
+        digest=given["digest"].hexdigest())
 
 
 def _scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
@@ -1411,7 +1502,6 @@ def _scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: Ru
         except Exception as exc:  # noqa: BLE001 -- a locked or vanished file is said of and left
             out.put(("error", error_line(host, "could not read %s: %s" % (shown, reason(exc)))))
             return
-        out.data = data                     # kept beside the hits, in case the file is kept (-m)
         if data is None:             # it grew between the listing and the read
             stats.skipped += 1
             for rule in named:
