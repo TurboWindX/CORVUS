@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import re
+import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,91 @@ CODEX_BEARER_ENV = "TH_CORVUS_MCP_TOKEN"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _DEVICE_URL_RE = re.compile(r"https://auth\.openai\.com/codex/device[^\s]*")
 _DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,6})\b")
+CLI_STOP_GRACE = 5.0
+_POSIX_GROUPS = os.name == "posix"
+
+
+async def cli_records(stream: asyncio.StreamReader):
+    """StreamReader frames partial reads, including a final line without a newline."""
+    while True:
+        try:
+            line = await stream.readline()
+        except ValueError as exc:
+            raise ValueError("CLI JSON record exceeds the stream size limit") from exc
+        if not line:
+            return
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+async def stream_tail(stream: asyncio.StreamReader, keep: int) -> bytes:
+    """Drain even unterminated diagnostics without retaining the whole pipe."""
+    tail = b""
+    while chunk := await stream.read(64 * 1024):
+        if keep:
+            tail = (tail + chunk)[-keep:]
+    return tail
+
+
+async def _end_process(proc: asyncio.subprocess.Process) -> None:
+    # The assistant container starts each CLI as leader of a private POSIX session.
+    # A child can keep pipe FDs open after the leader exits.
+    try:
+        if _POSIX_GROUPS:
+            os.killpg(proc.pid, signal.SIGTERM)
+        elif proc.returncode is None:
+            proc.terminate()
+        else:
+            return
+    except ProcessLookupError:
+        await proc.wait()
+        return
+
+    async def wait_tree():
+        await proc.wait()
+        if _POSIX_GROUPS:
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    return
+                await asyncio.sleep(0.05)
+
+    try:
+        await asyncio.wait_for(wait_tree(), CLI_STOP_GRACE)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            if _POSIX_GROUPS:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        await proc.wait()
+
+
+@contextlib.asynccontextmanager
+async def cli_process(argv, *, cwd, env, limit):
+    """Own the process from spawn through cancellation, including pending pipe output."""
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env, limit=limit, start_new_session=_POSIX_GROUPS,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    ))
+    try:
+        proc = await asyncio.shield(spawn)
+        yield proc
+    finally:
+        # Stop can arrive while the OS has spawned the process but before asyncio returns it.
+        proc = await spawn
+        if proc.returncode is None or _POSIX_GROUPS:
+            cleanup = asyncio.gather(stream_tail(proc.stdout, 0), stream_tail(proc.stderr, 0), _end_process(proc))
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+                raise
 
 
 def strip_ansi(text: str) -> str:
@@ -251,6 +337,8 @@ def normalize_codex_event(raw: dict) -> tuple[str | None, str | None, list[dict]
             "cache_read_input_tokens": int(usage_raw.get("cached_input_tokens") or 0),
             "output_tokens": int(usage_raw.get("output_tokens") or 0),
         }
+        if "cache_write_input_tokens" in usage_raw:
+            usage["cache_creation_input_tokens"] = int(usage_raw["cache_write_input_tokens"] or 0)
         return None, None, [
             {
                 "type": "result",

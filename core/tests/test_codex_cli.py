@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -211,6 +213,9 @@ def test_brain_codex_turn_and_murder_crow_codex(tmp_path: Path, monkeypatch):
                         return self._items.pop(0) if self._items else b""
 
                 class _Stderr:
+                    async def read(self, size):
+                        return b""
+
                     def __aiter__(self):
                         return self
 
@@ -218,6 +223,7 @@ def test_brain_codex_turn_and_murder_crow_codex(tmp_path: Path, monkeypatch):
                         raise StopAsyncIteration
 
                 self.stdin = _Stdin()
+                self.pid = 7123
                 self.stdout = _Stdout(self._lines)
                 self.stderr = _Stderr()
 
@@ -233,6 +239,10 @@ def test_brain_codex_turn_and_murder_crow_codex(tmp_path: Path, monkeypatch):
             return _FakeProc(codex_jsonl)
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+        if os.name == "posix":
+            def process_gone(pid, sig):
+                raise ProcessLookupError
+            monkeypatch.setattr(os, "killpg", process_gone)
 
         # 1. Raven turn via Codex CLI remembers codex_session and emits normalized text/tool/done events
         await brain._turn("brief me")
@@ -258,3 +268,104 @@ def test_brain_codex_turn_and_murder_crow_codex(tmp_path: Path, monkeypatch):
         assert seen_env[-1].get(CODEX_BEARER_ENV) == "crow-lease-secret"
 
     asyncio.run(_run())
+
+
+def _mock_cli(monkeypatch, records, *, code=0, stderr=b""):
+    """Feed actual asyncio pipe readers in chunks, honoring the driver's line limit."""
+    async def spawn(*argv, **kwargs):
+        proc = Mock(returncode=code)
+        proc.stdin.drain = AsyncMock()
+        proc.wait = AsyncMock(return_value=code)
+        proc.stdout = asyncio.StreamReader(limit=kwargs["limit"])
+        proc.stderr = asyncio.StreamReader(limit=kwargs["limit"])
+        proc.stderr.feed_data(stderr)
+        proc.stderr.feed_eof()
+        data = b"\n".join(
+            r if isinstance(r, bytes) else json.dumps(r, ensure_ascii=False).encode() for r in records
+        )
+        # End the first read inside a multibyte character whenever one is present.
+        cut = data.index(b"\xc3") + 1 if b"\xc3" in data else len(data) // 2
+        proc.stdout.feed_data(data[:cut])
+        loop = asyncio.get_running_loop()
+        loop.call_soon(proc.stdout.feed_data, data[cut:])
+        loop.call_soon(proc.stdout.feed_eof)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    if os.name == "posix":
+        monkeypatch.setattr(os, "killpg", Mock(side_effect=ProcessLookupError))
+
+
+def test_resumed_codex_counts_only_new_usage_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "test")
+    async def run():
+        def load():
+            return Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+
+        brain = load()
+        brain.set_model("codex", "test")
+        for total, cached, written, output, expected in [
+            (100, 25, 6, 12, (100, 25, 6, 12)),
+            (130, 30, 8, 20, (30, 5, 2, 8)),
+            (130, 30, 8, 20, (0, 0, 0, 0)),
+        ]:
+            brain = load()
+            _mock_cli(monkeypatch, [
+                {"type": "thread.started", "thread_id": "thread-A"},
+                {"type": "turn.completed", "usage": {
+                    "input_tokens": total, "cached_input_tokens": cached,
+                    "cache_write_input_tokens": written, "output_tokens": output,
+                }},
+            ])
+            await brain._turn("hello")
+            done = brain.events[-1]
+            assert done["ok"] and done["cost_usd"] is None
+            assert tuple(done[k] for k in (
+                "input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"
+            )) == expected
+        assert brain.usage["input_tokens"] == 130
+        assert brain.usage["turns"] == 3
+    asyncio.run(run())
+
+
+def test_legacy_codex_resume_establishes_baseline_without_recharging_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "test")
+    async def run():
+        brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+        brain.set_model("codex", "test")
+        brain._remember_codex("legacy")
+        brain._usage_file.write_text('{"input_tokens":160}', encoding="utf-8")
+        for snapshot, expected in [(0, 160), (120, 160), (145, 185)]:
+            brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+            _mock_cli(monkeypatch, [{"type": "turn.completed", "usage": {"input_tokens": snapshot}}])
+            await brain._turn("hello")
+            assert brain.usage["input_tokens"] == expected
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("end", "code", "error"), [
+    ([{"type": "turn.completed"}], 0, ""),
+    ([{"type": "turn.completed"}], 7, "exit 7"),
+    ([b'{"type":'], 0, "without a terminal result"),
+    ([b"x" * 512], 0, "exceeds the stream size limit"),
+])
+def test_codex_stream_framing_and_terminal_errors(tmp_path, monkeypatch, end, code, error):
+    monkeypatch.setenv("CODEX_API_KEY", "test")
+    async def run():
+        brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+        brain.set_model("codex", "test")
+        monkeypatch.setattr("turboharness.assistant.LINE_LIMIT", 256)
+        _mock_cli(monkeypatch, [
+            b"junk", b"[]", b"\xff", {"type": "item.completed", "item": {
+                "type": "agent_message", "text": "café",
+            }}, *end,
+        ], code=code, stderr=b"x" * 4096 + b"diagnostic")
+        await brain._turn("hello")
+        assert [(e["kind"], e.get("text")) for e in brain.events] == [("text", "café"), ("done", None)]
+        done = brain.events[-1]
+        assert done["ok"] is (not error)
+        assert error in done["error"]
+        if code:
+            assert done["error"].endswith("diagnostic") and len(done["error"]) < 1600
+        assert brain.proc is None and not brain.busy
+    asyncio.run(run())

@@ -1,6 +1,10 @@
 import asyncio
+import json
+import os
+import signal
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -30,6 +34,111 @@ async def turn(brain: Brain, text: str) -> list[dict]:
     brain.start(text)
     await asyncio.wait_for(brain.task, 30)
     return [event for event in brain.events if event["seq"] > before]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "codex"])
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_stop_reaps_cli_group_even_if_leader_exits(tmp_path, monkeypatch, provider, stubborn):
+    monkeypatch.setenv("CODEX_API_KEY", "test")
+    async def run():
+        brain = make(tmp_path, allow_third_party=True)
+        brain.set_model(provider, "test")
+        proc = Mock(pid=31111, returncode=None)
+        proc.stdout = asyncio.StreamReader()
+        proc.stderr = asyncio.StreamReader()
+        reading = asyncio.Event()
+        exited = asyncio.Event()
+        proc.stdin.drain = AsyncMock(side_effect=reading.set)
+        proc.wait = AsyncMock(side_effect=exited.wait)
+
+        spawn = AsyncMock(return_value=proc)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        signals = []
+        alive = True
+        def signal_group(pid, sig):
+            nonlocal alive
+            assert pid == proc.pid
+            if not alive:
+                raise ProcessLookupError
+            if sig == 0:
+                return
+            signals.append(sig)
+            proc.returncode = -sig
+            exited.set()
+            if not stubborn or sig == signal.SIGKILL:
+                alive = False
+                proc.stdout.feed_eof()
+                proc.stderr.feed_eof()
+
+        monkeypatch.setattr("turboharness.codex_cli._POSIX_GROUPS", True)
+        monkeypatch.setattr("turboharness.codex_cli.CLI_STOP_GRACE", 0.02)
+        monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setattr(os, "killpg", signal_group, raising=False)
+        brain.start("wait")
+        await asyncio.wait_for(reading.wait(), 2)
+        brain.start("queued")
+        assert await asyncio.wait_for(brain.stop(), 2)
+        assert spawn.call_args.kwargs["start_new_session"]
+        assert signals == ([signal.SIGTERM, signal.SIGKILL] if stubborn else [signal.SIGTERM])
+        assert proc.wait.await_count and not alive
+        assert not brain.busy and not brain.queued and brain.proc is None
+        assert [e["error"] for e in brain.events if e["kind"] == "done"] == ["stopped by the operator"]
+    asyncio.run(run())
+
+
+def test_claude_resume_preserves_cost_high_after_lower_snapshot(tmp_path, monkeypatch):
+    from test_codex_cli import _mock_cli
+
+    async def run():
+        for cost, expected in [(2.5, 2.5), (1, 0), (3, 0.5)]:
+            brain = make(tmp_path)
+            _mock_cli(monkeypatch, [{"session_id": "a", "type": "result",
+                                     "total_cost_usd": cost, "usage": {"input_tokens": 10}}])
+            await brain._turn("hello")
+            assert brain.events[-1]["cost_usd"] == expected
+        assert brain.usage["input_tokens"] == 30
+        assert brain.usage["cost_usd"] == 3
+        saved = json.loads(brain._usage_file.read_text(encoding="utf-8"))
+        assert saved["_session_costs"] == {"a": 3}
+    asyncio.run(run())
+
+
+def test_stop_during_spawn_reaps_unpublished_process(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "test")
+    async def run():
+        brain = make(tmp_path, allow_third_party=True)
+        brain.set_model("codex", "test")
+        spawning, release, exited = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        proc = Mock(returncode=None)
+        proc.stdout = asyncio.StreamReader()
+        proc.stderr = asyncio.StreamReader()
+        proc.wait = AsyncMock(side_effect=exited.wait)
+
+        def terminate():
+            proc.returncode = 1
+            proc.stdout.feed_eof()
+            proc.stderr.feed_eof()
+            exited.set()
+
+        proc.terminate.side_effect = terminate
+        async def spawn(*args, **kwargs):
+            spawning.set()
+            await release.wait()
+            return proc
+
+        monkeypatch.setattr("turboharness.codex_cli._POSIX_GROUPS", False)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        brain.start("wait")
+        await asyncio.wait_for(spawning.wait(), 2)
+        assert brain.proc is None
+        stopping = asyncio.create_task(brain.stop())
+        await asyncio.sleep(0)
+        release.set()
+        assert await asyncio.wait_for(stopping, 2)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_awaited()
+        assert not brain.busy and brain.events[-1]["error"] == "stopped by the operator"
+    asyncio.run(run())
 
 
 def test_stream_lines_become_gui_events():

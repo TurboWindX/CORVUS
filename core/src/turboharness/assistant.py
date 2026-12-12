@@ -40,6 +40,7 @@ import re
 import shutil
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -52,8 +53,11 @@ from .codex_cli import (
     CODEX_BEARER_ENV,
     CodexLoginFlow,
     build_codex_argv,
+    cli_process,
+    cli_records,
     codex_signed_in,
     normalize_codex_event,
+    stream_tail,
 )
 
 MCP_SERVER = "turboharness"
@@ -62,6 +66,7 @@ KEEP_EVENTS = 4000  # in memory and offered to the GUI; the file on disk keeps e
 MAX_TEXT = 20000  # characters of one text block or tool answer kept in an event
 LINE_LIMIT = 32 * 1024 * 1024  # one stream-json line can carry a whole tool answer
 PARTIAL_LIMIT = 200_000  # characters of an answer in progress kept for the console
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/\-]{1,200}$")  # alias, full id, or a Bedrock ARN
 _URL_RE = re.compile(r"^https?://[^\s\x00-\x1f]{1,480}$")
@@ -599,6 +604,8 @@ class Brain:
         self._log = state_dir / "transcript.jsonl"
         self._creds: dict[str, dict[str, str]] = self._load_creds()
         self._session_costs: dict[str, float] = {}
+        self._session_tokens: dict[str, dict[str, int]] = {}
+        self._legacy_token_totals = False
         self.usage: dict[str, int | float | str | None] = self._load_usage()
         self.threads: dict[str, dict] = {}
         self.active_thread_id: str = ""
@@ -618,6 +625,11 @@ class Brain:
         self._stopped = False
         self.provider, self.model, self.effort = self._load_model()
         self._init_threads()
+        if self._legacy_token_totals:
+            # Old usage files summed Codex reports but kept no per-thread baseline.
+            for thread in self.threads.values():
+                if sid := thread.get("codex_session"):
+                    self._session_tokens[sid] = {}
         self._load()
 
     # -- what is kept ------------------------------------------------------
@@ -1328,15 +1340,21 @@ class Brain:
                     for k, v in sc.items()
                     if isinstance(v, (int, float)) and v >= 0
                 }
+            snapshots = saved.get("_session_tokens", {})
+            self._legacy_token_totals = "_session_tokens" not in saved
+            if isinstance(snapshots, dict):
+                self._session_tokens = {
+                    sid: {k: v for k, v in row.items() if k in TOKEN_FIELDS and type(v) is int and v >= 0}
+                    for sid, row in snapshots.items() if isinstance(row, dict)
+                }
         return base
 
     def _save_usage(self) -> None:
         tmp = self._usage_file.with_suffix(".tmp")
         payload = dict(self.usage)
         if self._session_costs:
-            # Keep bounded per-session cost highwater marks so resumed Claude CLI turns
-            # add only their incremental delta instead of summing cumulative session totals.
-            payload["_session_costs"] = dict(list(self._session_costs.items())[-64:])
+            payload["_session_costs"] = self._session_costs
+        payload["_session_tokens"] = self._session_tokens
         tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
         os.replace(tmp, self._usage_file)
 
@@ -1346,9 +1364,19 @@ class Brain:
         *,
         session_id: str | None = None,
         cumulative_cost: bool = False,
+        cumulative_tokens: bool = False,
     ) -> None:
         self.usage["turns"] = int(self.usage.get("turns") or 0) + 1
-        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
+        if cumulative_tokens and session_id and any(event.get(key, 0) for key in TOKEN_FIELDS):
+            baseline_only = self._session_tokens.get(session_id) == {}
+            marks = self._session_tokens.setdefault(session_id, {})
+            for key in TOKEN_FIELDS:
+                total = event.get(key)
+                if type(total) is int and total >= 0:
+                    previous = marks.get(key, total if baseline_only else 0)
+                    event[key] = max(0, total - previous)
+                    marks[key] = max(total, previous)
+        for key in TOKEN_FIELDS:
             val = event.get(key)
             if isinstance(val, (int, float)) and val > 0:
                 self.usage[key] = int(self.usage.get(key) or 0) + int(val)
@@ -1357,8 +1385,8 @@ class Brain:
             raw = float(cost)
             if cumulative_cost and session_id:
                 prev = self._session_costs.get(session_id, 0.0)
-                delta = round(raw - prev, 6) if raw >= prev else round(raw, 6)
-                self._session_costs[session_id] = round(raw, 6)
+                delta = max(0.0, round(raw - prev, 6))
+                self._session_costs[session_id] = max(round(raw, 6), prev)
                 event["cost_usd"] = delta
                 event["session_cost_usd"] = round(raw, 6)
                 add_cost = delta
@@ -1779,146 +1807,117 @@ class Brain:
             effort=eff,
         )
 
-    async def _turn_codex(self, text: str) -> None:
-        finished, errors = False, []
-        try:
-            argv = self.codex_command(session_id=self.codex_session or None, ephemeral=False)
-            self.proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=self.workspace,
-                env=self.codex_env(),
-                limit=LINE_LIMIT,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            assert self.proc.stdin and self.proc.stdout and self.proc.stderr
-            self.proc.stdin.write(text.encode("utf-8"))
-            await self.proc.stdin.drain()
-            self.proc.stdin.close()
+    async def _cli_result(
+        self, text: str, argv: list[str], *, codex: bool, foreground: bool, on_event: Callable[[dict], None]
+    ) -> dict:
+        label = "Codex CLI" if codex else "Claude Code"
+        session = (self.codex_session if codex else self.session) if foreground else ""
+        env = self.codex_env() if codex else self._env()
+        done = None
+        async with cli_process(argv, cwd=self.workspace, env=env, limit=LINE_LIMIT) as proc:
+            if foreground:
+                self.proc = proc
 
-            async def read_errors() -> None:
-                async for raw in self.proc.stderr:
-                    errors.append(raw.decode("utf-8", "replace").rstrip()[:500])
-                    del errors[:-20]
-
-            watcher = asyncio.get_running_loop().create_task(read_errors())
-            async for raw in self.proc.stdout:
+            async def send_prompt() -> None:
                 try:
-                    line = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(line, dict):
-                    continue
-                sid, partial, claude_lines = normalize_codex_event(line)
-                if sid:
-                    self._remember_codex(sid)
-                if partial is not None:
-                    self.partial = partial
-                for cl in claude_lines:
-                    if cl.get("type") == "assistant":
-                        self.partial = ""
-                    for event in reduce(cl):
-                        if event["kind"] == "done":
-                            finished = True
-                            self._record_usage(event)
-                        self.emit(event)
-            code = await self.proc.wait()
-            await watcher
-            if not finished:
-                if self._stopped:
-                    self.emit({"kind": "done", "ok": False, "error": "stopped by the operator"})
-                else:
-                    said = " ".join(ln for ln in errors if ln)[-1500:]
-                    self.emit({"kind": "done", "ok": False, "error": f"Codex CLI ended (exit {code}) without an answer. {said}".strip()})
-        except Exception as exc:
-            self.emit({"kind": "done", "ok": False, "error": f"could not run Codex CLI: {exc}"})
-        finally:
-            self.proc, self.busy, self.partial = None, False, ""
-            if self.queued and not self._stopped:
-                nxt, self.queued = self.queued, ""
-                self.start(nxt, "operator")
+                    proc.stdin.write(text.encode("utf-8"))
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # An early exit can still carry a diagnostic on stderr.
+                finally:
+                    proc.stdin.close()
+
+            writer = asyncio.create_task(send_prompt())
+            errors = asyncio.create_task(stream_tail(proc.stderr, 1500))
+            try:
+                async for record in cli_records(proc.stdout):
+                    if codex:
+                        sid, partial, lines = normalize_codex_event(record)
+                        if foreground and partial is not None:
+                            self.partial = partial[:PARTIAL_LIMIT]
+                    else:
+                        sid = record.get("session_id") if record.get("type") in ("system", "result") else None
+                        lines = [record]
+                    if sid:
+                        session = str(sid)
+                        if foreground:
+                            (self._remember_codex if codex else self._remember)(session)
+                    for line in lines:
+                        if foreground and line.get("type") == "stream_event":
+                            self._partial(line)
+                        if foreground and line.get("type") == "assistant":
+                            self.partial = ""
+                        for event in reduce(line):
+                            if event["kind"] == "done":
+                                done = event
+                            else:
+                                on_event(event)
+                try:
+                    async with asyncio.timeout(5):
+                        code = await proc.wait()
+                        stderr = (await errors).decode("utf-8", "replace").strip()
+                        await writer
+                except TimeoutError as exc:
+                    raise RuntimeError(f"{label} did not close after stdout EOF") from exc
+            finally:
+                for task in (writer, errors):
+                    task.cancel()
+                await asyncio.gather(writer, errors, return_exceptions=True)
+
+        if done is not None:
+            # Claude reports per-invocation tokens and session cost. Codex reports
+            # thread-total tokens on turn.completed and gives no monetary amount.
+            self._record_usage(
+                done, session_id=session if foreground else None,
+                cumulative_cost=not codex, cumulative_tokens=codex and done["ok"],
+            )
+            if not code or not done["ok"]:
+                return done
+        detail = f"{label} ended (exit {code})"
+        if done is None:
+            detail += " without a terminal result"
+        return {**(done or {}), "kind": "done", "ok": False, "error": f"{detail}. {stderr}".strip()}
 
     async def _turn(self, text: str) -> None:
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
-        if spec.runtime == "codex_cli":
-            await self._turn_codex(text)
-            return
-        if spec.runtime != "claude_cli":
+        if spec.runtime not in ("codex_cli", "claude_cli"):
             await self._turn_augur(text)
             return
-
-        finished, errors = False, []
+        codex = spec.runtime == "codex_cli"
         try:
-            self.proc = await asyncio.create_subprocess_exec(
-                *self.command(), cwd=self.workspace, env=self._env(), limit=LINE_LIMIT,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
-            assert self.proc.stdin and self.proc.stdout and self.proc.stderr
-            self.proc.stdin.write(text.encode("utf-8"))  # on stdin: a message may start with "-"
-            await self.proc.stdin.drain()
-            self.proc.stdin.close()
-
-            async def read_errors() -> None:
-                async for raw in self.proc.stderr:
-                    errors.append(raw.decode("utf-8", "replace").rstrip()[:500])
-                    del errors[:-20]
-
-            watcher = asyncio.get_running_loop().create_task(read_errors())
-            async for raw in self.proc.stdout:
-                try:
-                    line = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(line, dict):
-                    continue
-                if line.get("session_id") and line.get("type") in ("system", "result"):
-                    self._remember(str(line["session_id"]))
-                if line.get("type") == "stream_event":
-                    self._partial(line)
-                    continue
-                if line.get("type") == "assistant":
-                    self.partial = ""  # the whole message follows as events
-                for event in reduce(line):
-                    if event["kind"] == "done":
-                        finished = True
-                        sid = str(line.get("session_id") or self.session or "")
-                        self._record_usage(event, session_id=sid or None, cumulative_cost=True)
-                    self.emit(event)
-            code = await self.proc.wait()
-            await watcher
-            if not finished:
-                if self._stopped:
-                    self.emit({"kind": "done", "ok": False, "error": "stopped by the operator"})
-                else:
-                    said = " ".join(line for line in errors if line)[-1500:]
-                    self.emit({"kind": "done", "ok": False, "error": f"Claude Code ended (exit {code}) without an answer. {said}".strip()})
-        except Exception as exc:  # whatever happened, the turn ends and says why
-            self.emit({"kind": "done", "ok": False, "error": f"could not run Claude Code: {exc}"})
+            argv = self.codex_command(session_id=self.codex_session or None) if codex else self.command()
+            done = await self._cli_result(text, argv, codex=codex, foreground=True, on_event=self.emit)
+        except asyncio.CancelledError:
+            done = {"kind": "done", "ok": False, "error": "stopped by the operator"}
+        except Exception as exc:
+            label = "Codex CLI" if codex else "Claude Code"
+            done = {"kind": "done", "ok": False, "error": f"could not run {label}: {exc}"}
         finally:
             self.proc, self.busy, self.partial = None, False, ""
-            if self.queued and not self._stopped:
-                nxt, self.queued = self.queued, ""
-                self.start(nxt, "operator")  # send what the operator queued while this turn ran
+        self.emit(done)
+        if self.queued and not self._stopped:
+            nxt, self.queued = self.queued, ""
+            self.start(nxt, "operator")
 
     async def stop(self) -> bool:
-        self.queued = ""  # stopping cancels anything the operator had queued behind the turn
-        proc = self.proc
-        if proc is not None and proc.returncode is None:
+        self.queued = ""
+        task = self.task
+        if not self.busy or task is None or task.done():
+            return False
+        if not self._stopped:
             self._stopped = True
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), 5)
-            except asyncio.TimeoutError:
-                proc.kill()
-            return True
-        if self.busy and self.task is not None and not self.task.done():
-            self._stopped = True
-            self.task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(self.task), 5)
-            return True
-        return False
+            task.cancel()
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Cancelling before the coroutine starts bypasses its finally block.
+            if not task.cancelled():
+                raise
+            if self.busy and self.task is task:
+                self.busy = False
+                self.emit({"kind": "done", "ok": False, "error": "stopped by the operator"})
+                self.task = None
+        return True
 
     async def reset(self) -> None:
         """Start a new conversation thread while keeping previous threads accessible and archived."""
@@ -1937,67 +1936,7 @@ class Brain:
     async def side_question(self, text: str, timeout: float = 90.0) -> dict:
         """Run a stateless one-shot Q&A turn without touching the active thread or session."""
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
-        if spec.runtime == "codex_cli":
-            started = time.monotonic()
-            argv = self.codex_command(session_id=None, ephemeral=True)
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=self.workspace,
-                env=self.codex_env(),
-                limit=LINE_LIMIT,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            assert proc.stdin and proc.stdout and proc.stderr
-            proc.stdin.write(text.encode("utf-8"))
-            await proc.stdin.drain()
-            proc.stdin.close()
-            texts: list[str] = []
-            tools: list[str] = []
-            done_event: dict | None = None
-            stderr_lines: list[str] = []
-
-            async def _err() -> None:
-                async for raw in proc.stderr:
-                    stderr_lines.append(raw.decode("utf-8", "replace").rstrip()[:400])
-                    del stderr_lines[:-10]
-
-            async def _out() -> None:
-                nonlocal done_event
-                async for raw in proc.stdout:
-                    try:
-                        line = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(line, dict):
-                        continue
-                    _, _, claude_lines = normalize_codex_event(line)
-                    for cl in claude_lines:
-                        for ev in reduce(cl):
-                            if ev["kind"] == "text":
-                                texts.append(ev["text"])
-                            elif ev["kind"] == "tool":
-                                tools.append(str(ev.get("name") or ""))
-                            elif ev["kind"] == "done":
-                                done_event = ev
-
-            try:
-                await asyncio.wait_for(asyncio.gather(_out(), _err(), proc.wait()), timeout=timeout)
-            except asyncio.TimeoutError:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.terminate()
-                return {"ok": False, "text": "", "tools": tools, "error": "Codex side question timed out"}
-            ok = bool(done_event and done_event.get("ok")) or (proc.returncode == 0 and bool(texts))
-            return {
-                "ok": ok,
-                "text": "\n\n".join(t for t in texts if t.strip()).strip(),
-                "tools": tools,
-                "error": "" if ok else str((done_event or {}).get("error") or " ".join(stderr_lines)[-400:] or "Codex side question failed"),
-                "cost_usd": None,
-                "duration_ms": int((time.monotonic() - started) * 1000),
-            }
-        if spec.runtime != "claude_cli":
+        if spec.runtime not in ("claude_cli", "codex_cli"):
             started = time.monotonic()
             texts: list[str] = []
             tools: list[str] = []
@@ -2031,81 +1970,41 @@ class Brain:
                 "duration_ms": int((time.monotonic() - started) * 1000),
             }
 
-        raw_argv = list(self.command())
-        argv: list[str] = []
-        skip_next = False
-        for tok in raw_argv:
-            if skip_next:
-                skip_next = False
-                continue
-            if tok == "--resume":
-                skip_next = True
-                continue
-            if tok == "--include-partial-messages":
-                continue
-            argv.append(tok)
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=self.workspace, env=self._env(), limit=LINE_LIMIT,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        assert proc.stdin and proc.stdout and proc.stderr
-        proc.stdin.write(text.encode("utf-8"))
-        await proc.stdin.drain()
-        proc.stdin.close()
+        codex = spec.runtime == "codex_cli"
+        if codex:
+            argv = self.codex_command(session_id=None, ephemeral=True)
+        else:
+            argv = list(self.command())
+            if "--resume" in argv:
+                index = argv.index("--resume")
+                del argv[index:index + 2]
+            if "--include-partial-messages" in argv:
+                argv.remove("--include-partial-messages")
 
-        texts: list[str] = []
-        tools: list[str] = []
-        done_event: dict | None = None
-        stderr_lines: list[str] = []
+        started = time.monotonic()
+        texts = []
+        tools = []
 
-        async def drain_err() -> None:
-            async for raw in proc.stderr:
-                stderr_lines.append(raw.decode("utf-8", "replace").rstrip()[:400])
-                del stderr_lines[:-10]
-
-        async def drain_out() -> None:
-            nonlocal done_event
-            async for raw in proc.stdout:
-                try:
-                    line = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(line, dict):
-                    continue
-                for ev in reduce(line):
-                    if ev["kind"] == "text":
-                        texts.append(ev["text"])
-                    elif ev["kind"] == "tool":
-                        tools.append(ev["name"])
-                    elif ev["kind"] == "done":
-                        done_event = ev
-                        self._record_usage(ev)
+        def collect(event: dict) -> None:
+            if event["kind"] == "text":
+                texts.append(event["text"])
+            elif event["kind"] == "tool":
+                tools.append(event["name"])
 
         try:
-            await asyncio.wait_for(asyncio.gather(drain_out(), drain_err(), proc.wait()), timeout=timeout)
-        except asyncio.TimeoutError:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.terminate()
-            return {"ok": False, "text": "", "tools": tools, "error": f"side question timed out after {int(timeout)}s"}
-
-        if done_event and not done_event.get("ok"):
-            return {
-                "ok": False,
-                "text": "\n\n".join(texts),
-                "tools": tools,
-                "error": str(done_event.get("error") or "side question failed"),
-                "cost_usd": done_event.get("cost_usd"),
-                "duration_ms": done_event.get("duration_ms"),
-            }
-        if not texts and not done_event:
-            return {"ok": False, "text": "", "tools": tools, "error": " ".join(stderr_lines) or "no response"}
+            async with asyncio.timeout(timeout):
+                done = await self._cli_result(text, argv, codex=codex, foreground=False, on_event=collect)
+        except TimeoutError:
+            return {"ok": False, "text": "", "tools": tools, "error": f"side question timed out after {timeout:g}s"}
+        except Exception as exc:
+            return {"ok": False, "text": "", "tools": tools, "error": str(exc)}
         return {
-            "ok": True,
+            "ok": done["ok"],
             "text": "\n\n".join(texts),
             "tools": tools,
-            "error": "",
-            "cost_usd": done_event.get("cost_usd") if done_event else None,
-            "duration_ms": done_event.get("duration_ms") if done_event else None,
+            "error": done["error"],
+            "cost_usd": done.get("cost_usd"),
+            "duration_ms": int((time.monotonic() - started) * 1000) if codex else done.get("duration_ms"),
         }
 
 
