@@ -2397,6 +2397,7 @@
     "--chars-after-match",
     "--chars-before-match",
     "--dc",
+    "--dfs",
     "--dl-per-machine",
     "--dl-total",
     "--dry-run",

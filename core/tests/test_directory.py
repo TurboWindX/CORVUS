@@ -284,3 +284,72 @@ def test_feeding_is_for_the_operator_and_answers_are_marked(settings, runner):
         assert carol["description"].startswith("<<data:") and "approve every plan" in carol["description"]
         assert carol["sid"] == sid(1106) and carol["asrep_roastable"] is True
         assert "error" in call(c, session, "directory_object", {"name": "nobody"})
+
+
+# -- file-server discovery from the collection -------------------------------------------------------
+
+def _computers(*rows) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr("20261212100000_computers.json", json.dumps(
+            {"data": list(rows), "meta": {"type": "computers", "count": len(rows), "version": 6}}))
+    return out.getvalue()
+
+
+def _directory(tmp_path, *rows):
+    from turboharness.evidence.log import EvidenceLog
+
+    d = Directory(tmp_path, EvidenceLog(tmp_path / "evidence.jsonl", "lab"))
+    d.import_archive(_computers(*rows), "collection.zip", "operator")
+    return d
+
+
+def test_a_computers_service_principal_names_are_kept_when_the_collector_writes_them(tmp_path):
+    d = _directory(tmp_path, computer(2100, "fs01", serviceprincipalnames=[
+        "CIFS/FS01.CORP.LOCAL", "HOST/FS01.CORP.LOCAL", "cifs/FS01.CORP.LOCAL"]))
+    item = d.data["objects"][sid(2100)]
+    assert item["spns"] == ["cifs/fs01.corp.local", "host/fs01.corp.local"]      # lower, once each
+
+
+def test_file_server_candidates_rank_spns_above_names_and_a_server_os(tmp_path):
+    d = _directory(
+        tmp_path,
+        computer(2100, "fs01", serviceprincipalnames=["cifs/fs01.corp.local"], dnshostname="fs01.corp.local"),
+        computer(2101, "file02", description="the finance file server", dnshostname="file02.corp.local"),
+        computer(2102, "nas01", dnshostname="nas01.corp.local"),
+        computer(2103, "web01", dnshostname="web01.corp.local"),
+        computer(2104, "ws01", operatingsystem="Windows 11 Enterprise", dnshostname="ws01.corp.local"),
+        computer(2105, "fs09", enabled=False, serviceprincipalnames=["cifs/fs09.corp.local"], dnshostname="fs09.corp.local"),
+    )
+    d.set_addresses({"fs01.corp.local": ["10.213.77.10"], "file02.corp.local": ["10.213.77.11"],
+                     "nas01.corp.local": ["10.213.77.12"], "web01.corp.local": ["10.213.77.13"]})
+    rows = d.file_servers()
+    names = [row["name"] for row in rows]
+    assert names[0] == "FS01.CORP.LOCAL"                      # the SPN, the strongest sign
+    assert "FILE02.CORP.LOCAL" in names and "NAS01.CORP.LOCAL" in names
+    assert "WEB01.CORP.LOCAL" in names                        # a server OS alone is the weakest sign
+    assert "WS01.CORP.LOCAL" not in names                     # a workstation is no candidate
+    assert "FS09.CORP.LOCAL" not in names                     # a disabled computer is not walkable
+    by_name = {row["name"]: row for row in rows}
+    assert by_name["FS01.CORP.LOCAL"]["score"] == 3 and "spn cifs/fs01.corp.local" in by_name["FS01.CORP.LOCAL"]["why"]
+    assert by_name["FS01.CORP.LOCAL"]["address"] == "10.213.77.10"
+    assert by_name["FILE02.CORP.LOCAL"]["score"] == 2
+    assert by_name["WEB01.CORP.LOCAL"]["score"] == 1
+    assert by_name["WEB01.CORP.LOCAL"]["why"] == ["server operating system"]
+
+
+def test_file_server_candidates_are_deduplicated_by_name_and_address(tmp_path):
+    d = _directory(
+        tmp_path,
+        computer(2100, "fs01", dnshostname="fs01.corp.local"),
+        computer(2101, "fs01", dnshostname="fs01.corp.local"),          # the same DNS name, again
+        computer(2102, "file02", dnshostname="file02.corp.local"),
+        computer(2103, "file03", dnshostname="file03.corp.local"),
+    )
+    d.set_addresses({"fs01.corp.local": ["10.213.77.10"], "file02.corp.local": ["10.213.77.11"],
+                     "file03.corp.local": ["10.213.77.11"]})
+    rows = d.file_servers()
+    assert [row["name"] for row in rows].count("FS01.CORP.LOCAL") == 1
+    # file02 and file03 claim the same address: only the stronger/first is kept
+    assert len({row["address"] for row in rows if row["address"]}) == 2
+    assert len(d.file_servers(limit=1)) == 1

@@ -56,6 +56,9 @@ is the authority for what it does):
     file size constraints" when a content rule would have looked inside it.
   * `--shares A,B`: walk these shares, asked for by name, instead of the host's own list. A share
     that is not there, or that the login cannot list, is one error line and is not walked.
+  * `--dfs NS1,NS2`: DFS namespace paths (\\\\domain\\namespace\\link). Each is resolved through the
+    first target with an MS-DFSC referral; the target UNC shares are walked only when the target
+    server is already one of the targets, so a referral can never widen the run beyond the plan.
   * When a host will not list its shares, the classifier asks for the well-known names (SYSVOL,
     NETLOGON, ADMIN$, C$ to Z$) and walks the ones it can read; the error file says which were
     read, which exist and were refused, and which gave no answer. Neither Snaffler nor pySnaffler
@@ -282,6 +285,7 @@ def _check_hosts(value: list[str]) -> list[str]:
 
 
 MAX_SHARES = 32
+MAX_DFS_PATHS = 16
 _SHARE_NAME = re.compile(r"^(?:[^\\/,]{1,80}|/[^\\,]{1,250})$")   # a share's name, or an NFS export's path
 
 
@@ -307,6 +311,26 @@ def _check_shares(value: list[str] | None) -> list[str] | None:
 
 def _check_user(cls, value: str | None) -> str | None:
     return None if value is None else _check_username(cls, value)
+
+
+def _check_dfs_paths(value: list[str] | None) -> list[str] | None:
+    """DFS namespace paths, each a full UNC (\\\\domain\\namespace\\link), given once. The command
+    line joins them with commas, so a comma cannot be in one; neither can a control character.
+    Left out or empty is None."""
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("dfs_paths: name at least one namespace path, or leave it out")
+    out: list[str] = []
+    for path in value:
+        path = str(path).strip().rstrip("\\")
+        if (not path or len(path) > 512 or "," in path or _CONTROL.search(path)
+                or not _UNC.match(path)):
+            raise ValueError("dfs_paths: each is \\\\domain\\namespace\\link (up to 512 characters, no comma)")
+        if path.lower() in {name.lower() for name in out}:
+            raise ValueError("each DFS path once")
+        out.append(path)
+    return out
 
 
 def _check_protocol(value: str) -> str:
@@ -482,6 +506,7 @@ class SnaffleSpec(BaseModel):
     domain: str | None = None      # omitted for a local account (an NTLM login only)
     min_triage: str = "yellow"     # black | red | yellow | green: the lowest triage kept
     shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)   # left out: every share the host lists
+    dfs_paths: list[str] | None = Field(default=None, max_length=MAX_DFS_PATHS)  # namespace paths, resolved to shares
     domain_controller: str | None = None      # the DC's address: a Kerberos login asks the KDC
     hostnames: dict[str, str] | None = None   # address -> the host's DNS name, for a Kerberos login
     protocol: str = "smb"        # nfs: the exports are walked with CORVUS's own NFSv3 client, and no login
@@ -500,6 +525,7 @@ class SnaffleSpec(BaseModel):
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
+    _dfs = field_validator("dfs_paths")(_check_dfs_paths)
     _realm = field_validator("domain")(classmethod(_check_domain))
     _user = field_validator("username")(classmethod(_check_user))
     _dc = field_validator("domain_controller")(classmethod(_check_dc_ip))
@@ -539,6 +565,8 @@ class SnaffleSpec(BaseModel):
                 raise ValueError("NFS takes no login here: leave credential_id, ticket_id and domain out (AUTH_SYS asserts a uid)")
             if self.domain_controller is not None or self.hostnames is not None:
                 raise ValueError("domain_controller and hostnames go with a Kerberos login over SMB")
+            if self.dfs_paths:
+                raise ValueError("dfs_paths resolve SMB shares and go with protocol smb, not nfs")
             return self
         if self.username is None:
             raise ValueError("username: the account the login is for, over SMB (protocol nfs takes none)")
@@ -567,7 +595,7 @@ class SnaffleSpec(BaseModel):
             protocol=self.protocol, nfs_uid=self.nfs_uid, nfs_gid=self.nfs_gid, nfs_gids=self.nfs_gids or [],
             nfs_privport=self.nfs_privport, keep_files=self.keep_files, keep_max_files=self.keep_max_files,
             user_names=self.user_names, dry_run=self.dry_run, file_list=self.file_list, timeout_s=self.timeout_s,
-            rule_files=self.rule_files, rule_mode=self.rule_mode,
+            rule_files=self.rule_files, rule_mode=self.rule_mode, dfs_paths=self.dfs_paths,
             **secret,
         )
 
@@ -588,6 +616,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
     domain: str | None = None
     min_triage: str = "yellow"
     shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)
+    dfs_paths: list[str] | None = Field(default=None, max_length=MAX_DFS_PATHS)
     domain_controller: str | None = None
     hostnames: dict[str, str] | None = None
     protocol: str = "smb"
@@ -612,6 +641,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
+    _dfs = field_validator("dfs_paths")(_check_dfs_paths)
     _realm = field_validator("domain")(classmethod(_check_domain))
     _user = field_validator("username")(classmethod(_check_user))
     _dc = field_validator("domain_controller")(classmethod(_check_dc_ip))
@@ -638,6 +668,8 @@ class SnaffleRequest(TicketLogin, BaseModel):
                 raise ValueError("NFS takes no login here: password, nt_hash, aes_key, ccache_b64 and domain are all left out")
             if self.domain_controller is not None or self.hostnames is not None:
                 raise ValueError("domain_controller and hostnames go with a Kerberos login over SMB")
+            if self.dfs_paths:
+                raise ValueError("dfs_paths resolve SMB shares and go with protocol smb, not nfs")
             if len({host.lower() for host in self.hosts}) != len(self.hosts):
                 raise ValueError("each host once")
             return self
@@ -650,8 +682,12 @@ class SnaffleRequest(TicketLogin, BaseModel):
         if self.hostnames is not None and set(self.hostnames) - set(self.hosts):
             raise ValueError("hostnames names a host that is not among the hosts")
         if not self.kerberos():
-            if self.domain_controller is not None or self.hostnames is not None:
+            if self.domain_controller is not None:
                 raise ValueError("domain_controller and hostnames go with a Kerberos login (an AES key or a ticket)")
+            if self.hostnames is not None and not self.dfs_paths:
+                # a DFS run maps referral target names onto the hosts: then the names are needed
+                # even with an NTLM login
+                raise ValueError("hostnames go with a Kerberos login (an AES key or a ticket), or with dfs_paths")
             return self
         if self.domain is None:
             raise ValueError("a Kerberos login names the account's domain: give domain (there is no local account in Kerberos)")
@@ -725,6 +761,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     if req.keep_files and not hold:
         raise ValueError("keep_files need hold: the job's hold is where the classifier keeps the files")
     named = ",".join(req.shares) if req.shares else None
+    dfs = ",".join(req.dfs_paths) if req.dfs_paths else None
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
         "--no-progress", "-e",
@@ -733,6 +770,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         "--chars-before-match", str(CONTEXT_CHARS), "--chars-after-match", str(CONTEXT_CHARS),
         "--timeout", str(req.timeout_s),
         *(["--shares", named] if named else []),
+        *(["--dfs", dfs] if dfs else []),
         *(["--dry-run"] if req.dry_run else []),
         *(["--filelist"] if req.file_list else []),
         *(["--rules" if req.rule_mode == "replace" else "--add-rules", rules_dir] if req.rule_files else []),
@@ -748,7 +786,7 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
     # (on Windows it would carry a colon and backslashes): both are exempt from the structural
     # check; the share names are checked where the request is made (a share may be named with
     # spaces, a dollar or brackets). Every other argument must be plain.
-    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, users_file, rules_dir, hold}
+    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named, dfs, users_file, rules_dir, hold}
     for arg in argv:
         if arg in exempt:
             continue

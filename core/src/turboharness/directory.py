@@ -65,6 +65,14 @@ CONTAINERS = {"ous": "ou", "containers": "container", "gpos": "gpo"}
 # in WITH one directly -- cert_auth turns one into an NT hash and a ticket, and from then on the
 # account is held. Until that has run, a route over the account could not take its first step.
 USABLE_SECRETS = {"password", "key", "ticket"}
+# What makes a collected computer a file-server candidate without asking it anything: an SMB/file
+# service principal name (the strongest sign), a share-like name or description, or a server OS.
+# The OS alone is the weakest: every Windows Server answers it, so it only ranks a computer when
+# nothing better does.
+FILE_SERVICE_SPN = ("cifs/", "smb/", "file/", "netdfs/", "dfs/")
+FILE_SERVER_NAME = re.compile(r"^(?:fs|file|files|filr|nas|storage)(?:[-_.0-9]|$)")
+FILE_SERVER_DESC = ("file server", "fileserver", "file-server", "nas", "dfs")
+MAX_FILE_SERVER_ROWS = 256
 
 
 class DirectoryError(ValueError):
@@ -224,6 +232,16 @@ class Directory:
             ):
                 if isinstance(props.get(source), bool):
                     item[key] = props[source]
+            # The SPN strings, when the collector wrote them (bloodhound-ce-python does, apart from
+            # the hasspn bool): a computer with cifs/ or smb/ is a file server candidate. Older
+            # collectors write only the bool, and file_servers() falls back to the other signs.
+            spns = props.get("serviceprincipalnames")
+            if isinstance(spns, str):
+                spns = [spns]
+            if isinstance(spns, list):
+                kept = sorted({_text(spn).strip().lower() for spn in spns if _text(spn).strip()})
+                if kept:
+                    item["spns"] = kept[:64]
             if isinstance(row.get("IsDC"), bool):
                 item["dc"] = row["IsDC"]
             if isinstance(props.get("lastlogontimestamp"), (int, float)) and props["lastlogontimestamp"] > 0:
@@ -382,6 +400,69 @@ class Directory:
             if "." in name and not name.replace(".", "").isdigit():
                 names.append(name)
         return names
+
+    def file_servers(self, limit: int | None = None) -> list[dict]:
+        """Collected computers that look like file servers, strongest first.
+
+        A candidate needs a sign found in the collection alone: an SMB/file SPN (`cifs/`, `smb/`,
+        `file/`, `netdfs/`), a share-like short name (fs01, file02, nas01), a description that says
+        file server or NAS, or a server operating system. The OS is the weakest sign and only
+        ranks a computer: it is kept because a collected domain often has no SPN strings at all
+        (older collectors write only `hasspn`). Disabled computers and duplicates -- the same DNS
+        name or the same address twice -- are left out. `address` is the one the collector resolved
+        (set_addresses); a candidate without one cannot be walked and the caller drops it.
+
+        Rows: {sid, name, dns, address, addresses, why: [sign, ...], score}. Read-only; nothing
+        is asked of any host."""
+        rows: list[dict] = []
+        for sid, item in self.data["objects"].items():
+            if item.get("t") != "computer" or item.get("enabled") is False:
+                continue
+            why: list[str] = []
+            score = 0
+            for spn in item.get("spns") or []:
+                if spn.startswith(FILE_SERVICE_SPN):
+                    score = max(score, 3)
+                    why.append("spn " + spn)
+                    break
+            dns = str(item.get("dns") or "").strip().lower().rstrip(".")
+            short = (dns or str(item.get("name") or "")).split(".")[0].lower()
+            if FILE_SERVER_NAME.match(short):
+                score = max(score, 2)
+                why.append("name like a file server")
+            description = str(item.get("desc") or "").lower()
+            if any(word in description for word in FILE_SERVER_DESC):
+                score = max(score, 2)
+                why.append("description says file server")
+            os_name = str(item.get("os") or "").lower()
+            if "server" in os_name and not ("windows 10" in os_name or "windows 11" in os_name):
+                score = max(score, 1)
+                why.append("server operating system")
+            if score == 0:
+                continue
+            name = dns or str(item.get("name") or sid)
+            rows.append({
+                "sid": sid, "name": str(item.get("name") or name), "dns": dns or None,
+                "address": str(item.get("address") or "") or None,
+                "addresses": list(item.get("addresses") or []),
+                "why": why, "score": score,
+            })
+        # Strongest first; at one strength a candidate with an address first, so that when two
+        # objects are the same host the one that can actually be walked survives the dedupe.
+        rows.sort(key=lambda row: (-row["score"], 0 if row["address"] else 1, row["name"].lower()))
+        kept: list[dict] = []
+        seen_names: set[str] = set()
+        seen_addresses: set[str] = set()
+        for row in rows:
+            name = str(row["dns"] or row["name"]).lower()
+            address = row["address"] or ""
+            if name in seen_names or (address and address in seen_addresses):
+                continue
+            seen_names.add(name)
+            if address:
+                seen_addresses.add(address)
+            kept.append(row)
+        return kept[:limit] if limit is not None else kept[:MAX_FILE_SERVER_ROWS]
 
     def set_addresses(self, addresses: dict, operator: str = "runner") -> dict:
         """Give the collected computers the addresses their names resolved to. `addresses` is

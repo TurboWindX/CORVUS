@@ -1607,3 +1607,107 @@ def test_the_plan_takes_the_operators_rules_and_refuses_them_from_the_assistant(
 
     shown = asyncio.run(asked_of_the_assistant())
     assert "rule_files" not in shown and "rule_mode" not in shown and "hosts" in shown and "timeout_s" in shown
+
+
+# -- DFS namespace paths -----------------------------------------------------------------------------
+
+DFS = "\\\\corp.example\\dfs\\finance"
+DFS2 = "\\\\corp.example\\dfs\\hr"
+
+
+def test_dfs_paths_ride_the_classifier_command():
+    req = _req(dfs_paths=[DFS, DFS2])
+    argv = snaffle.build_argv(req, out_dir="/ws/out", base="/ws/dl")
+    assert argv[argv.index("--dfs") + 1] == DFS + "," + DFS2
+    assert "--shares" not in argv                                # DFS paths are shares of their own
+    assert "--dfs" not in snaffle.build_argv(_req(), out_dir="/ws/out", base="/ws/dl")
+
+
+def test_what_dfs_paths_refuse():
+    for bad in ("corp.example\\dfs", "\\\\corp.example", "\\\\corp.example\\", DFS + "," + DFS2,
+                "\\\\corp.example\\dfs\\finance\x00"):
+        with pytest.raises(ValidationError):
+            _req(dfs_paths=[bad])
+    with pytest.raises(ValidationError):          # the same path twice, in another letter case
+        _req(dfs_paths=[DFS, DFS.lower()])
+    with pytest.raises(ValidationError):          # SMB shares, not NFS exports
+        _req(dfs_paths=[DFS], protocol="nfs", password=None, username=None, domain=None)
+
+
+def test_a_plan_can_name_dfs_paths_and_they_are_on_record(settings, runner):
+    c = client(settings, runner)
+    credential = _ready(c)
+    body = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+            "credential_id": credential, "dfs_paths": [DFS, DFS2]}
+    plan = c.post("/api/snaffle", json=body, headers=_h(c))
+    assert plan.status_code == 200, plan.text
+    plan = plan.json()
+    assert f"--dfs {DFS},{DFS2} " in plan["steps"][0]["command"]
+    done = _run(c, **body)
+    assert done["status"] == "done", done["steps"][0].get("error")
+    assert runner.snaffles[-1].dfs_paths == [DFS, DFS2]
+    created = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert created["dfs_paths"] == [DFS, DFS2]
+    for bad in ({"dfs_paths": ["corp.example\\dfs"]}, {"dfs_paths": [DFS + "," + DFS2]}):
+        assert c.post("/api/snaffle", json={**body, **bad}, headers=_h(c)).status_code == 422
+
+
+# -- file-server targets discovered from the collected directory -------------------------------------
+
+def _collected(c) -> None:
+    from test_directory import collection
+
+    c.post("/api/directory/import", content=collection(), headers={"X-Filename": "bh.zip",
+                                                                  "X-Operator-Token": c.token})
+    # dc01 resolves to the excluded gateway address, so the scope policy drops it
+    c.harness.directory.set_addresses({
+        "web01.corp.local": ["10.213.77.10"],
+        "file01.corp.local": ["10.213.77.11"],
+        "dc01.corp.local": ["10.213.77.2"],
+    })
+
+
+def test_a_plan_can_take_its_hosts_from_the_collected_directory(settings, runner):
+    c = client(settings, runner)
+    credential = _ready(c)
+    _collected(c)
+    body = {"username": "jdoe", "domain": "corp.example", "credential_id": credential,
+            "hosts_from_directory": True}
+    plan = c.post("/api/snaffle", json=body, headers=_h(c))
+    assert plan.status_code == 200, plan.text
+    plan = plan.json()
+    # file01 (a file-server-like name) ranks above web01 (server OS alone); the gateway is out of scope
+    assert plan["targets"] == ["10.213.77.11/32", "10.213.77.10/32"]
+    assert "3 file-server candidates" in plan["note"] and "2 in scope" in plan["note"]
+    done = _run(c, **body)
+    assert done["status"] == "done", done["steps"][0].get("error")
+    assert runner.snaffles[-1].hosts == ["10.213.77.11", "10.213.77.10"]
+    created = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert created["hosts_from_directory"] is True and created["discovered"] == 2
+
+
+def test_directory_discovery_and_named_hosts_are_merged(settings, runner):
+    c = client(settings, runner)
+    credential = _ready(c)
+    _collected(c)
+    body = {"hosts": ["10.213.77.10"], "username": "jdoe", "domain": "corp.example",
+            "credential_id": credential, "hosts_from_directory": True}
+    plan = c.post("/api/snaffle", json=body, headers=_h(c))
+    assert plan.status_code == 200, plan.text
+    # the named host stays first, then the discovered one; .10 is not added twice
+    assert plan.json()["targets"] == ["10.213.77.10/32", "10.213.77.11/32"]
+
+
+def test_directory_discovery_needs_a_collected_directory_with_addresses(settings, runner):
+    c = client(settings, runner)
+    credential = _ready(c)
+    body = {"username": "jdoe", "domain": "corp.example", "credential_id": credential,
+            "hosts_from_directory": True}
+    refused = c.post("/api/snaffle", json=body, headers=_h(c))
+    assert refused.status_code == 422 and "collect" in refused.json()["detail"]
+    from test_directory import collection
+
+    c.post("/api/directory/import", content=collection(), headers={"X-Filename": "bh.zip",
+                                                                  "X-Operator-Token": c.token})
+    refused = c.post("/api/snaffle", json=body, headers=_h(c))
+    assert refused.status_code == 422 and "resolve" in refused.json()["detail"]

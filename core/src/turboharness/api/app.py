@@ -628,13 +628,15 @@ class PullFileBody(BaseModel):
 
 
 class SnaffleBody(BaseModel):
-    hosts: list[str]              # the hosts whose shares are classified (addresses): the policy targets
+    hosts: list[str] = []         # the hosts whose shares are classified (addresses): the policy targets
     username: str | None = None   # SMB: the account; NFS: none (AUTH_SYS asserts a uid)
     credential_id: str | None = None  # a depot login that can read the shares: a password, an NT hash or an AES key
     ticket_id: str | None = None      # or a depot Kerberos ticket, with domain_controller and hostnames
     domain: str | None = None
     min_triage: str = "yellow"    # the lowest triage kept: black | red | yellow | green
     shares: list[str] | None = None  # left out: every share the hosts list; given: only these, by name
+    dfs_paths: list[str] | None = None  # DFS namespace paths resolved to target shares on these hosts
+    hosts_from_directory: bool = False  # also walk the file-server candidates the collected directory holds
     domain_controller: str | None = None  # the DC's address: an AES key or a ticket logs in with Kerberos
     hostnames: dict[str, str] | None = None  # address -> the host's DNS name, for a Kerberos login
     protocol: str = "smb"       # nfs: the exports are walked with CORVUS's own NFSv3 client, and no login
@@ -1728,6 +1730,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             created = create_snaffle(
                 harness.playbooks, body.hosts, body.username, body.credential_id,
                 domain=body.domain, min_triage=body.min_triage, shares=body.shares,
+                dfs_paths=body.dfs_paths, hosts_from_directory=body.hosts_from_directory,
                 ticket_id=body.ticket_id, domain_controller=body.domain_controller, hostnames=body.hostnames,
                 protocol=body.protocol, nfs_uid=body.nfs_uid, nfs_gid=body.nfs_gid, nfs_gids=body.nfs_gids,
                 nfs_privport=body.nfs_privport, keep_files=body.keep_files, keep_max_files=body.keep_max_files,

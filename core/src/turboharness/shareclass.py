@@ -235,11 +235,14 @@ front of a UTF-16 file's text rode into the line. In three of the four the walk'
 had answered to the wrong call: the stand-ins now have impacket's signatures, and the lab is what
 decides.
 
-STILL NOT WHAT SNAFFLER.EXE DOES: it finds its targets in the directory and follows DFS; it
-caps a kept file at 10 MB (-l), where this keeps any size the disk can take (KEEPING FILES); it collects the
-account names itself (-u), where the plan passes them (ACCOUNT NAMES); it reads a config file
-(-z) and writes JSON (-t). A dry run and a listing are not Snaffler.exe's at all (the tool this one
-replaces had them, under the same names, with -l for the listing: here -l is Snaffler's own).
+STILL NOT WHAT SNAFFLER.EXE DOES: it caps a kept file at 10 MB (-l), where this keeps any size the
+disk can take (KEEPING FILES); it collects the account names itself (-u), where the plan passes
+them (ACCOUNT NAMES); it reads a config file (-z) and writes JSON (-t). A dry run and a listing
+are not Snaffler.exe's at all (the tool this one replaces had them, under the same names, with -l
+for the listing: here -l is Snaffler's own). It DOES now follow DFS (--dfs: MS-DFSC referrals,
+targets limited to the plan's hosts) and the plan can take its hosts from the collected directory
+(acting_snaffle.py: hosts_from_directory); WHAT SNAFFLER.EXE STILL DOES THAT THIS DOES NOT: it
+finds its targets in the directory itself and collects the account names itself, as above.
 
 AN OPERATOR'S OWN RULES (read_rule_files, _check_rule). Rules an operator hands a plan are read by
 the same reader as a directory of Snaffler's, strictly: whole, each key one this engine reads, each
@@ -271,6 +274,7 @@ import pathlib
 import queue
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import threading
@@ -304,6 +308,15 @@ NO_SUCH_SHARE = {0xC00000CC, 0xC0000034}
 WELL_KNOWN = ("SYSVOL", "NETLOGON", "ADMIN$") + tuple(chr(c) + "$" for c in range(ord("C"), ord("Z") + 1))
 # an SCCM content library, by the two names it has (a share's, or a directory inside one)
 SCCM = ("SCCMContentLib", "SCCMContentLib$")
+# DFS referral (MS-DFSC): the IOCTL over SMB2 IPC$, and the referral versions this reads. A DFS
+# namespace path is resolved into the target UNC shares it names; every target must already be one
+# of the run's hosts (the plan's policy targets), or it is not touched.
+FSCTL_DFS_GET_REFERRALS = 0x00060194
+DFS_MAX_LEVEL = 4
+DFS_MAX_PATHS = 16
+DFS_MAX_RESOLVED = 64          # shares resolved per host: a bound on what a server may return
+DFS_ENTRY_TARGET = "target"
+DFS_ENTRY_NAME_LIST = "name_list"
 
 
 # -- the rules, as data -----------------------------------------------------------------------
@@ -916,6 +929,207 @@ def root_of(session, host: str, share: str) -> str:
     return session.root(share) if hasattr(session, "root") else "\\\\" + host + chr(92) + share
 
 
+# -- DFS referrals (MS-DFSC) ------------------------------------------------------------------------
+#
+# A DFS namespace path (\\domain\namespace\link) is not a share on the host it names: the host
+# answers a referral request with the UNC shares that hold the data. The request is one SMB2 IOCTL
+# (FSCTL_DFS_GET_REFERRALS) on IPC$; the response is the referral header and its entries, with the
+# strings at offsets from each entry's start. Only entries that name a target are walked; a domain
+# or DC referral (a name list) is reported, not followed (it names other servers, not shares).
+# Nothing here connects anywhere: resolve_dfs() only maps referrals onto hosts the plan already
+# allowed.
+
+_DFS_PATH = re.compile(r"^\\\\[^\\/\x00-\x1f\x7f]+\\[^\\/\x00-\x1f\x7f]+(?:\\[^\\\x00-\x1f\x7f]*)?$")
+
+
+def dfs_path(value: str) -> str:
+    """A DFS namespace path as the referral request wants it: one leading backslash, then
+    domain\\namespace\\link. The input is the UNC form (\\\\domain\\namespace\\link)."""
+    value = str(value).strip().rstrip("\\")
+    if not value or len(value) > 512 or "," in value or not _DFS_PATH.match(value):
+        raise ValueError("a DFS path is \\\\domain\\namespace\\link (up to 512 characters, no comma)")
+    return "\\" + value.lstrip("\\")
+
+
+def dfs_request(path: str, level: int = DFS_MAX_LEVEL) -> bytes:
+    """REQ_GET_DFS_REFERRAL (MS-DFSC 2.2.2): the highest version understood, then the path as a
+    null-terminated UTF-16LE string."""
+    if level not in (1, 2, 3, 4):
+        raise ValueError("a DFS referral level is 1 to 4")
+    return struct.pack("<H", level) + dfs_path(path).encode("utf-16-le") + b"\x00\x00"
+
+
+def _utf16_at(buffer: bytes, offset: int, limit: int | None = None) -> tuple[str | None, int]:
+    """The null-terminated UTF-16LE string at `offset`, and the offset just past its terminator.
+    None when the offset is zero or past the entry (an absent string, not an empty one)."""
+    end = len(buffer) if limit is None else min(limit, len(buffer))
+    if offset <= 0 or offset + 2 > end:
+        return None, offset
+    stop = offset
+    while stop + 1 < end and buffer[stop:stop + 2] != b"\x00\x00":
+        stop += 2
+    try:
+        text = buffer[offset:stop].decode("utf-16-le", errors="replace")
+    except UnicodeDecodeError:  # pragma: no cover -- errors="replace" makes this unreachable
+        text = ""
+    return text, min(stop + 2, end)
+
+
+def parse_dfs_response(data: bytes) -> dict:
+    """RESP_GET_DFS_REFERRAL (MS-DFSC 2.2.4) -> {path_consumed, number_of_referrals, flags,
+    entries}. Each entry is either a target ({kind: "target", network_address, dfs_path,
+    alt_path, server_type, flags, ttl, version}) or a domain/DC name list ({kind: "name_list",
+    special_name, expanded_names}). A malformed response is a ValueError, never a partial walk."""
+    data = bytes(data or b"")
+    if len(data) < 8:
+        raise ValueError("a DFS referral response is shorter than its 8-byte header")
+    path_consumed, count, flags = struct.unpack_from("<HHI", data, 0)
+    entries: list[dict] = []
+    at = 8
+    for number in range(count):
+        if at + 4 > len(data):
+            raise ValueError("DFS referral entry %d runs past the response" % (number + 1))
+        version, size = struct.unpack_from("<HH", data, at)
+        if size < 4 or at + size > len(data):
+            raise ValueError("DFS referral entry %d (version %d, size %d) runs past the response"
+                             % (number + 1, version, size))
+        entry = data[at:at + size]
+        if version == 1:
+            if size < 8:
+                raise ValueError("DFS referral entry %d is shorter than a version 1 entry" % (number + 1))
+            server_type, entry_flags = struct.unpack_from("<HH", entry, 4)
+            share, _ = _utf16_at(entry, 8)
+            entries.append({"kind": DFS_ENTRY_TARGET, "version": 1, "size": size,
+                            "server_type": server_type, "flags": entry_flags, "ttl": 0,
+                            "dfs_path": None, "alt_path": None, "network_address": share})
+        elif version == 2:
+            if size < 22:
+                raise ValueError("DFS referral entry %d is shorter than a version 2 entry" % (number + 1))
+            server_type, entry_flags = struct.unpack_from("<HH", entry, 4)
+            ttl = struct.unpack_from("<I", entry, 12)[0]
+            path_off, alt_off, net_off = struct.unpack_from("<HHH", entry, 16)
+            entries.append({"kind": DFS_ENTRY_TARGET, "version": 2, "size": size,
+                            "server_type": server_type, "flags": entry_flags, "ttl": ttl,
+                            "dfs_path": _utf16_at(entry, path_off, size)[0],
+                            "alt_path": _utf16_at(entry, alt_off, size)[0],
+                            "network_address": _utf16_at(entry, net_off, size)[0]})
+        elif version in (3, 4):
+            if size < 18:
+                raise ValueError("DFS referral entry %d is shorter than a version 3 entry" % (number + 1))
+            server_type, entry_flags = struct.unpack_from("<HH", entry, 4)
+            ttl = struct.unpack_from("<I", entry, 8)[0]
+            first, second, third = struct.unpack_from("<HHH", entry, 12)
+            if entry_flags & 0x0002:   # NameListReferral: a domain or DC referral, not a share
+                special, _ = _utf16_at(entry, first, size)
+                expanded, cursor = [], third
+                for _ in range(second):
+                    name, cursor = _utf16_at(entry, cursor, size)
+                    if not name:
+                        break
+                    expanded.append(name)
+                entries.append({"kind": DFS_ENTRY_NAME_LIST, "version": version, "size": size,
+                                "server_type": server_type, "flags": entry_flags, "ttl": ttl,
+                                "special_name": special, "expanded_names": expanded})
+            else:
+                entries.append({"kind": DFS_ENTRY_TARGET, "version": version, "size": size,
+                                "server_type": server_type, "flags": entry_flags, "ttl": ttl,
+                                "dfs_path": _utf16_at(entry, first, size)[0],
+                                "alt_path": _utf16_at(entry, second, size)[0],
+                                "network_address": _utf16_at(entry, third, size)[0]})
+        else:
+            raise ValueError("DFS referral entry %d is version %d, which this reads not (1 to 4)"
+                             % (number + 1, version))
+        at += size
+    return {"path_consumed": path_consumed, "number_of_referrals": count, "flags": flags, "entries": entries}
+
+
+def _target_share(network_address: str | None) -> tuple[str, str] | None:
+    """A referral's NetworkAddress (\\\\server\\share, sometimes with one leading backslash or a
+    deeper path) -> (server, share). None when it names no share this asks for: the server or the
+    share empty, a control character in either, or a share beyond SMB's 80 characters."""
+    if not network_address:
+        return None
+    parts = [part for part in str(network_address).strip().lstrip("\\").split("\\") if part != ""]
+    if len(parts) < 2:
+        return None
+    server, share = parts[0].strip(), parts[1].strip()
+    if not server or not share or len(share) > 80:
+        return None
+    if re.search(r"[\x00-\x1f\x7f]", server + share):
+        return None
+    return server, share
+
+
+def _target_address(network_host: str, allowed: dict[str, str],
+                    by_name: dict[str, str], short: dict[str, list[str]]) -> str | None:
+    """The allowed address a referral target names, or None. It matches an address the plan
+    allowed directly, a configured DNS name, or a short name that one configured host bears."""
+    host = network_host.strip().rstrip(".").lower()
+    if host in allowed:
+        return allowed[host]
+    address = by_name.get(host)
+    if address and address.lower() in allowed:
+        return allowed[address.lower()]
+    hits = short.get(host.split(".")[0], [])
+    if len(set(hits)) == 1 and hits[0].lower() in allowed:
+        return allowed[hits[0].lower()]
+    return None
+
+
+def resolve_dfs(session, paths: list[str], hosts: list[str],
+                names: dict[str, str] | None = None) -> tuple[dict[str, list[str]], list[str]]:
+    """Ask `session` (a DFS root target, normally the domain controller) for every path's
+    referral, and map each target UNC share onto the run's hosts. Returns ({address: [share, ...]},
+    [error line, ...]).
+
+    The scope fence is here: a referral to a server that is not one of `hosts` (the plan's policy
+    targets, whatever their DNS names) is refused and never connected to. A domain/DC referral (a
+    name list, not a share) is reported and not followed: the caller names a namespace server."""
+    allowed = {str(host).strip().lower(): str(host) for host in hosts}
+    by_name = {str(name).strip().lower().rstrip("."): str(address)
+               for address, name in (names or {}).items()}
+    short: dict[str, list[str]] = collections.defaultdict(list)
+    for name, address in by_name.items():
+        short[name.split(".")[0]].append(address)
+    server = getattr(session, "host", None) or (hosts[0] if hosts else "dfs")
+    extra: dict[str, list[str]] = {}
+    said: list[str] = []
+    capped = False
+    for path in paths:
+        try:
+            response = session.dfs_referrals(path)
+        except Exception as exc:  # noqa: BLE001 -- one path's failure is a line, not the run's end
+            said.append(error_line(server, "DFS %s: %s" % (path, reason(exc))))
+            continue
+        for entry in response.get("entries") or []:
+            if entry.get("kind") == DFS_ENTRY_NAME_LIST:
+                named = entry.get("expanded_names") or []
+                said.append(error_line(server, "DFS %s: a domain/DC referral%s, not a share: ask a namespace "
+                                       "server for the link" % (path, (" to " + ", ".join(named[:4])) if named else "")))
+                continue
+            target = _target_share(entry.get("network_address"))
+            if target is None:
+                said.append(error_line(server, "DFS %s: a referral target with no share (%r)"
+                                       % (path, entry.get("network_address"))))
+                continue
+            network_host, share = target
+            address = _target_address(network_host, allowed, by_name, short)
+            if address is None:
+                said.append(error_line(server, "DFS %s: target %s is not one of the plan's hosts (scope): "
+                                       "not walked" % (path, network_host)))
+                continue
+            shares = extra.setdefault(address, [])
+            if len(shares) >= DFS_MAX_RESOLVED:
+                if not capped:
+                    said.append(error_line(server, "DFS: a host resolved more than %d shares; the rest are "
+                                           "not walked" % DFS_MAX_RESOLVED))
+                    capped = True
+                continue
+            if share.lower() not in {name.lower() for name in shares}:
+                shares.append(share)
+    return {address: shares for address, shares in extra.items() if shares}, said
+
+
 class ImpacketHost:
     """One SMB session to one host: list shares, list a directory, read a file. impacket is
     imported here and only here."""
@@ -953,6 +1167,22 @@ class ImpacketHost:
         except Exception:  # noqa: BLE001 -- closing a broken session is best effort
             pass
         self.conn = None
+
+    def dfs_referrals(self, path: str) -> dict:
+        """The referral for a DFS namespace path (MS-DFSC): one IOCTL on IPC$, parsed. SMB1 has no
+        such IOCTL; the run says so rather than reporting an empty namespace."""
+        server = self.conn.getSMBServer()
+        if not hasattr(server, "ioctl"):
+            raise ValueError("DFS referrals need an SMB2 or SMB3 connection, and this host speaks SMB1")
+        tree = self.conn.connectTree("IPC$")
+        try:
+            # FSCTL_DFS_GET_REFERRALS: no input file, the REQ_GET_DFS_REFERRAL as the input blob
+            raw = server.ioctl(tree, None, FSCTL_DFS_GET_REFERRALS, 0, dfs_request(path),
+                               maxOutputResponse=65535)
+        finally:
+            with contextlib.suppress(Exception):
+                self.conn.disconnectTree(tree)
+        return parse_dfs_response(raw)
 
     def list_shares(self) -> list[tuple[str, str]]:
         """The host's own list (NetShareEnum over srvsvc): the disk shares, hidden ones included,
@@ -1062,8 +1292,13 @@ class Options:
     def __init__(self, *, maxfile: int = 10 * MIB, before: int = 0, after: int = 0,
                  shares: list[str] | None = None, known_shares: bool = True,
                  keep_dir: pathlib.Path | None = None, keep_limit: int = KEEP_LIMIT, keep_count: int = KEEP_COUNT,
-                 dry_run: bool = False, filelist: bool = False, disk_reserve: int = DISK_RESERVE) -> None:
+                 dry_run: bool = False, filelist: bool = False, disk_reserve: int = DISK_RESERVE,
+                 dfs_paths: list[str] | None = None) -> None:
         self.maxfile, self.before, self.after, self.shares = maxfile, before, after, list(shares or [])
+        # DFS namespace paths (--dfs) and the shares they resolved to, by host address. A host
+        # with resolved shares walks those, as if --shares had named them.
+        self.dfs_paths = list(dfs_paths or [])
+        self.extra_shares: dict[str, list[str]] = {}
         self.known_shares = known_shares
         # keeping matched files (-m): streamed into keep_dir; keep_limit bytes each at most when one is
         # given with -l (0: none), keep_count of them, and the disk must have room for each
@@ -1139,9 +1374,10 @@ def classify_host(session, host: str, rules: RuleSet, opt: Options, out: queue.Q
                   gate: threading.Semaphore | None = None, stats: Stats | None = None) -> None:
     """Walk one host's shares and queue ("hit", line) or ("error", line) for everything found."""
     stats = stats if stats is not None else Stats()
-    if opt.shares:
+    requested = list(dict.fromkeys([*opt.shares, *opt.extra_shares.get(host, [])]))
+    if requested:
         found = []
-        for share in opt.shares:
+        for share in requested:
             answer = _ask(session, share)
             if answer is True:
                 found.append(share)
@@ -1751,6 +1987,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-b", "--base-path", default="snaffler_downloads", help="accepted and created; unused")
     parser.add_argument("-o", "--out-file", default=".", help="where the two files are written")
     parser.add_argument("--shares", default="", help="share names to walk, comma-separated, instead of the host's list")
+    parser.add_argument("--dfs", default="",
+                        help="DFS namespace paths (\\\\domain\\namespace\\link), comma-separated: resolve each "
+                             "through a host and walk the target shares, only on the hosts given")
     parser.add_argument("--no-known-shares", action="store_true",
                         help="when the host will not list its shares, do not ask for the well-known names")
     parser.add_argument("--dc", default="",
@@ -1800,6 +2039,20 @@ def main(argv: list[str] | None = None) -> int:
     if need:
         print("shareclass: %s" % need, file=sys.stderr)
         return 2
+    try:
+        dfs_paths = [path.strip() for path in args.dfs.split(",") if path.strip()]
+        if len(dfs_paths) > DFS_MAX_PATHS:
+            raise ValueError("--dfs takes at most %d namespace paths" % DFS_MAX_PATHS)
+        for path in dfs_paths:
+            dfs_path(path)  # validated here, before anything is asked of any host
+    except ValueError as exc:
+        print("shareclass: %s" % exc, file=sys.stderr)
+        return 2
+    if dfs_paths and login.get("nfs"):
+        # a referral is asked over SMB and names SMB shares; an NFS run has neither
+        print("shareclass: --dfs resolves SMB shares and goes with an SMB login, not an NFS URL",
+              file=sys.stderr)
+        return 2
     if args.dry_run and (args.keep or args.users):
         # both need a file's bytes, and a dry run opens none: said before anything is asked of a host
         print("shareclass: --dry-run opens no file, so it can keep none (-m) and look for no account name "
@@ -1826,9 +2079,28 @@ def main(argv: list[str] | None = None) -> int:
                   known_shares=not args.no_known_shares,
                   keep_dir=pathlib.Path(args.keep) if args.keep else None,
                   keep_limit=args.keep_limit, keep_count=args.keep_count,
-                  dry_run=args.dry_run, filelist=args.filelist)
+                  dry_run=args.dry_run, filelist=args.filelist, dfs_paths=dfs_paths)
     if opt.keep_dir is not None:
         opt.keep_dir.mkdir(parents=True, exist_ok=True)
+    # A DFS referral is asked once, through the first host (a domain controller or a namespace
+    # server: the plan says so), before the walks start: every resolved target has to be one of
+    # the hosts already allowed, and a host's walk then sees the shares resolved for it.
+    dfs_said: list[str] = []
+    if opt.dfs_paths:
+        session = None
+        try:
+            session = make_host(hosts[0], login, names.get(hosts[0], ""), args.timeout)
+            session.connect()
+            opt.extra_shares, dfs_said = resolve_dfs(session, opt.dfs_paths, hosts, names)
+        except Exception as exc:  # noqa: BLE001 -- one failed referral source is said, and the walk goes on
+            said = str(exc) if login.get("nfs") else explain(exc, login, getattr(session, "name", hosts[0]))
+            dfs_said.append(error_line(hosts[0], "DFS referrals could not be asked: " + said))
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:  # noqa: BLE001 -- closing a broken session is best effort
+                    pass
     found: queue.Queue = queue.Queue()
     gate = threading.Semaphore(max(args.dl_total, 1))
     stats, lock = Stats(), threading.Lock()
@@ -1872,6 +2144,11 @@ def main(argv: list[str] | None = None) -> int:
                    if opt.filelist else None)
         pool = stack.enter_context(concurrent.futures.ThreadPoolExecutor(
             max_workers=max(min(args.worker_count, len(hosts)), 1)))
+        for text in dfs_said:
+            # a refused or failed referral is the operator's to see, with or without -e
+            if errors is not None:
+                errors.write(text + "\r\n")
+            print(text, file=sys.stderr)
         for name in hosts:
             pool.submit(one, name)
         ended = 0

@@ -125,6 +125,7 @@ acting.register(Acting(
         "keep_files": spec.keep_files,
         "user_names": len(spec.user_names or []),
         "dry_run": spec.dry_run, "file_list": spec.file_list, "timeout_s": spec.timeout_s,
+        "dfs_paths": len(spec.dfs_paths or []),
         "rule_mode": spec.rule_mode if spec.rule_files else None, "rule_files": len(spec.rule_files or []),
     },
     run=lambda runner, request: runner.run_snaffle(request),
@@ -134,7 +135,7 @@ acting.register(Acting(
 
 def create_snaffle(
     engine,
-    hosts: list[str],
+    hosts: list[str] | None = None,
     username: str | None = None,
     credential_id: str | None = None,
     *,
@@ -147,6 +148,8 @@ def create_snaffle(
     domain: str | None = None,
     min_triage: str = "yellow",
     shares: list[str] | None = None,
+    dfs_paths: list[str] | None = None,
+    hosts_from_directory: bool = False,
     keep_files: bool = False,
     keep_max_files: int = snaffle.KEEP_FILES,
     user_names: list[str] | None = None,
@@ -208,10 +211,60 @@ def create_snaffle(
         user_names = directory.interesting_users()["users"]
         if not user_names:
             raise PlaybookError("the collected directory has no account Snaffler's tests pick (adminCount, a password that never expires, no pre-authentication, delegation, or a service-like name)")
+    requested_hosts = list(hosts or [])
+    discovered: list[dict] = []
+    discovery_note = ""
+    if hosts_from_directory:
+        if protocol == "nfs":
+            raise PlaybookError("hosts_from_directory discovers SMB file servers: it goes with protocol smb")
+        directory = getattr(engine, "directory", None)
+        if directory is None or not directory.loaded:
+            raise PlaybookError("hosts_from_directory needs a collected directory: collect one first")
+        candidates = [row for row in directory.file_servers() if row.get("address")]
+        if not candidates:
+            raise PlaybookError("the collected directory has no file-server candidate with an address: "
+                               "resolve the collected computers first (resolve), or name the hosts")
+        action_class_for_discovery = snaffle.NFS_ACTION_CLASS if protocol == "nfs" else snaffle.ACTION_CLASS
+        scope_for_discovery = engine._scope()
+        in_scope: list[dict] = []
+        for row in candidates:
+            try:
+                part = scope_for_discovery.partition(row["address"], action_class_for_discovery)
+            except ValueError:
+                continue
+            if part.networks(Verdict.allow) + part.networks(Verdict.ask):
+                if row["address"].lower() not in {seen["address"].lower() for seen in in_scope}:
+                    in_scope.append(row)
+        if not in_scope and not requested_hosts:
+            raise PlaybookError("no file-server candidate from the collected directory is in the scope policy: "
+                               "nothing to walk (name the hosts to walk them anyway)")
+        take = max(snaffle.MAX_HOSTS - len(requested_hosts), 0)
+        discovered = in_scope[:take]
+        dropped = len(in_scope) - len(discovered)
+        discovery_note = ("%d file-server candidate%s from the collected directory, %d in scope"
+                          % (len(candidates), "" if len(candidates) == 1 else "s", len(in_scope)))
+        if dropped > 0:
+            discovery_note += "; %d not added (a plan walks %d hosts at most)" % (dropped, snaffle.MAX_HOSTS)
+        # A discovered host's DNS name comes from the directory: a Kerberos ticket names the host by
+        # it, and a DFS referral's target name is matched through it. A row without one is not walked.
+        if (ticket_id is not None or (engine.depot and credential_id in engine.depot.items
+                                      and engine.depot.items[credential_id].kind.value == "key")) or dfs_paths:
+            hostnames = dict(hostnames or {})
+            for row in discovered:
+                if row.get("dns"):
+                    hostnames[row["address"]] = row["dns"]
+            hostnames = hostnames or None
+    merged = list(dict.fromkeys([*requested_hosts, *(row["address"] for row in discovered)]))
+    if len(merged) > snaffle.MAX_HOSTS:
+        raise PlaybookError("a snaffle plan walks %d hosts at most: %d were named and discovered"
+                           % (snaffle.MAX_HOSTS, len(merged)))
+    if not merged:
+        raise PlaybookError("name at least one host, or collect a directory and set hosts_from_directory")
     try:
         spec = snaffle.SnaffleSpec(
-            hosts=hosts, username=username, credential_id=credential_id, ticket_id=ticket_id, domain=domain,
-            min_triage=min_triage, shares=shares, domain_controller=domain_controller, hostnames=hostnames,
+            hosts=merged, username=username, credential_id=credential_id, ticket_id=ticket_id, domain=domain,
+            min_triage=min_triage, shares=shares, dfs_paths=dfs_paths,
+            domain_controller=domain_controller, hostnames=hostnames,
             protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
             keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
             dry_run=dry_run, file_list=file_list, timeout_s=timeout_s,
@@ -243,6 +296,8 @@ def create_snaffle(
             "The operator's own rule files, not Snaffler's: %d file%s, %s Snaffler's default set (%s: %s)." % (
                 whose["files"], "s" if whose["files"] > 1 else "", "replacing" if spec.rule_mode == "replace" else "laid over",
                 "rules" if len(whose["names"]) > 1 else "rule", ", ".join(whose["names"])[:300]))
+    if discovery_note:
+        note = (note + " | " if note else "") + discovery_note + "."
     step = StepState(
         id="snaffle", title=f"Classify the shares of {len(spec.hosts)} host{'s' if len(spec.hosts) > 1 else ''}",
         tool=snaffle.TOOL, targets_from="plan.targets", acting=spec.model_dump(mode="json"),
@@ -275,6 +330,9 @@ def create_snaffle(
             "requested": plan.requested_targets, "allowed": plan.targets,
             "hosts": spec.hosts, "username": spec.username, "credential_id": credential_id, "ticket_id": ticket_id,
             "min_triage": spec.min_triage, "shares": spec.shares or [], "action_class": action_class.value, "status": status.value,
+            "dfs_paths": spec.dfs_paths or [],
+            "hosts_from_directory": bool(hosts_from_directory),
+            "discovered": len(discovered),
             "kerberos": bool(ticket_id or (engine.depot and credential_id in engine.depot.items
                                            and engine.depot.items[credential_id].kind.value == "key")),
             "domain_controller": spec.domain_controller, "hostnames": spec.hostnames or {},

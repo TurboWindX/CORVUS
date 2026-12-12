@@ -1083,31 +1083,35 @@ def build_mcp(
         return _plan_view(plan, gui_url)
 
     @tool
-    async def snaffle(hosts: list[str], username: str | None = None,
+    async def snaffle(hosts: list[str] | None = None, username: str | None = None,
                       credential_id: str | None = None,
                       ticket_id: str | None = None, domain: str | None = None, min_triage: str = "yellow",
-                      shares: list[str] | None = None, domain_controller: str | None = None,
+                      shares: list[str] | None = None, dfs_paths: list[str] | None = None,
+                      hosts_from_directory: bool = False,
+                      domain_controller: str | None = None,
                       hostnames: dict[str, str] | None = None, protocol: str = "smb", nfs_uid: int = 0,
                       nfs_gid: int = 0, nfs_gids: list[int] | None = None, nfs_privport: bool = True,
                       keep_files: bool = False, keep_max_files: int = 20, user_names: list[str] | None = None,
                       user_names_from_directory: bool = False, dry_run: bool = False, file_list: bool = False,
                       timeout_s: int = 30) -> dict:
-        """Run Snaffler's classifiers over every readable share of hosts and triage the hits Black,
-        Red, Yellow, Green (T1135, T1552). hosts: up to 16 IPs. credential_id (a depot password, NT
-        hash or AES key) or ticket_id, or protocol nfs with no login; a key or a ticket also needs
-        domain_controller and hostnames (IP -> DNS name). min_triage: the lowest kept. keep_files:
-        also keep each hit's file in the depot, any size (the engagement's quota bounds it). dry_run:
-        no file is opened (a file is judged by its name). file_list: a row for every file and folder.
-        The text around a match is a depot item. Nothing runs until the operator approves (or a
-        mandate covers it). playbook('snaffle')."""
+        """Snaffler's classifiers over the readable shares of hosts; triage hits Black, Red,
+        Yellow, Green (T1135, T1552). hosts: up to 16 IPs, or hosts_from_directory (directory
+        file-server candidates, in scope). dfs_paths resolve DFS namespaces (\\\\domain\\ns\\link)
+        to shares on those hosts only. credential_id (password, NT hash or AES key) or ticket_id,
+        or protocol nfs; a key or ticket needs domain_controller and hostnames. min_triage: lowest
+        kept. keep_files: keep each hit's file in the depot. dry_run: no file opened. file_list:
+        listing rows. Match text goes to the depot. playbook('snaffle')."""
         if protocol == "nfs" and (credential_id or ticket_id or username or domain):
             return {"error": "protocol nfs takes no login: leave credential_id, ticket_id, username and domain out"}
+        if protocol == "nfs" and dfs_paths:
+            return {"error": "dfs_paths resolve SMB shares and go with protocol smb, not nfs"}
         if protocol != "nfs" and (credential_id is None) == (ticket_id is None):
             return {"error": "name exactly one login: credential_id (a depot password, NT hash or AES key) "
                              "or ticket_id (a depot Kerberos ticket)"}
         try:
             plan = create_snaffle(harness.playbooks, hosts, username, credential_id, domain=domain,
                                   min_triage=min_triage, shares=shares, ticket_id=ticket_id,
+                                  dfs_paths=dfs_paths, hosts_from_directory=hosts_from_directory,
                                   domain_controller=domain_controller, hostnames=hostnames, protocol=protocol,
                                   nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
                                   keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,

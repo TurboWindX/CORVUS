@@ -21,6 +21,7 @@ import datetime
 import os
 from pathlib import Path
 import queue
+import struct
 import threading
 import tomllib
 
@@ -2114,3 +2115,171 @@ def test_a_kept_file_is_handed_over_a_chunk_at_a_time_over_smb_and_never_held():
     # it is the same read the NFS client's own stream is (nfsv3.Host.stream), to the walk: the pull
     # script and the keeping both call `session.stream` and know no protocol
     assert hasattr(sc.ImpacketHost, "stream") and sc.DISK_RESERVE == 2 * 1024 ** 3
+
+
+# -- DFS referrals (MS-DFSC) ---------------------------------------------------------------------
+#
+# The packets are built here as the specification lays them out (MS-DFSC 2.2.4, 2.2.5.1-2.2.5.4):
+# a header, then versioned entries with their strings at offsets from each entry's start. No DFS
+# server was available to this file.
+
+BS = chr(92)
+
+
+def _utf16(text: str) -> bytes:
+    return text.encode("utf-16-le") + b"\x00\x00"
+
+
+def _entry_v1(target: str) -> bytes:
+    share = _utf16(target)
+    return struct.pack("<HHHH", 1, 8 + len(share), 0, 0) + share
+
+
+def _entry_v2(target: str) -> bytes:
+    share = _utf16(target)
+    body = bytearray(22)
+    struct.pack_into("<HHHHII", body, 0, 2, 22 + len(share), 0, 0, 0, 600)
+    struct.pack_into("<HHH", body, 16, 0, 0, 22)
+    return bytes(body) + share
+
+
+def _entry_v3(target: str, version: int = 3, flags: int = 0) -> bytes:
+    share = _utf16(target)
+    body = bytearray(34)                       # through ServiceSiteGuid
+    struct.pack_into("<HHHHI", body, 0, version, 34 + len(share), 0, flags, 600)
+    struct.pack_into("<HHH", body, 12, 0, 0, 34)   # no path, no alternate path; the target at 34
+    return bytes(body) + share
+
+
+def _entry_v3_name_list(special: str, expanded: list[str]) -> bytes:
+    names = _utf16(special) + b"".join(_utf16(name) for name in expanded)
+    special_off = 18
+    expanded_off = special_off + len(_utf16(special)) if expanded else 0
+    body = bytearray(18)
+    struct.pack_into("<HHHHI", body, 0, 3, 18 + len(names), 0, 0x0002, 600)
+    struct.pack_into("<HHH", body, 12, special_off, len(expanded), expanded_off)
+    return bytes(body) + names
+
+
+def _response(entries: list[bytes], consumed: int = 0, flags: int = 0) -> bytes:
+    return struct.pack("<HHI", consumed, len(entries), flags) + b"".join(entries)
+
+
+def _parsed(*entries: bytes, **header) -> dict:
+    return sc.parse_dfs_response(_response(list(entries), **header))
+
+
+def test_a_referral_request_is_the_level_and_the_path_as_one_utf16_string():
+    request = sc.dfs_request("\\\\corp.example\\dfs\\finance")
+    assert request == struct.pack("<H", 4) + "\\corp.example\\dfs\\finance".encode("utf-16-le") + b"\x00\x00"
+    assert sc.dfs_request("\\\\corp.example\\dfs", level=2)[:2] == struct.pack("<H", 2)
+    with pytest.raises(ValueError):
+        sc.dfs_request("corp.example\\dfs\\finance")      # not a UNC namespace path
+    with pytest.raises(ValueError):
+        sc.dfs_request("\\\\corp.example\\dfs", level=5)
+
+
+def test_every_referral_version_parses_to_its_target():
+    for version, entry in ((1, _entry_v1("\\\\FS01\\data")),
+                           (2, _entry_v2("\\\\FS02\\finance")),
+                           (3, _entry_v3("\\\\FS03\\hr")),
+                           (4, _entry_v3("\\\\FS04\\apps", version=4))):
+        parsed = _parsed(entry, consumed=len("\\corp\\dfs"), flags=0x2)
+        assert parsed["path_consumed"] == len("\\corp\\dfs") and parsed["flags"] == 0x2
+        assert parsed["number_of_referrals"] == 1
+        target = parsed["entries"][0]
+        assert target["kind"] == sc.DFS_ENTRY_TARGET and target["version"] == version
+        assert target["network_address"].startswith("\\\\FS0") and target["ttl"] == (600 if version > 1 else 0)
+
+
+def test_a_domain_or_dc_referral_is_a_name_list_not_a_share():
+    parsed = _parsed(_entry_v3_name_list("corp.example", ["DC01.corp.example", "DC02.corp.example"]))
+    entry = parsed["entries"][0]
+    assert entry["kind"] == sc.DFS_ENTRY_NAME_LIST and entry["special_name"] == "corp.example"
+    assert entry["expanded_names"] == ["DC01.corp.example", "DC02.corp.example"]
+
+
+def test_a_malformed_referral_response_is_refused_whole():
+    with pytest.raises(ValueError, match="shorter than"):
+        sc.parse_dfs_response(b"\x00\x00\x01")
+    with pytest.raises(ValueError, match="runs past"):
+        sc.parse_dfs_response(struct.pack("<HHI", 0, 1, 0) + b"\x03\x00\xff\x00")
+    with pytest.raises(ValueError, match="version 9"):
+        bad = bytearray(_entry_v3("\\\\FS01\\data"))
+        struct.pack_into("<H", bad, 0, 9)
+        sc.parse_dfs_response(_response([bytes(bad)]))
+
+
+class _DfsSession:
+    """A DFS root target in memory: one response (or one exception) per namespace path."""
+
+    def __init__(self, responses: dict):
+        self.responses, self.asked, self.host = responses, [], "10.213.77.20"
+
+    def dfs_referrals(self, path: str) -> dict:
+        self.asked.append(path)
+        answer = self.responses[path]
+        if isinstance(answer, Exception):
+            raise answer
+        return sc.parse_dfs_response(answer)
+
+
+def test_resolve_dfs_maps_targets_onto_the_hosts_the_plan_allowed():
+    session = _DfsSession({
+        "\\\\corp.example\\dfs\\finance": _response([_entry_v3("\\\\FS02.corp.example\\finance"),
+                                                     _entry_v3("\\\\10.213.77.10\\data")]),
+    })
+    extra, said = sc.resolve_dfs(session, ["\\\\corp.example\\dfs\\finance"],
+                                 ["10.213.77.10", "10.213.77.11"],
+                                 {"10.213.77.11": "FS02.corp.example"})
+    assert extra == {"10.213.77.11": ["finance"], "10.213.77.10": ["data"]}
+    assert said == []
+
+
+def test_resolve_dfs_refuses_a_target_outside_the_plan_before_touching_it():
+    session = _DfsSession({
+        "\\\\corp.example\\dfs\\elsewhere": _response([_entry_v3("\\\\FS99.corp.example\\finance")]),
+    })
+    extra, said = sc.resolve_dfs(session, ["\\\\corp.example\\dfs\\elsewhere"],
+                                 ["10.213.77.10"], {"10.213.77.10": "FS01.corp.example"})
+    assert extra == {}
+    assert len(said) == 1 and "not one of the plan's hosts" in said[0] and "FS99" in said[0]
+
+
+def test_resolve_dfs_dedupes_and_reports_name_lists_and_failures():
+    session = _DfsSession({
+        "\\\\corp.example\\dfs\\a": _response([_entry_v3("\\\\10.213.77.10\\data"),
+                                               _entry_v3("\\\\10.213.77.10\\DATA")]),
+        "\\\\corp.example\\dfs\\b": _response([_entry_v3_name_list("corp.example", ["DC01.corp.example"])]),
+        "\\\\corp.example\\dfs\\c": ValueError("rpc unavailable"),
+    })
+    extra, said = sc.resolve_dfs(session, ["\\\\corp.example\\dfs\\a", "\\\\corp.example\\dfs\\b",
+                                           "\\\\corp.example\\dfs\\c"], ["10.213.77.10"])
+    assert extra == {"10.213.77.10": ["data"]}          # once, whatever its letter case
+    assert any("domain/DC referral" in line for line in said)
+    assert any("rpc unavailable" in line for line in said)
+
+
+def test_the_resolved_share_count_is_bounded(monkeypatch):
+    monkeypatch.setattr(sc, "DFS_MAX_RESOLVED", 2)
+    entries = [_entry_v3("\\\\10.213.77.10\\share%d" % number) for number in range(4)]
+    session = _DfsSession({"\\\\corp.example\\dfs": _response(entries)})
+    extra, said = sc.resolve_dfs(session, ["\\\\corp.example\\dfs"], ["10.213.77.10"])
+    assert extra == {"10.213.77.10": ["share0", "share1"]}
+    assert any("more than 2 shares" in line for line in said)
+
+
+def test_classify_host_walks_the_shares_a_dfs_path_resolved_and_no_others():
+    host = FakeHost(shares=["finance", "unasked"], dirs={"finance": [], "unasked": []}, files={})
+    out: queue.Queue = queue.Queue()
+    opt = sc.Options()
+    opt.extra_shares = {HOST: ["finance"]}
+    sc.classify_host(host, HOST, sc.RuleSet.load(), opt, out, threading.Semaphore(2), sc.Stats())
+    hits = []
+    while not out.empty():
+        kind, text = out.get()
+        if kind == "hit":
+            hits.append(text)
+    walked = {row[3] for row in tripped(hits, every=True)}
+    assert walked == {unc("finance")}
+    assert "unasked" not in str(hits)

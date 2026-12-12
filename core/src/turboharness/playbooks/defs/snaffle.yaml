@@ -14,8 +14,10 @@ id: snaffle
 title: Classify shares with Snaffler's rules
 description: >
   Run Snaffler's classifiers over every readable share of one or more hosts and triage the hits
-  (Black, Red, Yellow, Green). Reads only; nothing is changed on the hosts. The hit's metadata is
-  on the plan; the text around each match is in the depot as a file item.
+  (Black, Red, Yellow, Green). The hosts can be named, discovered from the collected directory's
+  file-server candidates, and DFS namespace paths can be resolved to their target shares. Reads
+  only; nothing is changed on the hosts. The hit's metadata is on the plan; the text around each
+  match is in the depot as a file item.
 action_class: auth_traverse
 # The when, the how and the what-next, served to the assistant by the playbook tool.
 tradecraft:
@@ -25,8 +27,11 @@ tradecraft:
     many hits, most of them worth nothing, ranked by Snaffler's own triage.
   prerequisites:
     - "A held login that can read the shares, as a depot loot id: a password or an NT hash (an NTLM login), an AES key or a Kerberos ticket (a Kerberos login, obtained by any legitimate means: given by the client, earned in the range, or collected from a host). With a key or a ticket, give domain_controller (the DC's IP) and hostnames (each host's IP -> its DNS name)."
-    - "The hosts' addresses, in scope (up to 16): they are the plan's policy targets."
+    - "The hosts' addresses, in scope (up to 16): they are the plan's policy targets. With hosts_from_directory they are taken from the collected directory instead (or as well), and only the candidates the scope policy allows."
+    - "hosts_from_directory needs a collected directory whose computers have addresses (import the collection, then resolve them): the candidates are computers with cifs/smb/file SPNs, a file-server-like name or description, or a server OS, strongest first."
   selection:
+    - "hosts_from_directory: optional, SMB only. Walks the file-server candidates the collected directory holds, deduplicated, filtered to in-scope addresses, up to the plan's 16 hosts; the candidates' DNS names fill hostnames for a Kerberos login. Explicit hosts are kept first."
+    - "dfs_paths: full DFS namespace paths (\\\\domain\\namespace\\link). Each is resolved once, through the FIRST host in hosts (put a domain controller or a namespace server there); the resolved target UNC shares are walked, but only when the target server is already one of the plan's hosts (an address, a given DNS name, or its short name). A target outside that set is refused and never contacted. A domain/DC referral is reported, not followed: name a namespace server instead."
     - "min_triage is the lowest triage kept: black, red, yellow (the default) or green. Start at red on a large network; yellow and green are where the false positives live."
     - "dry_run opens no file: the shares are listed and walked, and each file is judged by its name, extension and path alone. No byte leaves the host, so nothing a content rule or the certificate rule would have found is found, and a file the login cannot open is still listed. Use it first on a large or a sensitive file server: its hits say where a full run is worth making. It cannot keep files or look for account names."
     - "file_list adds a row for every share, folder and file the walk saw, hit or not: the plan carries the first 1000 (name, size, last write) and counts every row per share (files, folders, bytes). With dry_run it is a map of the shares with nothing read; name shares to fit a big one whole."
@@ -52,6 +57,8 @@ tradecraft:
     - "A Kerberos login that fails with the clocks is not a bad password: the domain controller refuses a skew of more than five minutes, and the runner's clock is the host's. Bring the clock into step and run again; do not try other credentials for it."
     - "Kerberos here has been built and tested on stand-ins, and has not yet run against a real domain (2026-12-12): read its first results with that in mind."
     - "A host that will not list its shares is asked for the well-known names instead (SYSVOL, NETLOGON, ADMIN$, C$ to Z$). The run's error line says which were read, which exist but were refused (an ADMIN$ that exists says the login is not an administrator's), and which gave no answer; every other share on such a host stays unseen. Name shares to reach them."
+    - "DFS referral resolution reads MS-DFSC version 1-4 entries and is unit-tested against synthetic referral packets; it has not yet run against a Windows namespace server. A KDC/namespace host that answers with a domain referral, an SMB1-only server, or a malformed packet ends as one error line, not a failed run. The referral source is hosts[0] and must be able to answer FSCTL_DFS_GET_REFERRALS (a DC or namespace server)."
+    - "hosts_from_directory ranks candidates from the collection alone: an SPN is the strongest sign, then a file-server-like name or description, then a server OS. It never asks a candidate whether it shares anything, and a candidate with no resolved address is skipped."
 steps:
   - id: snaffle
     title: Classify the shares
