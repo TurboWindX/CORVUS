@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections import deque
+from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -225,6 +227,21 @@ TERMINAL = (PlanStatus.done, PlanStatus.failed)
 MAX_PER_HOUR = 20
 
 
+class SchedulerState(str, Enum):
+    READY = "ready"
+    DISABLED = "disabled"
+    STOPPED = "stopped"
+    KILLED = "kill_switch"
+    RATE_LIMITED = "rate_limited"
+
+
+HOLD_NOTES = {
+    SchedulerState.DISABLED: "switched off",
+    SchedulerState.KILLED: "kill switch engaged",
+    SchedulerState.STOPPED: "paused: stopped by the operator (send a message to resume)",
+}
+
+
 def _kept_hits(result: dict) -> int:
     try:
         return int(result.get("hits") or 0)
@@ -233,23 +250,35 @@ def _kept_hits(result: dict) -> int:
 
 
 class Proposer:
-    def __init__(self, harness, call: Callable[..., Awaitable[dict]], interval: float = 4.0) -> None:
+    def __init__(
+        self, harness, call: Callable[..., Awaitable[dict]], interval: float = 4.0, *,
+        debounce: float = 2.0, clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if not math.isfinite(debounce) or debounce < 0:
+            raise ValueError("debounce must be finite and nonnegative")
         self.harness = harness
         self.call = call  # call(method, path, **kwargs) -> dict, raises on failure
         self.interval = interval
+        self.debounce, self._clock, self._sleep = debounce, clock, sleep
         self._file = Path(harness.dir) / "assistant.json"
         self.enabled, self.kicked_off = True, False
         self._announced: list[str] = []  # the domains already announced as taken (objective reached)
         self._responder_said = False    # the passive-listener hint: once per engagement
         self._host_facts_said: set = set()  # (address, signing, is a DC) already said for a host
+        self._phase = SchedulerState.READY
         self._load()
+        self._generation = 0
+        self._in_round = False
+        self._posting: asyncio.Task | None = None
+        self._batch_ready = False
+        self._baseline_crows = False
         # plans that were already over when the core started are old news
         self._seen = {plan.id: plan.status for plan in harness.store.plans.values()}
         self._finished: list[str] = []
         self._operator_here = False  # nothing is sent before an operator has logged in to this core
-        self._paused_by_stop = False  # set when operator clicks Stop or Kill Switch; cleared on next operator turn
         self._sent: deque[float] = deque(maxlen=MAX_PER_HOUR)
-        self.last = ""  # why the last round did or did not send, for the GUI
+        self.last = HOLD_NOTES.get(self._phase, "")
         # the crows: what was seen of each (id -> status), the murders seen, those with a crow
         # still open, what was already said, and what waits to be said (one message each)
         self._crow_status: dict[str, str] = {}
@@ -263,6 +292,10 @@ class Proposer:
         try:
             data = json.loads(self._file.read_text(encoding="utf-8"))
             self.enabled, self.kicked_off = bool(data.get("enabled", True)), bool(data.get("kicked_off", False))
+            if not self.enabled:
+                self._phase = SchedulerState.DISABLED
+            elif data.get("paused_by_stop"):
+                self._phase = SchedulerState.STOPPED
             self._announced = [str(name) for name in data.get("objective_announced", [])][:50]
             self._responder_said = bool(data.get("responder_hint", False))
         except (OSError, ValueError):
@@ -270,31 +303,57 @@ class Proposer:
 
     def _save(self) -> None:
         self._file.parent.mkdir(parents=True, exist_ok=True)
-        self._file.write_text(json.dumps({"enabled": self.enabled, "kicked_off": self.kicked_off,
+        tmp = self._file.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"enabled": self.enabled, "kicked_off": self.kicked_off,
+                                         "paused_by_stop": self._phase in (SchedulerState.STOPPED, SchedulerState.KILLED),
                                          "objective_announced": self._announced,
                                          "responder_hint": self._responder_said}), encoding="utf-8")
+        tmp.replace(self._file)
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
         if enabled:
             self.resume_from_operator()
         else:
-            self._finished.clear()
-            self._crow_news.clear()
+            self._hold(SchedulerState.DISABLED)
         self._save()
 
     def pause_on_stop(self) -> None:
         """Operator pressed Stop (or engaged kill switch): drop queued nudges and hold auto-propose until they speak again."""
-        self._paused_by_stop = True
+        self._hold(SchedulerState.STOPPED if self.enabled else SchedulerState.DISABLED)
+
+    def _hold(self, phase: SchedulerState) -> None:
+        changed = self._phase != phase
+        self._phase = phase
+        self._generation += 1
+        self._batch_ready = False
+        if self._posting is not None:
+            self._posting.cancel()
+        self._notice_plans()
         self._finished.clear()
         self._crow_news.clear()
-        self.last = "paused: stopped by the operator (send a message to resume)"
+        self.last = HOLD_NOTES[phase]
+        if changed:
+            try:
+                self._save()
+            except OSError:
+                self.last += "; pause could not be saved to disk"
 
     def resume_from_operator(self) -> None:
         """Operator sent a new prompt, reset the conversation, or re-enabled auto-propose."""
-        if self._paused_by_stop:
-            self._paused_by_stop = False
+        if not self.enabled:
+            return
+        if self.harness.store.kill_switch:
+            self._hold(SchedulerState.KILLED)
+        elif self._phase in (SchedulerState.STOPPED, SchedulerState.KILLED, SchedulerState.DISABLED):
+            self._notice_plans()  # discard completions that occurred during the pause
+            self._finished.clear()
+            self._crow_news.clear()
+            self._baseline_crows = True
+            self._generation += 1
+            self._phase = SchedulerState.READY
             self.last = ""
+            self._save()
 
     def operator_arrived(self) -> None:
         self._operator_here = True
@@ -306,7 +365,7 @@ class Proposer:
         self._save()
 
     def state(self) -> dict:
-        return {"auto_propose": self.enabled, "auto_note": self.last}
+        return {"auto_propose": self.enabled, "auto_note": self.last, "auto_state": self._phase.value}
 
     def _notice_plans(self) -> None:
         for plan in self.harness.store.plans.values():
@@ -335,6 +394,7 @@ class Proposer:
         except Exception:  # noqa: BLE001 -- never let the look break a round
             live = False
         if not live and not self._murders_open:
+            self._baseline_crows = False
             return
         try:
             state = await self.call("GET", "/murder", timeout=10.0)
@@ -367,6 +427,9 @@ class Proposer:
                 self._murders_said.add(murder)
                 self._crow_news.append((CROWS_OVER.format(murder=murder, crows="; ".join(
                     self._crow_line(c) for c in mine)), {"reason": "crows_finished", "murder": murder}))
+        if self._baseline_crows:
+            self._crow_news.clear()
+            self._baseline_crows = False
 
     @staticmethod
     def _core_refusal(crow: dict) -> str:
@@ -842,50 +905,94 @@ class Proposer:
             "with plan ids, what failed and why. ")
 
     def _message(self) -> tuple[str, dict] | None:
+        # A policy refusal is urgent and is never folded into a completion summary.
+        for news in self._crow_news:
+            if news[1]["reason"] == "crow_refused":
+                return news
+        if len(self._finished) + len(self._crow_news) > 1:
+            plans = list(self._finished)
+            murders = [details["murder"] for _, details in self._crow_news]
+            text = (f"[From the harness, not typed by the operator.] Background jobs finished "
+                    f"(plans: {len(plans)}, worker groups: {len(murders)}).")
+            ids = plans + murders
+            text += " " + ", ".join(ids[:8]) + (f" (+{len(ids) - 8} more)." if len(ids) > 8 else ".")
+            return text, {"reason": "jobs_finished", "plans": plans, "murders": murders}
         if self._finished:
             plans = self._finished[:8]
             words = ", ".join(f"plan {pid} ({self.harness.store.plans[pid].status.value})" for pid in plans if pid in self.harness.store.plans)
             said = words[0].upper() + words[1:] if words else "A plan"
             return self._after(plans, said), {"reason": "plan_finished", "plans": plans}
         if self._crow_news:
-            return self._crow_news.pop(0)
+            return self._crow_news[0]
         nothing_yet = not self.harness.store.plans and not self.harness.store.hosts
         if not self.kicked_off and nothing_yet:
             return KICKOFF, {"reason": "engagement_opened"}
         return None
 
-    async def round(self) -> bool:
-        """One look at the state; sends at most one message. True when something was sent."""
-        self._notice_plans()
-        await self._notice_crows()
-        if not self.enabled:
-            self._finished.clear()
-            self._crow_news.clear()
-            self.last = "switched off"
-            return False
-        if self._paused_by_stop:
-            self._finished.clear()
-            self._crow_news.clear()
-            self.last = "paused: stopped by the operator (send a message to resume)"
+    def _observe_kill(self) -> None:
+        if self.enabled and self.harness.store.kill_switch and self._phase != SchedulerState.KILLED:
+            self._hold(SchedulerState.KILLED)
+        elif self._phase == SchedulerState.KILLED and not self.harness.store.kill_switch:
+            self._hold(SchedulerState.STOPPED)
+
+    def _permitted(self, generation: int) -> bool:
+        self._observe_kill()
+        if generation != self._generation or self._phase in HOLD_NOTES:
             return False
         if not self._operator_here:
             self.last = "waiting for an operator to log in"
             return False
-        if self.harness.store.kill_switch:
-            self.last = "kill switch engaged"
-            return False
-        message = self._message()
-        if message is None:
-            self.last = ""
-            return False
-        now = time.monotonic()
-        if len(self._sent) == MAX_PER_HOUR and now - self._sent[0] < 3600:
+        now = self._clock()
+        while self._sent and now - self._sent[0] >= 3600:
+            self._sent.popleft()
+        if len(self._sent) >= MAX_PER_HOUR:
+            self._phase = SchedulerState.RATE_LIMITED
             self.last = f"paused: {MAX_PER_HOUR} unprompted messages in the last hour"
+            return False
+        self._phase = SchedulerState.READY
+        return True
+
+    async def round(self) -> bool:
+        """Overlapping ticks share one queue owner. A skipped tick never schedules a later send."""
+        self._observe_kill()  # even a concurrent observer must latch a live kill switch
+        if self._in_round:
+            return False
+        self._in_round = True
+        try:
+            return await self._round(self._generation)
+        finally:
+            self._in_round = False
+
+    async def _round(self, generation: int) -> bool:
+        self._notice_plans()
+        await self._notice_crows()  # lease reconciliation also runs while notifications are held
+        if not self._permitted(generation):
+            if generation != self._generation or self._phase in HOLD_NOTES:
+                self._finished.clear()
+                self._crow_news.clear()
+            return False
+        urgent = any(news["reason"] == "crow_refused" for _, news in self._crow_news)
+        if self.debounce and (self._finished or self._crow_news) and not (urgent or self._batch_ready):
+            await self._sleep(self.debounce)
+            if not self._permitted(generation):
+                return False
+            self._batch_ready = True
+            self._notice_plans()
+            await self._notice_crows()
+            if not self._permitted(generation):
+                return False
+        if not (self._finished or self._crow_news) and (
+            self.kicked_off or self.harness.store.plans or self.harness.store.hosts
+        ):
+            self.last = ""
             return False
         try:
             state = await self.call("GET", "/state", params={"after": 10**9})
         except Exception as exc:  # unreachable: try again next round
-            self.last = f"assistant unreachable: {exc}"
+            if self._permitted(generation):
+                self.last = f"assistant unreachable: {exc}"
+            return False
+        if not self._permitted(generation):
             return False
         if not state.get("signed_in") or state.get("problem"):
             self.last = "assistant not signed in"
@@ -897,24 +1004,56 @@ class Proposer:
         if state.get("busy"):
             self.last = "assistant busy; will speak when it is done"
             return False
+        if self._finished or self._crow_news:
+            self._notice_plans()  # include completions observed during the state request
+        message = self._message()
+        if message is None:
+            return False
         text, why = message
         if why["reason"] == "engagement_opened" and state.get("conversation"):
             self.kicked_off = True  # the operator spoke first: no opening speech on top of that
             self._save()
             return False
-        try:
+
+        async def dispatch() -> bool:
+            if not self._permitted(generation):
+                return False
+            # Consume the notification and its slot together. A lost acknowledgement
+            # can mean the remote turn already started; replay would wake it twice.
+            self._batch_ready = False
+            if why["reason"] == "jobs_finished":
+                self._finished.clear()
+                self._crow_news.clear()
+            elif why["reason"] == "plan_finished":
+                del self._finished[: len(why["plans"])]
+            else:
+                if why["reason"] in ("crow_refused", "crows_finished"):
+                    self._crow_news.remove(message)
+                self.kicked_off = True
+                self._save()
+            self._sent.append(self._clock())
             await self.call("POST", "/turn", json={"text": text, "origin": "harness"})
+            return True
+
+        self._posting = asyncio.create_task(dispatch())
+        try:
+            if not await self._posting:
+                return False
+        except asyncio.CancelledError:
+            if generation != self._generation and not asyncio.current_task().cancelling():
+                return False
+            raise
         except Exception as exc:
-            self.last = f"could not reach the assistant: {exc}"
+            if generation == self._generation:
+                self.last = f"could not reach the assistant: {exc}"
             return False
-        self._sent.append(now)
-        if why["reason"] == "plan_finished":
-            del self._finished[: len(why["plans"])]
-        else:
-            self.kicked_off = True
-            self._save()
+        finally:
+            self._posting = None
         self.harness.evidence.append("assistant_nudge", why)
+        if generation != self._generation:
+            return True  # accepted before the transition; never mutate the new queue
         self.last = ""
+        self._permitted(generation)
         return True
 
     async def run(self) -> None:
