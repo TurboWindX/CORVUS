@@ -18,6 +18,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import mimetypes
 import re
 from pathlib import Path
 
@@ -137,7 +138,8 @@ def test_a_file_is_pulled_byte_for_byte_with_its_size_and_digest_over_smb(tmp_pa
     row = pf.pull(session, HOST, FILE, hold, "f1")
     assert row == {"id": "f1", "status": "pulled", "host": HOST, "share": SHARE, "path": "db.bak", "name": "db.bak",
                    "unc": BS * 2 + HOST + BS + SHARE + BS + "db.bak", "listed": len(BIG), "size": len(BIG),
-                   "sha256": hashlib.sha256(BIG).hexdigest(), "mime": "", "file": "f1", "why": ""}
+                   "sha256": hashlib.sha256(BIG).hexdigest(), "mime": mimetypes.guess_type("db.bak")[0] or "",
+                   "file": "f1", "why": ""}
     assert (hold / "f1").read_bytes() == BIG and sorted(p.name for p in hold.iterdir()) == ["f1"]
     assert session.conn.calls == [(SHARE, "db.bak", 7)]            # read, write and delete shared
     # an empty file is a file
