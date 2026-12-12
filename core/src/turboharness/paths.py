@@ -14,7 +14,8 @@ What it can see, because SharpHound collected it:
   - session          a credential is exposed on a computer we would control (dump it)
   - kerberoast       a user has an SPN: request its ticket and crack it
   - asrep            a user does not require pre-auth: request the AS-REP and crack it
-  - unconstrained    a computer we would control has unconstrained delegation (coerce a DC)
+  - unconstrained    an account whose key we would hold delegates without constraint (coerce a DC
+                     to a listener that decrypts the ticket it sends)
   - the rights on every object (the ACL method): who may write to a user, a group, a computer,
     the domain object or a group policy, read a LAPS password, or add members to a group
 
@@ -28,6 +29,7 @@ and, for each right, the step that takes it:
   acl_dcsync      write on the domain object      -> dacl grant_rights DCSync, then dcsync
   dcsync          the replication rights already  -> dcsync
   laps            read a computer's LAPS password -> ldap_enum laps (local administrator there)
+  gmsa            read a managed service account's password (ReadGMSAPassword) -> ldap_enum gmsa
   rbcd            write on a computer             -> delegation rbcd + a service ticket (not usable yet)
   gpo             write on a group policy         -> gpo_abuse (the write stays; cleanup takes it off)
 
@@ -35,6 +37,14 @@ Three kinds of node are not principals and are folded away when a route is shown
 domain account to authenticate with), "FULL:" (full control of the object after it) and
 "ADMIN:" (domain admin of the domain after it). "HOST:" before a computer is code running on
 that computer; the computer's own node is its machine account, which is a lesser thing.
+
+No roasting step is drawn to an account whose password the directory generates (a managed service
+account, a machine account): the ticket comes back, and its key is random and does not crack. The
+way to such an account is to read its password where the right is held, or a key credential.
+
+Of the routes found only MAX_PATHS are shown, and they are chosen so that every first step has a
+route before any first step has two: twenty routes that all begin with the same dump or the same
+hash to crack are one bet, and the route that begins elsewhere is the one to know when it fails.
 
 What it does NOT see: anything the collector was not asked for. When the collection carries no
 rights (the ACL method was off) it says so, and a result of "no route found" means no route over
@@ -58,7 +68,7 @@ EDGE = {
     "session": ("Dump credentials on {src} (controlled) to take {dst}'s, whose session is on it.", "intrusive", "T1003.001"),
     "kerberoast": ("Request {dst}'s service ticket and crack it.", "intrusive", "T1558.003"),
     "asrep": ("Request {dst}'s AS-REP (no pre-auth) and crack it.", "intrusive", "T1558.004"),
-    "unconstrained": ("From {src} (unconstrained delegation), coerce {dst} to authenticate and capture its ticket.", "intrusive", "T1558"),
+    "unconstrained": ("With the key of {src}'s account (it delegates without constraint), coerce {dst} to authenticate to a listener that decrypts the ticket it sends: {dst}'s own TGT.", "intrusive", "T1558"),
     "acl_shadowcred": ("With write rights on {dst}, add a key credential to it, authenticate, and remove the key: {dst}'s NT hash.", "intrusive", "T1556"),
     "acl_roast": ("With write rights on {dst}, set a temporary SPN on it, roast the ticket, remove the SPN, and crack the hash.", "intrusive", "T1558.003"),
     "acl_reset": ("With rights on {dst}, reset its password. This cannot be undone: the old password is lost.", "intrusive", "T1098"),
@@ -67,6 +77,7 @@ EDGE = {
     "acl_dcsync": ("With {src}'s rights on the domain object, grant the replication rights and dump every hash (DCSync).", "intrusive", "T1003.006"),
     "dcsync": ("{src} holds the replication rights on the domain: dump every hash (DCSync).", "intrusive", "T1003.006"),
     "laps": ("Read {dst}'s LAPS password: a local administrator on it.", "active_safe", "T1552"),
+    "gmsa": ("As {src}, which holds ReadGMSAPassword on {dst}, read {dst}'s managed password: its NT hash and keys.", "active_safe", "T1555"),
     "rbcd": ("With write rights on {dst}, let an account of ours act on its behalf, request a service ticket as an administrator of it, use the ticket, and take the right back off.", "intrusive", "T1558"),
     "allowed_to_act": ("{dst} already lets {src} act on its behalf: request a service ticket as an administrator of it, and use the ticket.", "intrusive", "T1558"),
     "constrained": ("{dst} trusts {src} to delegate for it: request a service ticket as an administrator of it, and use the ticket.", "intrusive", "T1558"),
@@ -91,7 +102,12 @@ TAKEN_BY = {
     "acl_dcsync": ("dacl", {"operation": "grant_rights", "right": "DCSync", "keep": True}, ("dc_ip", "credential_id"), ("dcsync", "remove_rights"), True),
     "dcsync": ("dcsync", {}, ("dc_ip", "credential_id"), (), True),
     "laps": ("ldap_enum", {"module": "laps"}, ("dc_ip", "credential_id"), (), True),
-    "unconstrained": ("coerce", {}, ("victim", "listener_ip", "credential_id"), ("lsass", "remote_exec"), False),
+    # one run reads every managed password the login may read: the module takes no target
+    "gmsa": ("ldap_enum", {"module": "gmsa"}, ("dc_ip", "credential_id"), (), True),
+    # the capture is a relay scenario (relay:krbrelayx) since 2026-12-12: the listener is started with
+    # the delegating account's key, the coercion is its own act, and stopping it stores the tickets
+    "unconstrained": ("relay_start", {"scenario": "krbrelayx"}, ("relay_target", "listener_ip", "credential_id"),
+                      ("relay_coerce", "relay_stop", "secretsdump"), False),
     "rbcd": ("delegation", {"operation": "rbcd", "keep": True}, ("dc_ip", "credential_id", "delegate_from"), ("delegation", "remote_exec", "rbcd_remove"), False),
     "allowed_to_act": ("delegation", {"operation": "constrained"}, ("dc_ip", "credential_id", "impersonate"), ("remote_exec",), False),
     "constrained": ("delegation", {"operation": "constrained"}, ("dc_ip", "credential_id", "impersonate"), ("remote_exec",), False),
@@ -101,7 +117,7 @@ TAKEN_BY = {
     "acl_reset": ("", {}, (), (), False),
 }
 NOT_AUTOMATED = {
-    "unconstrained": "the coercion and the dump are built; using the ticket that was captured (pass-the-ticket) is built for psexec, smbexec and wmiexec, and has never run against a domain controller",
+    "unconstrained": "the capture is built (relay_start with scenario krbrelayx, relay_coerce, then relay_stop stores the tickets) and so is using a captured ticket (secretsdump or remote_exec by ticket_id); what makes the coerced host use Kerberos towards the listener (a service principal name and a DNS record for it) is set by hand, and none of it has run against a real domain controller",
     "rbcd": "the write runs and is kept; a service ticket is then requested (delegation, constrained, as that account) and used: using the service ticket is built for psexec, smbexec and wmiexec, and has never run against a domain controller",
     "allowed_to_act": f"a service ticket is requested and used: using the service ticket (pass-the-ticket) is built for psexec, smbexec and wmiexec, and has never run against a domain controller",
     "constrained": f"a service ticket is requested and used: using the service ticket (pass-the-ticket) is built for psexec, smbexec and wmiexec, and has never run against a domain controller",
@@ -115,8 +131,8 @@ TO_SUPPLY = {
     "host": "the address of that computer (scan it, or resolve its name) if it is not scanned yet",
     "delegate_from": "an account of ours with a service principal name, its secret in the depot: a machine account (addcomputer, where the quota allows) or a service account already held",
     "impersonate": "an account that is administrator on the target computer",
-    "victim": "the address of the host to coerce",
-    "listener_ip": "the address of the computer the victim is made to authenticate to (here: the computer that delegates without constraint)",
+    "relay_target": "the address of a domain controller of that domain (the listener asks it for nothing but Kerberos)",
+    "listener_ip": "the address of the runner, which the coerced host must be able to reach",
     "command": "the one command the task runs on every computer the policy reaches. It is required: the tool's own default would add a local administrator with a public password",
 }
 # The edges that write to the directory and put it back in the same run, and those that write and
@@ -132,6 +148,8 @@ LEADS = 3  # routes the harness cannot run yet that are kept whatever else there
 KEEP = 5  # ways of reaching a node that are looked at, so that several routes come out per destination
 CHAINS = 12  # routes kept per node while walking the ways back
 MAX_DEPTH = 14
+# The edges that are not steps: a route's first step is the first edge that is not one of these.
+PASSIVE = {kind for kind, (_, action, _) in EDGE.items() if action == "passive"} | {"start"}
 
 
 def _real(node: str) -> str:
@@ -148,6 +166,59 @@ def _label(directory, node: str) -> str:
     if node.startswith(ADMIN):
         return f"domain admin of {directory.name(_real(node))}"
     return directory.name(_real(node))
+
+
+def _generated(directory) -> set[str]:
+    """The accounts whose password the directory generates: machine accounts and managed service
+    accounts. Their keys are random, so a ticket roasted from one is not cracked offline.
+
+    The directory layer keeps no flag for a managed service account, so one is told by what it does
+    keep: a sAMAccountName that ends in "$", or a ReadGMSAPassword right on the object (the
+    collector writes that right on nothing else). A `gmsa` or `msa` property is honoured where a
+    collection carries one."""
+    objects = directory.data["objects"]
+    found = set()
+    for sid, item in objects.items():
+        sam = item.get("sam") or item.get("name", "").split("@")[0]
+        if item["t"] == "computer" or sam.endswith("$") or item.get("gmsa") or item.get("msa"):
+            found.add(sid)
+    for obj, rights in directory.data.get("aces", {}).items():
+        if obj in objects and any(right["r"] == "ReadGMSAPassword" for right in rights):
+            found.add(obj)
+    return found
+
+
+def _roastable(directory) -> tuple[set[str], set[str]]:
+    """The enabled users with a service principal name, apart from krbtgt: those whose ticket is
+    worth cracking, and those whose password the directory generates."""
+    generated = _generated(directory)
+    spn = {sid for sid, item in directory.data["objects"].items()
+           if item["t"] == "user" and item.get("enabled", True) and item.get("spn")
+           and not item["name"].lower().startswith("krbtgt@")}
+    return spn - generated, spn & generated
+
+
+def _opening(steps) -> tuple[str, str]:
+    """The first step of a route that is something to do: (kind, object). `steps` is the route as
+    (kind, node) pairs. Routes with the same opening stand or fall together on that one step."""
+    for kind, node in steps:
+        if kind not in PASSIVE and node != "AUTH":
+            return kind, _real(node)
+    return "", ""
+
+
+def _spread(items: list, room: int, opening) -> list:
+    """`room` of the items, the best first as they came, taken so that every opening has one item
+    before any opening has two, two before any has three, and so on."""
+    queues: dict[tuple, deque] = {}
+    for place, item in enumerate(items):
+        queues.setdefault(opening(item), deque()).append((place, item))
+    picked: list[tuple[int, object]] = []
+    while len(picked) < room and any(queues.values()):
+        for queue in queues.values():
+            if queue and len(picked) < room:
+                picked.append(queue.popleft())
+    return [item for _, item in sorted(picked, key=lambda pair: pair[0])]
 
 
 def _edges(directory, held_sids: set[str], addresses: dict[str, str]) -> dict[str, list[tuple[str, str]]]:
@@ -199,18 +270,24 @@ def _edges(directory, held_sids: set[str], addresses: dict[str, str]) -> dict[st
     for sid, item in objects.items():
         if item.get("unconstrained") and not item.get("dc"):
             for dc in dcs:
-                link(HOST + sid, HOST + dc, "unconstrained")
+                # the listener decrypts with the delegating account's key: held outright, or read
+                # off the computer once code runs there
+                link(sid, HOST + dc, "unconstrained")
+                if item["t"] == "computer":
+                    link(HOST + sid, HOST + dc, "unconstrained")
 
     # roasting: available to anyone who can authenticate
     for held in held_sids:
         link(held, "AUTH", "already")  # free move, not a real step (filtered out of the path)
+    generated = _generated(directory)  # a random key: nothing roasted from these is cracked
     for sid, item in objects.items():
-        if item["t"] != "user" or not item.get("enabled", True):
+        if item["t"] != "user" or not item.get("enabled", True) or sid in generated:
             continue
         if item.get("spn") and not item["name"].lower().startswith("krbtgt@"):
             link("AUTH", sid, "kerberoast")
         if item.get("asrep"):
             link("AUTH", sid, "asrep")
+    computers = [sid for sid, item in objects.items() if item["t"] == "computer"]
 
     # the rights on every object, as the collector resolved them (names: enumeration/acls.py)
     for obj, rights in directory.data["aces"].items():
@@ -226,7 +303,7 @@ def _edges(directory, held_sids: set[str], addresses: dict[str, str]) -> dict[st
             # the narrow rights take exactly one step each, without going through full control
             elif what == "AddKeyCredentialLink" and kind_of in ("user", "computer"):
                 link(principal, obj, "acl_shadowcred")
-            elif what == "WriteSPN" and kind_of == "user":
+            elif what == "WriteSPN" and kind_of == "user" and obj not in generated:
                 link(principal, obj, "acl_roast")
             elif what == "AddAllowedToAct" and kind_of == "computer":
                 link(principal, HOST + obj, "rbcd")
@@ -236,6 +313,13 @@ def _edges(directory, held_sids: set[str], addresses: dict[str, str]) -> dict[st
                 link(principal, obj, "acl_reset")
             if kind_of == "computer" and what == "ReadLAPSPassword":
                 on_host(obj, "laps", principal)
+            if what == "ReadGMSAPassword" and kind_of in ("user", "computer"):
+                link(principal, obj, "gmsa")
+                # the right is usually given to the computers that run the service: code on one of
+                # them reads the password as its machine account
+                for computer in computers:
+                    if computer == principal or principal in directory.groups_of(computer):
+                        link(HOST + computer, obj, "gmsa")
         if kind_of == "domain":
             for principal in holders.get("GetChanges", set()) & holders.get("GetChangesAll", set()):
                 link(principal, ADMIN + obj, "dcsync")
@@ -244,7 +328,8 @@ def _edges(directory, held_sids: set[str], addresses: dict[str, str]) -> dict[st
         kind_of, full = item["t"], FULL + obj
         if kind_of == "user":
             link(full, obj, "acl_shadowcred")
-            link(full, obj, "acl_roast")
+            if obj not in generated:
+                link(full, obj, "acl_roast")
         elif kind_of == "computer":
             link(full, obj, "acl_shadowcred")                  # the machine account's hash
             link(full, HOST + obj, "rbcd")
@@ -338,7 +423,9 @@ def _search(directory, graph, starts: set[str], targets: set[str], held: dict, a
     several distinct routes come out per destination and not only the first one found -- the first
     is often the obvious one (a session to dump), and the others are the ones worth knowing.
     Routes the harness can run whole come first, then the short ones, then those that need no
-    cracking; and two routes with the same steps are one."""
+    cracking; and two routes with the same steps are one. Where there are more routes than are
+    shown, or than are kept for a node on the way, the ones kept are spread over their first
+    steps (_spread), so that one opening shared by many routes does not leave out another."""
     routes: dict[tuple, dict] = {}
 
     def keep(chain: list[tuple[str, str]], reached: str) -> None:
@@ -378,9 +465,10 @@ def _search(directory, graph, starts: set[str], targets: set[str], held: dict, a
                 out.append([(node, kind)])
             else:
                 out.extend(chain + [(node, kind)] for chain in walked(previous))
-            if len(out) >= CHAINS:
-                break
-        from_start[node] = out[:CHAINS]
+        # Every way in is looked at before the cut. The first way alone can fill it, with chains
+        # that differ only in the groups they pass through and are one route when shown.
+        out.sort(key=len)
+        from_start[node] = _spread(out, CHAINS, lambda chain: _opening((kind, at) for at, kind in chain))
         return from_start[node]
 
     for end in parents:
@@ -396,7 +484,13 @@ def _search(directory, graph, starts: set[str], targets: set[str], held: dict, a
     # a lead is often the only way in when no route can be run, and it must not be crowded out.
     run = [p for p in ordered if p["automated"]]
     leads = [p for p in ordered if not p["automated"]]
-    return run[:MAX_PATHS - LEADS] + leads[:LEADS] if leads else run[:MAX_PATHS]
+
+    def opening(route: dict) -> tuple[str, str]:
+        return _opening((s["type"], s["sid"]) for s in route["steps"]) if route["length"] else ("", route["to_sid"])
+
+    if leads:
+        return _spread(run, MAX_PATHS - LEADS, opening) + _spread(leads, LEADS, opening)
+    return _spread(run, MAX_PATHS, opening)
 
 
 def _account(directory, sid: str) -> str:
@@ -419,6 +513,12 @@ def _call(directory, kind: str, src: str, dst: str, held: dict, addresses: dict,
     arguments: dict = dict(fixed)
     if tool == "recon_asrep":
         arguments["domain"] = target.get("domain", "")
+    elif kind == "unconstrained":
+        # No login of ours: the listener is given the account that delegates and its key, and the
+        # domain controller to ask. The key is the credential (filled in below when it is held).
+        arguments["account"] = _account(directory, _real(src))
+        if address := addresses.get(_real(dst)):
+            arguments["relay_target"] = address
     elif tool:  # everything else logs in somewhere, as the principal that holds the edge
         computer = _real(src if kind == "session" else dst)
         if tool in ("lsass", "secretsdump", "remote_exec") and (address := addresses.get(computer)):
@@ -454,17 +554,6 @@ def _call(directory, kind: str, src: str, dst: str, held: dict, addresses: dict,
                 if machine:
                     arguments["delegate_from"] = _account(directory, machine)
         arguments["username"] = _account(directory, _real(src))
-        if kind == "unconstrained":
-            # the host to coerce, and the computer it is made to authenticate to (code runs there);
-            # the login that triggers it is any account the depot holds a secret for
-            if address := addresses.get(computer):
-                arguments["victim"] = address
-            if address := addresses.get(_real(src)):
-                arguments["listener_ip"] = address
-            first = next(iter(held), "")
-            arguments["username"] = _account(directory, first)
-            if held.get(first):
-                arguments["credential_id"] = held[first][0]
     to_supply = [f"{name}: {TO_SUPPLY[name]}" for name in supply if name not in arguments]
     if src != "AUTH" and (loot := held.get(_real(src))):
         arguments["credential_id"] = loot[0]
@@ -536,4 +625,11 @@ def _blind_spots(directory) -> list[str]:
         gaps.append("sessions were not collected (SharpHound -c Session): session edges are missing")
     if not any(directory.data.get("aces", {}).values()):
         gaps.append("the rights on objects were not collected (SharpHound -c ACL): every path over an ACL is missing")
+    crackable, generated = _roastable(directory)
+    if generated and not crackable:
+        # a count and no name: what is said here is the harness's own text, shown unmarked
+        gaps.append(
+            f"kerberoast: the only accounts with a service principal name ({len(generated)}) are managed service "
+            "or machine accounts, whose keys are random and do not crack offline: no roasting route is shown. "
+            "Such an account is reached by reading its password (ReadGMSAPassword) or by a key credential")
     return gaps

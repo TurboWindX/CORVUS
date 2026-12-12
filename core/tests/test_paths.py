@@ -1,11 +1,14 @@
+import io
 import json
+import zipfile
 
+import turboharness.paths as paths_module
 from turboharness.directory import Directory
-from turboharness.paths import escalation_paths
+from turboharness.paths import MAX_PATHS, NOT_AUTOMATED, TAKEN_BY, escalation_paths
 from turboharness.service import Harness
 
 from test_api import PASSPHRASE, call, client, mcp_session, rpc, sign_in
-from test_directory import DOM, NT, collection, scanned, sid
+from test_directory import DOM, NT, ace, collection, computer, group, scanned, sid, user
 
 
 def loaded(settings, runner) -> Harness:
@@ -194,7 +197,7 @@ def routes(h: Harness, goal: str | None = None) -> dict[str, dict]:
     return {tuple(s["type"] for s in path["steps"]): path for path in h.escalation_paths(goal)["paths"]}
 
 
-def test_every_kind_of_right_becomes_a_route_with_the_tool_that_takes_it(settings, runner):
+def test_every_kind_of_right_becomes_a_route_with_the_tool_that_takes_it(settings, runner, monkeypatch):
     """The map: each right alice holds opens the step that takes it, and each step names the harness
     tool and what the directory can fill in of its arguments."""
     h = with_rights(settings, runner)
@@ -236,8 +239,12 @@ def test_every_kind_of_right_becomes_a_route_with_the_tool_that_takes_it(setting
     # a `principal` the tool never read, and leave `target` to be supplied)
     assert member["steps"][1]["tool"] == "secretsdump" and member["steps"][1]["principal"] == "FILE01.CORP.LOCAL"
 
-    # GenericWrite on BOB -> his hash -> he may write to the DC's machine account -> its hash -> DCSync
-    chain = found[("acl_shadowcred", "acl_shadowcred", "dcsync")]
+    # GenericWrite on BOB -> his hash -> he may write to the DC's machine account -> its hash -> DCSync.
+    # Read with the cut lifted: of the routes that open with BOB's key credential one is sure of a
+    # place among those shown, and this is not the shortest of them.
+    with monkeypatch.context() as lifted:
+        lifted.setattr(paths_module, "MAX_PATHS", 100)
+        chain = routes(h)[("acl_shadowcred", "acl_shadowcred", "dcsync")]
     assert chain["automated"] and chain["to"] == domain_admin
     assert [s["principal"] for s in chain["steps"]] == ["BOB@CORP.LOCAL", "DC01.CORP.LOCAL", domain_admin]
     assert chain["steps"][1]["arguments"]["username"] == "bob" and chain["steps"][2]["arguments"]["username"] == "DC01$"
@@ -339,3 +346,186 @@ def test_the_rbcd_lead_names_the_account_to_be_trusted_when_one_is_held(settings
     step = routes(h)[("acl_shadowcred", "rbcd")]["steps"][1]
     assert step["arguments"]["delegate_from"] == "WEB01$"     # a machine account of ours, not the victim
     assert not any(line.startswith("delegate_from:") for line in step["to_supply"])
+
+
+# -- managed service accounts, the delegation capture, and which routes are shown ------------------
+
+
+def small_domain(tmp_path, users=(), computers=(), groups=(), admins=()) -> Directory:
+    """A domain of one controller, alice and one domain admin, with what a test adds to it, read
+    from an archive the way a collector writes one (rights included: every object has an Aces
+    list). `admins` are more members of Domain Admins."""
+    from turboharness.evidence.log import EvidenceLog
+
+    files = {
+        "domains": [{"ObjectIdentifier": DOM, "Properties": {"name": "CORP.LOCAL", "domain": "CORP.LOCAL"}}],
+        "users": [user(1104, "alice"), user(1107, "da_admin", admincount=True), *users],
+        "groups": [group(512, "Domain Admins", [(sid(1107), "User"), *((sid(rid), "User") for rid in admins)]), *groups],
+        "computers": [computer(2000, "dc01", primary=516), *computers],
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for kind, rows in files.items():
+            for row in rows:
+                row.setdefault("Aces", [])
+            archive.writestr(f"20261212101500_{kind}.json",
+                             json.dumps({"data": rows, "meta": {"type": kind, "count": len(rows), "version": 6}}))
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    d = Directory(tmp_path, EvidenceLog(tmp_path / "evidence.jsonl", "lab"))
+    d.import_archive(out.getvalue(), "bh.zip", "operator")
+    return d
+
+
+def admin_is(*rids: int, sessions: tuple[int, ...] = ()) -> dict:
+    """The body of a computer: who is local administrator on it, and whose session is on it."""
+    body: dict = {"LocalAdmins": {"Collected": True, "Results": [{"ObjectIdentifier": sid(r), "ObjectType": "User"} for r in rids]}}
+    if sessions:
+        body["Sessions"] = {"Collected": True, "Results": [{"UserSID": sid(r)} for r in sessions]}
+    return body
+
+
+ALICE = {sid(1104): ["loot-alice"]}
+
+
+def kinds(path: dict) -> tuple[str, ...]:
+    return tuple(s["type"] for s in path["steps"])
+
+
+def test_no_roasting_route_is_drawn_to_an_account_whose_password_is_generated(tmp_path):
+    """A managed service account answers a ticket request like any account with an SPN, and its key
+    is 240 random bytes. A route that ends in cracking it is a route nobody can take."""
+    gmsa = {**user(1110, "gmsaDragon$", hasspn=True), "Aces": [ace(sid(1104), "GenericWrite")]}
+    # told by the right on it alone: no "$" in the name
+    quiet = {**user(1111, "svc_wolf", hasspn=True),
+             "Aces": [ace(sid(2003), "ReadGMSAPassword", kind="Computer"), ace(sid(1104), "WriteSPN")]}
+    legacy = user(1112, "legacy$", dontreqpreauth=True)
+    d = small_domain(tmp_path / "managed", users=[gmsa, quiet, legacy], computers=[computer(2003, "braavos")],
+                     admins=(1110, 1111, 1112))
+    out = escalation_paths(d, ALICE)
+    roasted = [(s["type"], s["sid"]) for p in out["paths"] for s in p["steps"] if s["type"] in ("kerberoast", "asrep", "acl_roast")]
+    assert roasted == []
+    # the write alice holds on the account is still a route: a key credential needs no cracking
+    assert [(kinds(p), p["to"]) for p in out["paths"]] == [(("acl_shadowcred",), "GMSADRAGON$@CORP.LOCAL")]
+    (note,) = [spot for spot in out["blind_spots"] if spot.startswith("kerberoast:")]
+    assert "(2)" in note and "do not crack offline" in note and "ReadGMSAPassword" in note
+    assert "DRAGON" not in note.upper() and "WOLF" not in note.upper()  # the harness's words: a count, no name
+
+    # an ordinary service account beside them is roasted as before, and then nothing needs saying
+    d = small_domain(tmp_path / "mixed", users=[gmsa, quiet, legacy, user(1105, "bob", hasspn=True)],
+                     computers=[computer(2003, "braavos")], admins=(1105, 1110, 1111, 1112))
+    out = escalation_paths(d, ALICE)
+    assert [(s["type"], s["principal"]) for p in out["paths"] for s in p["steps"] if s["type"] == "kerberoast"] == [
+        ("kerberoast", "BOB@CORP.LOCAL")]
+    assert not any(spot.startswith("kerberoast:") for spot in out["blind_spots"])
+
+    # with nothing roastable at all there is nothing to say either
+    assert not any(spot.startswith("kerberoast:") for spot in escalation_paths(small_domain(tmp_path / "none"), ALICE)["blind_spots"])
+
+
+def test_the_right_to_read_a_managed_password_is_a_route(tmp_path):
+    """GOAD's BRAAVOS$ may read gmsaDragon$'s password: whoever runs code on BRAAVOS reads it."""
+    gmsa = {**user(1110, "gmsaDragon$", hasspn=True), "Aces": [ace(sid(2003), "ReadGMSAPassword", kind="Computer")]}
+    # a second one, readable by a group of computers
+    wolf = {**user(1113, "gmsaWolf$"), "Aces": [ace(sid(1300), "ReadGMSAPassword", kind="Group")]}
+    d = small_domain(
+        tmp_path, users=[gmsa, wolf], admins=(1110, 1113),
+        computers=[computer(2003, "braavos", admin_is(1104)), computer(2004, "meereen", admin_is(1104))],
+        groups=[group(1300, "gMSA readers", [(sid(2004), "Computer")])],
+    )
+    out = escalation_paths(d, ALICE)
+    found = {p["to"]: p for p in out["paths"] if kinds(p) == ("admin_to", "gmsa")}
+    assert set(found) == {"GMSADRAGON$@CORP.LOCAL", "GMSAWOLF$@CORP.LOCAL"}
+
+    dragon = found["GMSADRAGON$@CORP.LOCAL"]
+    assert dragon["automated"] is True and dragon["action_classes"] == ["active_safe", "intrusive"]
+    dump, read = dragon["steps"]
+    assert dump["principal"] == "BRAAVOS.CORP.LOCAL" and dump["tool"] == "secretsdump"
+    assert read["needs"] == ("As BRAAVOS.CORP.LOCAL, which holds ReadGMSAPassword on GMSADRAGON$@CORP.LOCAL, "
+                             "read GMSADRAGON$@CORP.LOCAL's managed password: its NT hash and keys.")
+    assert (read["tool"], read["technique"], read["action_class"], read["missing"]) == ("ldap_enum", "T1555", "active_safe", "")
+    # the login is the machine account, whose secret the dump before it read; the module takes no target
+    assert read["arguments"] == {"module": "gmsa", "domain": "CORP.LOCAL", "username": "BRAAVOS$"}
+    assert [line.split(":")[0] for line in read["to_supply"]] == ["dc_ip", "credential_id"]
+    assert found["GMSAWOLF$@CORP.LOCAL"]["steps"][1]["arguments"]["username"] == "MEEREEN$"
+    assert not any(spot.startswith("kerberoast:") for spot in out["blind_spots"]) or "(1)" in " ".join(out["blind_spots"])
+
+    # with the machine account's secret in the depot the read is the whole route
+    held = {sid(2003): ["loot-braavos"]}
+    (direct,) = [p for p in escalation_paths(d, held)["paths"] if kinds(p) == ("gmsa",)]
+    assert direct["from"] == "BRAAVOS.CORP.LOCAL" and direct["to"] == "GMSADRAGON$@CORP.LOCAL"
+    assert direct["steps"][0]["arguments"]["credential_id"] == "loot-braavos"
+    assert [line.split(":")[0] for line in direct["steps"][0]["to_supply"]] == ["dc_ip"]
+
+
+def test_the_delegation_capture_is_named_as_the_relay_scenario_that_takes_it(tmp_path):
+    """relay:krbrelayx captures the ticket; what is left to the operator is said, and the step is
+    still a lead."""
+    tool, fixed, supply, then, automated = TAKEN_BY["unconstrained"]
+    assert (tool, fixed, then, automated) == ("relay_start", {"scenario": "krbrelayx"},
+                                              ("relay_coerce", "relay_stop", "secretsdump"), False)
+    assert "krbrelayx" in NOT_AUTOMATED["unconstrained"] and "by hand" in NOT_AUTOMATED["unconstrained"]
+    assert "the coercion and the dump are built" not in NOT_AUTOMATED["unconstrained"]
+
+    d = small_domain(tmp_path, users=[user(1120, "svc_deleg", unconstraineddelegation=True)],
+                     computers=[computer(2005, "srv01", admin_is(1104), unconstraineddelegation=True)])
+    addresses = {sid(2000): "10.213.77.5", sid(2005): "10.213.77.20"}
+    leads = {kinds(p): p for p in escalation_paths(d, ALICE, addresses=addresses)["paths"] if "unconstrained" in kinds(p)}
+    # to the domain controller, and on from it to the domain: both wait on the same step
+    assert set(leads) == {("admin_to", "unconstrained"), ("admin_to", "unconstrained", "dcsync")}
+    lead = leads[("admin_to", "unconstrained")]
+    assert lead["automated"] is False and lead["to"] == "DC01.CORP.LOCAL"
+    step = lead["steps"][1]
+    assert step["tool"] == "relay_start" and step["automated"] is False and step["missing"] == NOT_AUTOMATED["unconstrained"]
+    # what relay_start takes for this scenario, and nothing it does not: no login of ours, no victim
+    assert step["arguments"] == {"scenario": "krbrelayx", "account": "SRV01$", "relay_target": "10.213.77.5"}
+    assert [line.split(":")[0] for line in step["to_supply"]] == ["listener_ip", "credential_id"]
+    assert step["then"] == ["relay_coerce", "relay_stop", "secretsdump"]
+    assert "With the key of SRV01.CORP.LOCAL's account" in step["needs"] and "coerce DC01.CORP.LOCAL" in step["needs"]
+
+    # the key held outright -- a computer's, or a user's that delegates -- is the whole route
+    def direct(held: dict) -> dict:
+        (route,) = [p for p in escalation_paths(d, held)["paths"] if kinds(p) == ("unconstrained",)]
+        return route
+
+    machine = direct({sid(2005): ["loot-srv01"]})
+    assert machine["from"] == "SRV01.CORP.LOCAL"
+    assert machine["steps"][0]["arguments"] == {"scenario": "krbrelayx", "account": "SRV01$", "credential_id": "loot-srv01"}
+    assert [line.split(":")[0] for line in machine["steps"][0]["to_supply"]] == ["relay_target", "listener_ip"]
+    service = direct({sid(1120): ["loot-svc"]})
+    assert service["from"] == "SVC_DELEG@CORP.LOCAL" and service["steps"][0]["arguments"]["account"] == "svc_deleg"
+
+
+def test_one_first_step_shared_by_many_routes_does_not_hide_another_way_in(tmp_path):
+    """Twenty domain admins have a session on one server alice administers: twenty routes, one bet.
+    The longer route that begins somewhere else is the one to have when that server is patched."""
+    many = tuple(range(1500, 1520))
+    ops = {**group(1210, "Server Operators Local", []), "Aces": [ace(sid(1104), "AddMember")]}
+    file01 = computer(2011, "file01", admin_is(sessions=(1107,)))
+    file01["LocalAdmins"]["Results"].append({"ObjectIdentifier": sid(1210), "ObjectType": "Group"})
+    d = small_domain(
+        tmp_path, users=[user(rid, f"adm{rid}") for rid in many], admins=many, groups=[ops],
+        computers=[computer(2010, "hub", admin_is(1104, sessions=many)), file01],
+    )
+    shown = escalation_paths(d, ALICE)["paths"]
+    assert len(shown) == MAX_PATHS
+    other = [p for p in shown if p["steps"][0]["principal"] != "HUB.CORP.LOCAL"]
+    assert [kinds(p) for p in other] == [("acl_addmember", "admin_to", "session")]
+    assert sum(1 for p in shown if kinds(p) == ("admin_to", "session")) == MAX_PATHS - 1
+    # the order is still the best first: the short routes, then the other way in
+    assert [p["length"] for p in shown] == sorted(p["length"] for p in shown) and shown[-1] is other[0]
+
+
+def test_a_way_in_reached_through_many_groups_does_not_use_up_the_routes_to_what_is_behind_it(tmp_path):
+    """alice is in five groups, each in five more, each of those local administrator on HUB: dozens
+    of chains that are one route when shown. The domain admin's other session, on a server reached
+    by a longer way, is still a route."""
+    inner = [group(1300 + n, f"team{n}", [(sid(1104), "User")]) for n in range(5)]
+    outer = [group(1400 + n, f"role{n}", [(sid(1300 + m), "Group") for m in range(5)]) for n in range(5)]
+    hub = computer(2010, "hub", admin_is(sessions=(1107,)))
+    hub["LocalAdmins"]["Results"] = [{"ObjectIdentifier": sid(1400 + n), "ObjectType": "Group"} for n in range(5)]
+    erin = {**user(1109, "erin"), "Aces": [ace(sid(1104), "WriteDacl")]}
+    d = small_domain(tmp_path, users=[erin], groups=inner + outer,
+                     computers=[hub, computer(2011, "file01", admin_is(1109, sessions=(1107,)))])
+    found = {kinds(p) for p in escalation_paths(d, ALICE)["paths"] if p["to"] == "DA_ADMIN@CORP.LOCAL"}
+    assert ("admin_to", "session") in found
+    assert ("acl_grant", "acl_shadowcred", "admin_to", "session") in found
