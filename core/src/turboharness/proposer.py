@@ -247,6 +247,7 @@ class Proposer:
         self._seen = {plan.id: plan.status for plan in harness.store.plans.values()}
         self._finished: list[str] = []
         self._operator_here = False  # nothing is sent before an operator has logged in to this core
+        self._paused_by_stop = False  # set when operator clicks Stop or Kill Switch; cleared on next operator turn
         self._sent: deque[float] = deque(maxlen=MAX_PER_HOUR)
         self.last = ""  # why the last round did or did not send, for the GUI
         # the crows: what was seen of each (id -> status), the murders seen, those with a crow
@@ -275,15 +276,32 @@ class Proposer:
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = enabled
-        if not enabled:
+        if enabled:
+            self.resume_from_operator()
+        else:
             self._finished.clear()
+            self._crow_news.clear()
         self._save()
+
+    def pause_on_stop(self) -> None:
+        """Operator pressed Stop (or engaged kill switch): drop queued nudges and hold auto-propose until they speak again."""
+        self._paused_by_stop = True
+        self._finished.clear()
+        self._crow_news.clear()
+        self.last = "paused: stopped by the operator (send a message to resume)"
+
+    def resume_from_operator(self) -> None:
+        """Operator sent a new prompt, reset the conversation, or re-enabled auto-propose."""
+        if self._paused_by_stop:
+            self._paused_by_stop = False
+            self.last = ""
 
     def operator_arrived(self) -> None:
         self._operator_here = True
 
     def conversation_reset(self) -> None:
         """A new conversation may be opened with a kickoff again, if there is still nothing to talk about."""
+        self.resume_from_operator()
         self.kicked_off = False
         self._save()
 
@@ -844,6 +862,11 @@ class Proposer:
             self._finished.clear()
             self._crow_news.clear()
             self.last = "switched off"
+            return False
+        if self._paused_by_stop:
+            self._finished.clear()
+            self._crow_news.clear()
+            self.last = "paused: stopped by the operator (send a message to resume)"
             return False
         if not self._operator_here:
             self.last = "waiting for an operator to log in"

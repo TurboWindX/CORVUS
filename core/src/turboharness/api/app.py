@@ -689,8 +689,8 @@ class TicketerBody(BaseModel):
     spn: str | None = None  # silver: the service; trust: krbtgt/<the other domain>
     extra_sid: str | None = None   # golden, trust: a SID of another domain in the PAC
     groups: list[str] | None = None  # golden, trust: groups by relative id
-    user_id: int | None = None      # golden, trust
-    dc_ip: str | None = None  # policy target (realm DC)
+    user_id: int | None = None      # golden, trust, sapphire (PAC Requestor)
+    dc_ip: str | None = None  # policy target (realm DC); -dc-ip for diamond/sapphire
 
 
 class TrustAbuseBody(BaseModel):
@@ -1569,9 +1569,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/ticketer")
     async def new_ticketer(body: TicketerBody, who: str = Depends(operator)) -> dict:
-        """Propose a Kerberos ticket forge (golden/silver). The signing key is revealed at run time;
-        the forged ccache goes to the depot. dc_ip is the policy target (scope + egress check it);
-        ticketer.py itself is offline. Intrusive; operator-initiated."""
+        """Propose a Kerberos ticket forge (golden/silver/trust/diamond/sapphire). Secrets are
+        revealed at run time; the forged ccache goes to the depot. dc_ip is the policy target
+        (scope + egress check it), and for diamond/sapphire the controller ticketer.py contacts.
+        Intrusive; operator-initiated."""
         try:
             created = create_ticketer(
                 harness.playbooks, kind=body.kind, domain=body.domain,

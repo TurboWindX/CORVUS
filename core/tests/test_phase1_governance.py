@@ -175,3 +175,54 @@ def test_proposer_advisories_nudge_and_mcp_bearer_guard(tmp_path: Path) -> None:
     assert len(sentences) == 1
     assert "procedure('advisory-triage')" in sentences[0]
     assert "intel_matches" in sentences[0]
+
+
+def test_stop_pauses_proposer_until_operator_resumes(tmp_path: Path) -> None:
+    h = _harness(tmp_path)
+    posted: list[dict] = []
+
+    async def fake_call(method: str, path: str, **kwargs):
+        if path == "/state":
+            return {"signed_in": True, "busy": False, "usage": {"turns": 1, "cost_usd": 0.1}}
+        if path == "/turn":
+            posted.append(kwargs.get("json") or {})
+            return {"ok": True}
+        return {}
+
+    prop = Proposer(h, fake_call)
+    prop.operator_arrived()
+    prop.pause_on_stop()
+    # Even with kickoff pending, round() must not wake the assistant while paused by Stop
+    assert asyncio.run(prop.round()) is False
+    assert posted == []
+    assert "stopped by the operator" in prop.last
+
+    # Once the operator sends a new turn (or re-enables auto-propose), nudges work again
+    prop.resume_from_operator()
+    assert asyncio.run(prop.round()) is True
+    assert len(posted) == 1
+
+
+def test_claude_cli_cumulative_session_cost_records_deltas(tmp_path: Path) -> None:
+    brain = Brain(workspace=tmp_path / "ws", state_dir=tmp_path / "st")
+    sid = "sess-resume-1"
+    ev1 = {"kind": "done", "cost_usd": 2.65, "input_tokens": 10, "output_tokens": 100}
+    ev2 = {"kind": "done", "cost_usd": 5.77, "input_tokens": 10, "output_tokens": 100}
+    ev3 = {"kind": "done", "cost_usd": 8.90, "input_tokens": 10, "output_tokens": 100}
+
+    brain._record_usage(ev1, session_id=sid, cumulative_cost=True)
+    brain._record_usage(ev2, session_id=sid, cumulative_cost=True)
+    assert ev1["cost_usd"] == 2.65
+    assert ev2["cost_usd"] == 3.12
+    assert brain.usage["cost_usd"] == 5.77
+
+    # Highwater persists across restart so resumed turn 3 still records only the delta
+    reloaded = Brain(workspace=tmp_path / "ws", state_dir=tmp_path / "st")
+    reloaded._record_usage(ev3, session_id=sid, cumulative_cost=True)
+    assert ev3["cost_usd"] == 3.13
+    assert reloaded.usage["cost_usd"] == 8.90
+    # A new session adds cleanly on top of previous sessions
+    ev4 = {"kind": "done", "cost_usd": 1.10, "input_tokens": 5, "output_tokens": 50}
+    reloaded._record_usage(ev4, session_id="sess-new-2", cumulative_cost=True)
+    assert reloaded.usage["cost_usd"] == 10.00
+

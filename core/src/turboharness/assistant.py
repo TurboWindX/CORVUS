@@ -598,6 +598,7 @@ class Brain:
         self._threads_dir.mkdir(parents=True, exist_ok=True)
         self._log = state_dir / "transcript.jsonl"
         self._creds: dict[str, dict[str, str]] = self._load_creds()
+        self._session_costs: dict[str, float] = {}
         self.usage: dict[str, int | float | str | None] = self._load_usage()
         self.threads: dict[str, dict] = {}
         self.active_thread_id: str = ""
@@ -1320,14 +1321,32 @@ class Brain:
                 base["cost_usd"] = round(float(saved["cost_usd"]), 6)
             if isinstance(saved.get("last_turn_at"), str):
                 base["last_turn_at"] = saved["last_turn_at"]
+            sc = saved.get("_session_costs")
+            if isinstance(sc, dict):
+                self._session_costs = {
+                    str(k): round(float(v), 6)
+                    for k, v in sc.items()
+                    if isinstance(v, (int, float)) and v >= 0
+                }
         return base
 
     def _save_usage(self) -> None:
         tmp = self._usage_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.usage, indent=1), encoding="utf-8")
+        payload = dict(self.usage)
+        if self._session_costs:
+            # Keep bounded per-session cost highwater marks so resumed Claude CLI turns
+            # add only their incremental delta instead of summing cumulative session totals.
+            payload["_session_costs"] = dict(list(self._session_costs.items())[-64:])
+        tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
         os.replace(tmp, self._usage_file)
 
-    def _record_usage(self, event: dict) -> None:
+    def _record_usage(
+        self,
+        event: dict,
+        *,
+        session_id: str | None = None,
+        cumulative_cost: bool = False,
+    ) -> None:
         self.usage["turns"] = int(self.usage.get("turns") or 0) + 1
         for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"):
             val = event.get(key)
@@ -1335,7 +1354,18 @@ class Brain:
                 self.usage[key] = int(self.usage.get(key) or 0) + int(val)
         cost = event.get("cost_usd")
         if isinstance(cost, (int, float)) and cost > 0:
-            self.usage["cost_usd"] = round(float(self.usage.get("cost_usd") or 0.0) + float(cost), 6)
+            raw = float(cost)
+            if cumulative_cost and session_id:
+                prev = self._session_costs.get(session_id, 0.0)
+                delta = round(raw - prev, 6) if raw >= prev else round(raw, 6)
+                self._session_costs[session_id] = round(raw, 6)
+                event["cost_usd"] = delta
+                event["session_cost_usd"] = round(raw, 6)
+                add_cost = delta
+            else:
+                add_cost = raw
+            if add_cost > 0:
+                self.usage["cost_usd"] = round(float(self.usage.get("cost_usd") or 0.0) + add_cost, 6)
         self.usage["last_turn_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with contextlib.suppress(OSError):
             self._save_usage()
@@ -1852,7 +1882,8 @@ class Brain:
                 for event in reduce(line):
                     if event["kind"] == "done":
                         finished = True
-                        self._record_usage(event)
+                        sid = str(line.get("session_id") or self.session or "")
+                        self._record_usage(event, session_id=sid or None, cumulative_cost=True)
                     self.emit(event)
             code = await self.proc.wait()
             await watcher
