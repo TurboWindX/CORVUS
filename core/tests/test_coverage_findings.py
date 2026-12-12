@@ -119,6 +119,39 @@ def test_finding_needs_real_evidence(settings, runner):
     assert Harness(settings, runner=runner).store.findings[finding.id].status is FindingStatus.dismissed
 
 
+def test_evidence_search_reads_txt_and_json_acting_step_outputs(settings, runner):
+    from datetime import datetime, timezone
+    from turboharness.models import Plan, PlanStatus, StepState, StepStatus, Transport
+
+    h = Harness(settings, runner=runner)
+    plan = Plan(
+        id="plan-acting-raw",
+        kind="kerberoast",
+        playbook="kerberoast",
+        title="Kerberoast",
+        action_class="intrusive",
+        status=PlanStatus.done,
+        transport=Transport.execute,
+        profile="careful",
+        requested_targets=["10.213.77.10"],
+        targets=["10.213.77.10/32"],
+        scope=[],
+        created=datetime(2026, 12, 12, 13, 0, tzinfo=timezone.utc),
+        steps=[
+            StepState(id="roast", title="Roast", tool="netexec", status=StepStatus.done),
+            StepState(id="check", title="Check", tool="zerologon", status=StepStatus.done),
+        ],
+    )
+    h.store.plans[plan.id] = plan
+    raw_dir = h.dir / "raw" / plan.id
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "roast.txt").write_text("kerberoast accounts:\njon.snow\nsansa.stark\n", encoding="utf-8")
+    (raw_dir / "check.json").write_text('{"vulnerable": false, "detail": "patched"}\n', encoding="utf-8")
+
+    assert h.findings.search(plan.id, "roast", "jon.snow") == ["jon.snow"]
+    assert h.findings.search(plan.id, "check", "patched") == ['{"vulnerable": false, "detail": "patched"}']
+
+
 def test_finding_references_checked_against_knowledge_pack(settings, runner):
     h, plan = scanned(settings, runner)
     good = {"plan_id": plan.id, "step_id": "services", "quote": 'product="nginx" version="1.27.3"'}

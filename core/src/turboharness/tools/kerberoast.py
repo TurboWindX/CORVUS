@@ -49,10 +49,10 @@ _SAM = re.compile(r"^[A-Za-z0-9._-]{1,64}\$?$")
 _BLANK_LM = "aad3b435b51404eeaad3b435b51404ee"
 
 # A TGS hash as NetExec / impacket emit it:
-#   $krb5tgs$23$*user$REALM$spn*$<checksum>$<edata>
-# The etype and the *user$REALM$spn* block are the identifying part; the depot's own
-# identify_hash classifies the exact etype when the hash is stored.
-_KRB_TGS = re.compile(r"\$krb5tgs\$(?:\d+\$)?\*([^$*\s]{1,64})\$([^$*\s]{1,253})\$", re.I)
+#   RC4 (etype 23):         $krb5tgs$23$*user$REALM$spn*$<checksum>$<edata>
+#   AES-128/256 (17 / 18):  $krb5tgs$18$user$REALM$*spn*$<checksum>$<edata>
+# Note the leading '*' before the account is present only on RC4/DES, not on AES128/AES256.
+_KRB_TGS = re.compile(r"\$krb5tgs\$(?:\d+\$)?\*?([^$*\s]{1,64})\$([^$*\s]{1,253})\$", re.I)
 
 
 class AuthMethod(str, Enum):
@@ -207,7 +207,7 @@ def build_argv(req: KerberoastRequest, *, outfile: str | None = None, mask: bool
         argv += ["--aesKey", stars if mask else req.aes_key]
     else:  # use_ccache
         argv += ["--use-kcache"]
-    argv += ["--kerberoasting"]
+    argv += ["--kdcHost", req.domain_controller, "--kerberoasting"]
     argv += [outfile] if outfile else ["/dev/stdout"]
 
     # The secret and the runner-written outfile path are exempt from the structural-arg check

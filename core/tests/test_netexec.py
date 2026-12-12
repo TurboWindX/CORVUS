@@ -12,7 +12,19 @@ def test_argv_is_unauthenticated_and_has_no_secret():
     assert nx.build_argv(s, nx.Mode.users_ldap) == ["nxc", "ldap", "10.2.10.10", "-u", "", "-p", "", "--users"]
     assert nx.build_argv(s, nx.Mode.rid_brute)[:3] == ["nxc", "smb", "10.2.10.10"]
     asrep = nx.build_argv(s, nx.Mode.asrep, userfile="/tmp/u.txt", outfile="/tmp/h.txt")
-    assert asrep == ["nxc", "ldap", "10.2.10.10", "-u", "/tmp/u.txt", "-p", "", "--asreproast", "/tmp/h.txt"]
+    assert asrep == [
+        "nxc",
+        "ldap",
+        "10.2.10.10",
+        "-u",
+        "/tmp/u.txt",
+        "-p",
+        "",
+        "--kdcHost",
+        "10.2.10.10",
+        "--asreproast",
+        "/tmp/h.txt",
+    ]
     with pytest.raises(ValueError):
         nx.build_argv(s, nx.Mode.asrep)  # asrep needs a user list
 

@@ -517,6 +517,7 @@ def _modify_group_argv(req: DaclRequest, *, mask: bool, remove: bool) -> list[st
 
 def _targeted_kerberoast_argv(req: DaclRequest, *, mask: bool) -> list[str]:
     return ["nxc", "ldap", req.dc_ip, *_nxc_secret_flags(req, mask=mask),
+            "--kdcHost", req.dc_ip,
             "--targeted-kerberoast", req.target.split("@")[0]]
 
 

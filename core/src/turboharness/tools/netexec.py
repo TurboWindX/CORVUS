@@ -142,7 +142,8 @@ def build_argv(spec: ReconSpec, mode: str, *, userfile: str | None = None, outfi
     if mode == Mode.asrep:
         if not userfile:
             raise ValueError("asrep mode needs a user list file")
-        argv = ["nxc", "ldap", spec.domain_controller, "-u", userfile, "-p", "", "--asreproast"]
+        argv = ["nxc", "ldap", spec.domain_controller, "-u", userfile, "-p", "",
+                "--kdcHost", spec.domain_controller, "--asreproast"]
         if outfile:
             argv.append(outfile)
         return argv

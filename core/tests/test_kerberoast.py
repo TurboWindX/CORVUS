@@ -64,3 +64,27 @@ def test_crafted_spn_cannot_smuggle_a_bad_account():
     # an account field with shell metacharacters fails the strict _SAM filter
     text = r"LDAP x x x  $krb5tgs$23$*$(rm -rf /)$CORP.LOCAL$spn*$aa$bb" "\n"
     assert kr.parse_kerberoast(text) == []
+
+
+def test_kerberoast_passes_kdchost_and_parses_aes_tgs_hashes():
+    from turboharness.loot_parsers import identify_hash
+
+    r = req()
+    argv = kr.build_argv(r, outfile="/tmp/h.txt")
+    kdc_idx = argv.index("--kdcHost")
+    assert argv[kdc_idx + 1] == "10.2.10.10"
+
+    aes18 = "$krb5tgs$18$jon.snow$NORTH.SEVENKINGDOMS.LOCAL$*HTTP/winterfell.north.sevenkingdoms.local*$aabbcc$ddeeff"
+    aes17 = "$krb5tgs$17$sql_svc$ESSOS.LOCAL$*MSSQLSvc/meereen.essos.local~1433*$112233$445566"
+    parsed = kr.parse_kerberoast(f"LDAP 10.2.10.11 389 WINTERFELL {aes18}\n{aes17}\n")
+    assert [(h["account"], h["realm"]) for h in parsed] == [
+        ("jon.snow", "NORTH.SEVENKINGDOMS.LOCAL"),
+        ("sql_svc", "ESSOS.LOCAL"),
+    ]
+    assert parsed[0]["hash"] == aes18
+    assert parsed[1]["hash"] == aes17
+
+    ht18, acct18, realm18 = identify_hash(aes18)
+    assert (ht18, acct18, realm18) == ("krb5tgs_aes256", "jon.snow", "NORTH.SEVENKINGDOMS.LOCAL")
+    ht17, acct17, realm17 = identify_hash(aes17)
+    assert (ht17, acct17, realm17) == ("krb5tgs_aes128", "sql_svc", "ESSOS.LOCAL")

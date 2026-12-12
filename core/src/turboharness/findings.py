@@ -60,8 +60,9 @@ class FindingService:
             raise FindingError(f"unknown plan/step: {plan_id}/{step_id}")
         if step.status is not StepStatus.done:
             raise FindingError(f"step {plan_id}/{step_id} has no output (status {step.status.value})")
-        path = self.raw_dir / plan_id / f"{step_id}.xml"
-        if not path.is_file():
+        folder = self.raw_dir / plan_id
+        path = next((folder / f"{step_id}.{ext}" for ext in ("xml", "txt", "json") if (folder / f"{step_id}.{ext}").is_file()), None)
+        if path is None:
             raise FindingError(f"raw output for {plan_id}/{step_id} is missing")
         return path.read_text(encoding="utf-8", errors="replace")
 
