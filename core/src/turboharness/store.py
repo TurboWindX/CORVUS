@@ -3,15 +3,20 @@
 `corvus.db` (SQLite WAL) is the authoritative structured store per engagement, enabling
 indexed lookups, atomic transactions, and safe concurrent reads. A JSON snapshot is
 also mirrored to `state.json` for backward compatibility with inspection tools and tests.
+
+The mirror is written through `atomic_write_text`: a reader, or a restart after a crash, finds
+either the previous snapshot or the new one, never a part of one.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +26,76 @@ from .models import CoverageEntry, Finding, Mandate, Plan
 from .tools.nmap import HostResult
 
 
+log = logging.getLogger(__name__)
+
 MAX_OBSERVATIONS = 500  # sightings kept per host
+
+_TMP_SUFFIX = ".tmp"
+_STALE_TMP_SECONDS = 60.0  # a temporary file older than this belongs to a writer that died
+_REPLACE_ATTEMPTS = 5
+
+
+class StoreError(ValueError):
+    """The state on disk cannot be loaded."""
+
+
+def _replace(tmp: Path, path: Path) -> None:
+    """os.replace, tried again when Windows refuses it because another program (an antivirus
+    scan, a viewer) has the destination open at that moment."""
+    for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS:
+                raise
+            time.sleep(0.02 * attempt)
+
+
+def _fsync_dir(folder: Path) -> None:
+    """Make the rename itself durable. Windows cannot open a directory for this; there the
+    rename is journalled by the filesystem."""
+    if os.name == "nt":
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Replace the content of `path` so that it holds the old text or the new text, never a part.
+
+    The text goes to a temporary file in the same directory, is flushed to the disk, and only then
+    takes the place of `path` in one rename. A crash before the rename leaves `path` untouched; a
+    failure removes the temporary file. The temporary name carries the process and the thread, so
+    two writers do not write into each other's file.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}{_TMP_SUFFIX}")
+    try:
+        with open(tmp, "w", encoding=encoding, newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    _fsync_dir(path.parent)
+
+
+def _drop_stale_tmp(path: Path) -> None:
+    """Remove what a writer that died left beside `path`: this module's temporary files, and the
+    `state.tmp` an earlier version wrote. A recent one is left, it may be in use."""
+    now = time.time()
+    leftovers = [*path.parent.glob(f".{path.name}.*{_TMP_SUFFIX}"), path.with_suffix(_TMP_SUFFIX)]
+    for leftover in leftovers:
+        with contextlib.suppress(OSError):
+            if now - leftover.stat().st_mtime > _STALE_TMP_SECONDS:
+                leftover.unlink()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -104,6 +178,7 @@ class Store:
         self.murders: dict[str, dict[str, Any]] = {}
 
         path.parent.mkdir(parents=True, exist_ok=True)
+        _drop_stale_tmp(path)
         had_db = self.db_path.is_file() and self.db_path.stat().st_size > 0
         self._init_db()
         if had_db and self._db_has_state():
@@ -138,7 +213,15 @@ class Store:
             return bool(row and row[0] > 0)
 
     def _load_from_json(self, json_path: Path) -> None:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
+        """Load the JSON snapshot. It is read only when corvus.db holds no state; a snapshot that
+        does not parse is refused by name, because starting empty would silently clear the kill
+        switch, the mandates and the spent budget."""
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise StoreError(f"{json_path}: cannot be read as engagement state: {exc}") from exc
+        if not isinstance(data, dict):
+            raise StoreError(f"{json_path}: engagement state must be a JSON object")
         self.kill_switch = bool(data.get("kill_switch", False))
         self.plans = {k: Plan.model_validate(v) for k, v in data.get("plans", {}).items()}
         self.hosts = data.get("hosts", {})
@@ -308,9 +391,7 @@ class Store:
                 "exploration_notes": self.exploration_notes,
                 "murders": self.murders,
             }
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
-            os.replace(tmp, self.path)
+            atomic_write_text(self.path, json.dumps(data, indent=1))
 
     def note_hosts(self, found: list[tuple[str, str]], source: str) -> int:
         """Register an address the directory resolved, with the computer's name, WITHOUT claiming

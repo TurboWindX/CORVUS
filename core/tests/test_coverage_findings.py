@@ -152,6 +152,29 @@ def test_evidence_search_reads_txt_and_json_acting_step_outputs(settings, runner
     assert h.findings.search(plan.id, "check", "patched") == ['{"vulnerable": false, "detail": "patched"}']
 
 
+def test_evidence_search_reads_a_step_output_once_until_it_changes(settings, runner):
+    import os
+    import time
+
+    h, plan = scanned(settings, runner)
+    path = h.dir / "raw" / plan.id / "services.xml"
+    old = time.time_ns() - 3_600_000_000_000
+    os.utime(path, ns=(old, old))  # a file just written is read again each time; this one is settled
+
+    good = {"plan_id": plan.id, "step_id": "services", "quote": 'product="nginx" version="1.27.3"'}
+    first = h.findings.search(plan.id, "services", "NGINX")
+    assert first and h.findings.search(plan.id, "services", "nginx") == first
+    h.findings.propose("Outdated nginx", "low", "10.213.77.10:80/tcp", "Version disclosed.", [good], "brain")
+    assert h.loot.raw_text(plan.id, "services") == path.read_text(encoding="utf-8")
+    assert h.findings.raw_cache.reads == 1 and h.findings.raw_cache.hits == 3
+
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("<!-- appended.marker after the scan -->\n")
+    assert h.findings.search(plan.id, "services", "appended.marker") == ["<!-- appended.marker after the scan -->"]
+    assert h.findings.search(plan.id, "services", "nginx") == first
+    assert h.findings.raw_cache.reads >= 2
+
+
 def test_finding_references_checked_against_knowledge_pack(settings, runner):
     h, plan = scanned(settings, runner)
     good = {"plan_id": plan.id, "step_id": "services", "quote": 'product="nginx" version="1.27.3"'}

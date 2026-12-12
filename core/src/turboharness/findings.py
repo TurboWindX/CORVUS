@@ -4,15 +4,25 @@ A finding can only be filed against a discovered asset, and every piece of
 evidence must quote text that really exists in the raw output of a completed
 step.  The program checks the quotes; a model cannot file a finding about
 something no tool ever returned.  The operator then confirms or dismisses it.
+
+Raw output is read through `RawCache`: one search of a step is usually followed by more, and by
+the check of the quotes copied from it, so the decoded text, its hash and its lines are kept and
+used again for as long as the file on disk is the one that was read.
 """
 
 from __future__ import annotations
 
 import hashlib
 import ipaddress
+import os
 import re
+import threading
+import time
 import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 from .evidence.log import EvidenceLog
@@ -36,8 +46,102 @@ _ASSET_RE = re.compile(r"^(?P<host>[0-9a-fA-F:.]+?)(?::(?P<port>\d{1,5})/(?P<pro
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+RAW_CACHE_BYTES = 32 * 1024 * 1024  # raw output kept in memory, counted in bytes on disk
+# A file changed less than this long before it was read may change again without its size or its
+# modification time moving (the clock of a filesystem is coarse), so such a read is not kept as
+# proof of what the file holds: the next lookup reads the file again.
+RACY_NS = 2_000_000_000
+
+
 class FindingError(ValueError):
     pass
+
+
+@dataclass
+class _RawEntry:
+    stamp: tuple[int, int, int]  # modification time (ns), size, file id: what the text was read from
+    settled: bool  # False: the file was too fresh, or changed under the read, to be trusted later
+    text: str
+    _sha256: str | None = None
+    _lines: tuple[list[str], list[str]] | None = None
+
+    @property
+    def sha256(self) -> str:
+        if self._sha256 is None:
+            self._sha256 = hashlib.sha256(self.text.encode("utf-8")).hexdigest()
+        return self._sha256
+
+    def lines(self) -> tuple[list[str], list[str]]:
+        """The lines a search looks at, and the same lines in lower case. nmap XML puts one element
+        per line for hosts and ports; split defensively. The NUL bytes an interrupted write leaves
+        at the end of a file are taken off, and a line with nothing else in it is not kept: it
+        cannot hold a match."""
+        if self._lines is None:
+            cleaned = (
+                line.strip().strip("\x00").strip()
+                for line in self.text.replace("><", ">\n<").splitlines()
+            )
+            kept = [line for line in cleaned if line]
+            self._lines = (kept, [line.lower() for line in kept])
+        return self._lines
+
+
+class RawCache:
+    """Decoded raw output by file, used again only while the file is unchanged.
+
+    A kept text is served when the file still has the modification time, the size and the file id
+    it had when it was read, and it had been left alone for `RACY_NS` before that read. Anything
+    else (an append, a rewrite, a replaced file, a file read while it was fresh) is read again
+    from the disk. The least recently used texts are dropped past `max_bytes`; a file larger than
+    that is read every time and not kept.
+    """
+
+    def __init__(self, max_bytes: int = RAW_CACHE_BYTES) -> None:
+        self.max_bytes = max_bytes
+        self.reads = 0  # times a file was read from the disk
+        self.hits = 0  # times a kept text was served instead
+        self._entries: OrderedDict[Path, _RawEntry] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, path: Path) -> _RawEntry:
+        seen = path.stat()
+        stamp = (seen.st_mtime_ns, seen.st_size, seen.st_ino)
+        with self._lock:
+            entry = self._entries.get(path)
+            if entry is not None and entry.settled and entry.stamp == stamp:
+                self._entries.move_to_end(path)
+                self.hits += 1
+                return entry
+        with open(path, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            data = handle.read()
+            after = os.fstat(handle.fileno())
+            read_at = time.time_ns()
+        stamp = (after.st_mtime_ns, after.st_size, after.st_ino)
+        settled = (
+            (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)
+            and len(data) == after.st_size
+            and read_at - after.st_mtime_ns >= RACY_NS
+        )
+        # The same text Path.read_text(encoding="utf-8", errors="replace") returns: bytes that are
+        # not UTF-8 (a character cut in two by an interrupted write) become U+FFFD instead of an
+        # error, and every line ending becomes "\n".
+        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        entry = _RawEntry(stamp=stamp, settled=settled, text=text)
+        with self._lock:
+            self.reads += 1
+            self._entries.pop(path, None)
+            if len(data) <= self.max_bytes:
+                self._entries[path] = entry
+                kept = sum(e.stamp[1] for e in self._entries.values())
+                while kept > self.max_bytes and len(self._entries) > 1:
+                    _, dropped = self._entries.popitem(last=False)
+                    kept -= dropped.stamp[1]
+        return entry
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
 
 
 class FindingService:
@@ -48,10 +152,11 @@ class FindingService:
         self.evidence = evidence
         self.raw_dir = raw_dir
         self.knowledge = knowledge or default_pack()
+        self.raw_cache = RawCache()
 
     # -- raw evidence --------------------------------------------------------
 
-    def raw_text(self, plan_id: str, step_id: str) -> str:
+    def _raw(self, plan_id: str, step_id: str) -> _RawEntry:
         if not (_ID_RE.match(plan_id) and _ID_RE.match(step_id)):
             raise FindingError("bad plan or step id")
         plan = self.store.plans.get(plan_id)
@@ -64,17 +169,24 @@ class FindingService:
         path = next((folder / f"{step_id}.{ext}" for ext in ("xml", "txt", "json") if (folder / f"{step_id}.{ext}").is_file()), None)
         if path is None:
             raise FindingError(f"raw output for {plan_id}/{step_id} is missing")
-        return path.read_text(encoding="utf-8", errors="replace")
+        try:
+            return self.raw_cache.get(path)
+        except OSError as exc:
+            raise FindingError(f"raw output for {plan_id}/{step_id} cannot be read: {exc}") from exc
+
+    def raw_text(self, plan_id: str, step_id: str) -> str:
+        return self._raw(plan_id, step_id).text
 
     def search(self, plan_id: str, step_id: str, text: str, limit: int = 10) -> list[str]:
         """Lines of a step's raw output containing text (case-insensitive)."""
         needle = text.strip().lower()
         if len(needle) < 2:
             raise FindingError("search text too short")
-        # nmap XML puts one element per line for hosts and ports; split defensively
-        raw = self.raw_text(plan_id, step_id).replace("><", ">\n<")
-        hits = [line.strip()[:400] for line in raw.splitlines() if needle in line.lower()]
-        return hits[:limit]
+        lines, lowered = self._raw(plan_id, step_id).lines()
+        hits = (line[:400] for line, low in zip(lines, lowered) if needle in low)
+        if limit > 0:
+            return list(islice(hits, limit))  # stop at the last line asked for
+        return list(hits)[:limit]
 
     # -- findings ------------------------------------------------------------
 
@@ -87,8 +199,8 @@ class FindingService:
             quote = str(item.get("quote", ""))
             if not MIN_QUOTE <= len(quote) <= MAX_QUOTE:
                 raise FindingError(f"each quote must be {MIN_QUOTE} to {MAX_QUOTE} characters")
-            raw = self.raw_text(plan_id, step_id)
-            if quote not in raw:
+            entry = self._raw(plan_id, step_id)
+            if quote not in entry.text:
                 raise FindingError(
                     f"quote not found verbatim in the output of {plan_id}/{step_id}: {quote[:80]!r}. "
                     "Use evidence_search and copy the text exactly."
@@ -98,7 +210,7 @@ class FindingService:
                     plan=plan_id,
                     step=step_id,
                     quote=quote,
-                    sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                    sha256=entry.sha256,
                 )
             )
         return refs
