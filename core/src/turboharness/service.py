@@ -394,7 +394,7 @@ class Harness:
         return graph
 
     def _graph(self) -> dict:
-        nodes = [{"id": "vantage:runner", "kind": "vantage", "label": "runner"}]
+        nodes = [{"id": "vantage:runner", "kind": "vantage", "label": "Nest"}]
         edges = []
         loot = self.loot.host_counts()
         ad = self.directory
@@ -409,7 +409,7 @@ class Harness:
             nodes.append({
                 "id": pnode_id,
                 "kind": "pivot",
-                "label": f"{p.interface} ({p.agent_addr})",
+                "label": f"Perch · {p.agent_addr}",
                 "interface": p.interface,
                 "agent_addr": p.agent_addr,
                 "cidrs": list(p.targets),

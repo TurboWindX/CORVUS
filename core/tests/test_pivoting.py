@@ -501,8 +501,11 @@ def test_full_pivot_lifecycle_api_graph_kill_and_restart(tmp_path: Path):
     assert listed[0]["status"] == "active"
 
     graph = client.get("/api/graph").json()
+    vantage_node = next(n for n in graph["nodes"] if n["id"] == "vantage:runner")
+    assert vantage_node["label"] == "Nest"
     pivot_nodes = [n for n in graph["nodes"] if n["kind"] == "pivot"]
     assert len(pivot_nodes) == 1
+    assert pivot_nodes[0]["label"] == "Perch · 10.213.77.20"
     pnode_id = pivot_nodes[0]["id"]
     assert {"source": "host:10.213.77.20", "target": pnode_id} in graph["edges"]
     assert {"source": pnode_id, "target": "host:10.220.2.10"} in graph["edges"]

@@ -366,7 +366,7 @@ function PivotPanel({ id }: { id: string }) {
   return (
     <>
       <section>
-        <h4>Pivot</h4>
+        <h4>Perch (governed pivot)</h4>
         <Facts
           rows={[
             ["State", pivot.status.replace("_", " ")],
@@ -424,7 +424,13 @@ export function NodePanel({
       <div className="panel-head">
         <div>
           <span className="muted">
-            {node.kind === "vantage" ? "vantage point" : node.kind === "principal" ? `directory ${node.principal_type}` : node.kind}
+            {node.kind === "vantage"
+              ? "nest · home vantage"
+              : node.kind === "pivot"
+                ? "perch · pivot"
+                : node.kind === "principal"
+                  ? `directory ${node.principal_type}`
+                  : node.kind}
           </span>
           <h3>{node.kind === "service" ? `${rest.slice(0, cut)} : ${rest.slice(cut + 1)}` : node.label}</h3>
         </div>

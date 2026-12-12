@@ -601,6 +601,11 @@ tbody tr:hover > td {
   border-color: var(--accent);
 }
 
+.react-flow__node.pivot {
+  border-color: var(--accent);
+  border-style: dashed;
+}
+
 .react-flow__node.host {
   border-color: var(--allow);
 }

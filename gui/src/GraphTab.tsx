@@ -105,9 +105,11 @@ function label(node: GraphNode, hostOpts?: HostRenderOpts) {
           </button>
         )}
       </div>
-      {node.kind === "vantage" && <div className="sub">{node.activity ? "sending…" : "vantage point"}</div>}
+      {node.kind === "vantage" && <div className="sub">{node.activity ? "sending…" : "home vantage"}</div>}
       {node.kind === "pivot" && (
-        <div className="sub">pivot · {(node.cidrs ?? []).join(", ") || node.interface || "tun"}</div>
+        <div className="sub">
+          {[node.interface || "pivot", (node.cidrs ?? []).join(", ")].filter(Boolean).join(" · ")}
+        </div>
       )}
       {node.hostnames && node.hostnames.length > 0 && <div className="sub">{node.hostnames.join(", ")}</div>}
       {node.directory && (

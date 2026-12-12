@@ -189,15 +189,15 @@ export function NetworkTab({
 
       <section className="card">
         <div className="card-head">
-          <h3>Governed pivots (TUN in the gate)</h3>
+          <h3>Perches — governed pivots (TUN in the gate)</h3>
           <span className="muted">
             operator-only · nothing privileged in the gate or the runner · CIDR-locked nftables
           </span>
         </div>
         {pivots.length === 0 ? (
           <p className="muted">
-            No pivot sessions yet. Propose one here (or from chat) once you hold a jump host to route an isolated
-            in-scope subnet through <code>pivot0</code>.
+            No perches (pivot sessions) yet. Propose one here (or from chat) once you hold a jump host to route an
+            isolated in-scope subnet through <code>pivot0</code>.
           </p>
         ) : (
           pivots.map((p) => {
@@ -516,7 +516,7 @@ export function NetworkTab({
       </section>
 
       <section className="card">
-        <h3>Vantage points</h3>
+        <h3>Nest (primary vantage)</h3>
         <table>
           <thead>
             <tr>
@@ -529,7 +529,9 @@ export function NetworkTab({
           </thead>
           <tbody>
             <tr>
-              <td>{vantage.id}</td>
+              <td>
+                Nest <span className="muted">({vantage.id})</span>
+              </td>
               <td>{vantage.kind}</td>
               <td>
                 <span className={`dot ${vantage.reachable ? "allow" : "deny"}`} />{" "}
