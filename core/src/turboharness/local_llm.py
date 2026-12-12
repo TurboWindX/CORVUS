@@ -33,7 +33,7 @@ DEFAULT_BUNDLED_URL = "http://10.213.251.4:11434"
 DEFAULT_HOST_URL = "http://host.docker.internal:11434"
 BRAIN_LOCAL_ADVISORY = (
     "Local models are best suited for bounded Crow worker tasks (log/config triage, "
-    "summarization, and file analysis). Using a local model as the main Brain orchestrator "
+    "summarization, and file analysis). Using a local model as the main Raven planner "
     "can reduce multi-step planning accuracy and tool-calling reliability — especially below 14B."
 )
 
@@ -84,7 +84,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params="4B",
         recommended_role="crow",
         summary="Fast CPU-friendly model with strong structured output and tool use. Ideal default for Crows without a GPU.",
-        brain_note="Small 4B model: great for Crow triage, not recommended as the main Brain orchestrator.",
+        brain_note="Small 4B model: great for Crow triage, not recommended as the main Raven planner.",
         recommended=True,
     ),
     CatalogModel(
@@ -96,7 +96,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params="3B",
         recommended_role="crow",
         summary="Ultra-lightweight code and config specialist for low-RAM machines. Fast at filtering scripts, XML, and YAML.",
-        brain_note="Very small 3B model: intended for simple Crow classification tasks, not Brain orchestration.",
+        brain_note="Very small 3B model: intended for simple Crow classification tasks, not Raven orchestration.",
     ),
     CatalogModel(
         id="llama3.2:3b",
@@ -107,7 +107,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params="3B",
         recommended_role="crow",
         summary="Compact general-purpose CPU model for quick summaries and lightweight Crow tasks.",
-        brain_note="Very small 3B model: intended for simple Crow tasks, not Brain orchestration.",
+        brain_note="Very small 3B model: intended for simple Crow tasks, not Raven orchestration.",
     ),
     CatalogModel(
         id="qwen3:8b",
@@ -118,7 +118,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params="8B",
         recommended_role="crow",
         summary="Best all-around balance of speed, accuracy, and tool-calling reliability for local Crows on a mid-range GPU.",
-        brain_note="Capable for simple lab runs as Brain, but still much stronger as a Crow worker paired with a cloud Brain.",
+        brain_note="Capable for simple lab runs as Raven, but still much stronger as a Crow worker paired with a cloud Raven.",
         recommended=True,
     ),
     CatalogModel(
@@ -130,7 +130,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params="7B",
         recommended_role="crow",
         summary="Code and config specialist — excels at spotting real credentials vs. template boilerplate in share files.",
-        brain_note="Best used as a Crow analyst rather than the main Brain orchestrator.",
+        brain_note="Best used as a Crow analyst rather than the main Raven planner.",
     ),
     CatalogModel(
         id="qwen3:14b",
@@ -140,8 +140,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         size_gb=9.3,
         params="14B",
         recommended_role="both",
-        summary="High-accuracy local model for nuanced Crow triage and offline/air-gapped Brain sessions.",
-        brain_note="Workable local Brain for straightforward engagements; frontier cloud models still outperform on complex chains.",
+        summary="High-accuracy local model for nuanced Crow triage and offline/air-gapped Raven sessions.",
+        brain_note="Workable local Raven for straightforward engagements; frontier cloud models still outperform on complex chains.",
         recommended=True,
     ),
     CatalogModel(
@@ -153,7 +153,7 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params="14B",
         recommended_role="both",
         summary="Heavy code, script, and configuration analyst with low false-positive rates on complex outputs.",
-        brain_note="Strong code/config Crow; usable as an offline Brain with simpler tool plans.",
+        brain_note="Strong code/config Crow; usable as an offline Raven with simpler tool plans.",
     ),
     CatalogModel(
         id="qwen3:30b-a3b",
@@ -163,8 +163,8 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         size_gb=18.6,
         params="30B (3B active)",
         recommended_role="both",
-        summary="Mixture-of-Experts model with 30B capacity at 3B inference speed — top offline choice for Brain or Crows.",
-        brain_note="Strongest local Brain option here, though frontier models remain better for intricate multi-hop plans.",
+        summary="Mixture-of-Experts model with 30B capacity at 3B inference speed — top offline choice for Raven or Crows.",
+        brain_note="Strongest local Raven option here, though frontier models remain better for intricate multi-hop plans.",
     ),
 )
 

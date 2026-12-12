@@ -4,10 +4,16 @@ import { api, CrowRole, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } fro
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
 const CATEGORY_ORDER: { id: "subscription" | "api" | "local"; title: string; subtitle: string }[] = [
-  { id: "subscription", title: "Subscriptions", subtitle: "Use your existing plan (Claude OAuth, Z.ai GLM, or a Gemini bridge)" },
+  { id: "subscription", title: "Subscriptions", subtitle: "Use your existing plan (Claude OAuth, ChatGPT / Codex device sign-in, Z.ai GLM, or Gemini bridge)" },
   { id: "api", title: "API Mode", subtitle: "Pay-as-you-go API keys and cloud gateways" },
-  { id: "local", title: "Local & Custom", subtitle: "Self-hosted models on your machine or custom Anthropic-compatible endpoints" },
+  { id: "local", title: "Local & Custom", subtitle: "Self-hosted models on your machine or custom OpenAI/Anthropic-compatible endpoints" },
 ];
+
+function runtimeBadgeLabel(runtime?: ProviderInfo["runtime"]): string {
+  if (runtime === "augur_openai") return "AUGUR · OpenAI wire";
+  if (runtime === "codex_cli") return "Codex CLI · ChatGPT";
+  return "Claude CLI";
+}
 
 function boundaryBadge(p: ProviderInfo): { label: string; cls: string } {
   if (p.local) return { label: "Local", cls: "allow" };
@@ -35,6 +41,14 @@ function tierBadgeLabel(tier: "cpu" | "gpu_mid" | "gpu_high"): string {
 interface OAuthStatus {
   state: "idle" | "starting" | "awaiting_code" | "completing" | "done" | "error";
   url: string | null;
+  error: string;
+  signed_in: boolean;
+}
+
+interface CodexOAuthStatus {
+  state: "idle" | "starting" | "awaiting_user" | "done" | "error";
+  url: string | null;
+  user_code: string | null;
   error: string;
   signed_in: boolean;
 }
@@ -69,6 +83,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const [oauth, setOauth] = useState<OAuthStatus | null>(null);
   const [oauthBusy, setOauthBusy] = useState(false);
   const [oauthCode, setOauthCode] = useState("");
+  const [codexOauth, setCodexOauth] = useState<CodexOAuthStatus | null>(null);
+  const [codexBusy, setCodexBusy] = useState(false);
 
   // Murder of Crows (worker role) draft state
   const [crowProvider, setCrowProvider] = useState("");
@@ -123,6 +139,23 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
     }, 1000);
     return () => clearInterval(timer);
   }, [signedIn, oauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Poll Codex device-auth status while waiting for the user to approve in their browser.
+  useEffect(() => {
+    if (!signedIn || !codexOauth || (codexOauth.state !== "starting" && codexOauth.state !== "awaiting_user")) return;
+    const timer = setInterval(() => {
+      void api<CodexOAuthStatus>("/assistant/codex/oauth/status")
+        .then((next) => {
+          setCodexOauth(next);
+          if (next.signed_in || next.state === "done") {
+            void modelPoll.refresh();
+            setSavedNotice("Signed in to OpenAI Codex (ChatGPT subscription).");
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [signedIn, codexOauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Fast-poll local model status while a model pull is in progress.
   useEffect(() => {
@@ -189,6 +222,45 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         setSavedNotice("Signed out of Claude subscription.");
       } finally {
         setOauthBusy(false);
+      }
+    });
+
+  const startCodexSignIn = () =>
+    act(async () => {
+      setCodexBusy(true);
+      setSavedNotice(null);
+      setTestResult(null);
+      try {
+        const res = await api<CodexOAuthStatus>("/assistant/codex/oauth/start", {});
+        setCodexOauth(res);
+        if (res.signed_in) await modelPoll.refresh();
+      } finally {
+        setCodexBusy(false);
+      }
+    });
+
+  const cancelCodexSignIn = () =>
+    act(async () => {
+      setCodexBusy(true);
+      try {
+        const res = await api<CodexOAuthStatus>("/assistant/codex/oauth/cancel", {});
+        setCodexOauth(res);
+      } finally {
+        setCodexBusy(false);
+      }
+    });
+
+  const logoutCodex = () =>
+    act(async () => {
+      setCodexBusy(true);
+      setSavedNotice(null);
+      try {
+        const res = await api<CodexOAuthStatus>("/assistant/codex/oauth/logout", {});
+        setCodexOauth(res);
+        await modelPoll.refresh();
+        setSavedNotice("Signed out of OpenAI Codex subscription.");
+      } finally {
+        setCodexBusy(false);
       }
     });
 
@@ -376,7 +448,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           setSavedNotice(`Activated ${res.model} for Murder of Crows (local AUGUR).`);
         } else {
           setBrainAdvisory(res.advisory || localInfo?.brain_local_advisory || null);
-          setSavedNotice(`Activated ${res.model} as the main Brain (local AUGUR).`);
+          setSavedNotice(`Activated ${res.model} as Raven (local AUGUR).`);
         }
         await Promise.all([modelPoll.refresh(), crowRolePoll.refresh(), localPoll.refresh()]);
       } finally {
@@ -401,12 +473,12 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       <section className="card assistant-summary">
         <div className="assistant-summary-main">
           <div>
-            <div className="assistant-summary-eyebrow">Active brain (orchestrator)</div>
+            <div className="assistant-summary-eyebrow">Active Raven (planner)</div>
             <div className="assistant-summary-title">
               <strong>{activeEntry?.label ?? activeName}</strong>
               <span className="badge kind">{info.model || "default model"}</span>
-              <span className="badge kind" title="Execution runtime used for the Brain orchestrator">
-                {activeEntry?.runtime === "augur_openai" ? "AUGUR · OpenAI wire" : "Claude CLI"}
+              <span className="badge kind" title="Execution runtime used for Raven (planner)">
+                {runtimeBadgeLabel(activeEntry?.runtime)}
               </span>
               <span className={`badge ${activeBoundary.cls}`}>{activeBoundary.label}</span>
               <span className={`badge ${info.signed_in ? "allow" : "ask"}`}>
@@ -427,10 +499,10 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         </div>
         {activeEntry?.local && (
           <div className="banner warn static" style={{ marginTop: 10, marginBottom: 0 }}>
-            <strong>Local model active as Brain:</strong>{" "}
+            <strong>Local model active as Raven:</strong>{" "}
             {brainAdvisory ||
               localInfo?.brain_local_advisory ||
-              "Local models are best suited for simple, bounded Crow worker tasks (log/config triage, summarization) rather than serving as the main Brain orchestrator."}
+              "Local models are best suited for simple, bounded Crow worker tasks (log/config triage, summarization) rather than serving as the main Raven planner."}
           </div>
         )}
         {!signedIn && (
@@ -450,9 +522,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                 <strong>{crowRole.label ?? crowRole.provider}</strong>
                 <span className="badge kind">{crowRole.model || "default model"}</span>
                 <span className="badge kind" title="Execution runtime used for Murder of Crows workers">
-                  {crowRole.runtime === "augur_openai" || crowProviderEntry?.runtime === "augur_openai"
-                    ? "AUGUR · OpenAI wire"
-                    : "Claude CLI"}
+                  {runtimeBadgeLabel(crowRole.runtime ?? crowProviderEntry?.runtime)}
                 </span>
                 <span className={`badge ${crowRole.ready ? "allow" : "ask"}`}>
                   {crowRole.ready ? "ready" : "setup needed"}
@@ -621,7 +691,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
               </div>
               <div className="muted" style={{ marginTop: 4, fontSize: 12.5 }}>
                 {localInfo.reachable
-                  ? "Install a local model in one click and assign it to Crows (recommended for Snaffler/log triage) or Brain. Engagement data never leaves your machine."
+                  ? "Install a local model in one click and assign it to Crows (recommended for Snaffler/log triage) or Raven. Engagement data never leaves your machine."
                   : "Bundled Ollama sidecar (local-llm) is not reachable yet. Start CORVUS with Docker Compose or run Ollama on your host machine."}
               </div>
             </div>
@@ -651,7 +721,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           </div>
 
           <div className="local-llm-note muted">
-            Tip: Local models shine as <strong>Crows</strong> (fast, private, bounded analysis). Using a small local model as the main <strong>Brain</strong> is supported, but cloud/frontier models are much stronger for complex multi-step orchestration.
+            Tip: Local models shine as <strong>Crows</strong> (fast, private, bounded analysis). Using a small local model as <strong>Raven</strong> is supported, but cloud/frontier models are much stronger for complex multi-step orchestration.
             {" "}For NVIDIA GPU acceleration in Docker, start with <code>docker compose -f compose.yaml -f compose.local-llm.gpu.yaml up</code>.
           </div>
 
@@ -745,7 +815,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                         {m.installed && <span className="badge allow">Installed</span>}
                         {m.running && <span className="badge allow">Loaded</span>}
                         {m.active_crow && <span className="badge crow-live-badge">Active Crows</span>}
-                        {m.active_brain && <span className="badge ask">Active Brain</span>}
+                        {m.active_brain && <span className="badge ask">Active Raven</span>}
                       </div>
                     </div>
                   </div>
@@ -792,7 +862,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                           title={m.brain_note}
                           onClick={() => void useLocalModel(targetTag, "brain")}
                         >
-                          {m.active_brain ? "Brain active ✓" : "Use for Brain"}
+                          {m.active_brain ? "Raven active ✓" : "Use for Raven"}
                         </button>
                         <button
                           type="button"
@@ -828,7 +898,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                         {m.size_bytes > 0 && <span className="muted">{formatBytes(m.size_bytes)}</span>}
                         <span className="badge allow">Installed</span>
                         {m.active_crow && <span className="badge crow-live-badge">Active Crows</span>}
-                        {m.active_brain && <span className="badge ask">Active Brain</span>}
+                        {m.active_brain && <span className="badge ask">Active Raven</span>}
                       </div>
                     </div>
                   </div>
@@ -849,7 +919,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                       title={localInfo.brain_local_advisory}
                       onClick={() => void useLocalModel(m.id, "brain")}
                     >
-                      {m.active_brain ? "Brain active ✓" : "Use for Brain"}
+                      {m.active_brain ? "Raven active ✓" : "Use for Raven"}
                     </button>
                     <button
                       type="button"
@@ -982,7 +1052,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           <div className="card-head">
             <h3>{selected.label}</h3>
             <span className={`badge ${boundaryBadge(selected).cls}`}>{boundaryBadge(selected).label}</span>
-            {selected.runtime === "augur_openai" && <span className="badge kind">AUGUR · Brain &amp; Crows</span>}
+            {selected.runtime === "augur_openai" && <span className="badge kind">AUGUR · Raven &amp; Crows</span>}
+            {selected.runtime === "codex_cli" && <span className="badge kind">Codex CLI · Raven &amp; Crows</span>}
             {selected.name === activeName && <span className="badge allow">Active</span>}
           </div>
           {selected.note && <p className="muted config-note">{selected.note}</p>}
@@ -995,7 +1066,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
 
           {selected.local && (
             <div className="banner warn static" style={{ marginBottom: 12 }}>
-              <strong>Tip:</strong> Local models work best as <strong>Crows</strong> for simple, bounded tasks (log triage, config analysis). For the main <strong>Brain</strong>, larger cloud/frontier models generally handle complex multi-step orchestration better.
+              <strong>Tip:</strong> Local models work best as <strong>Crows</strong> for simple, bounded tasks (log triage, config analysis). For <strong>Raven</strong>, larger cloud/frontier models generally handle complex multi-step orchestration better.
             </div>
           )}
 
@@ -1110,6 +1181,116 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                       <button
                         type="button"
                         onClick={() => void navigator.clipboard.writeText("docker compose exec assistant claude")}
+                      >
+                        copy
+                      </button>
+                    </div>
+                  </details>
+                )}
+              </div>
+            </div>
+          ) : selected.name === "codex" ? (
+            <div className="config-fields">
+              <div className="oauth-box">
+                <div className="oauth-head">
+                  <div>
+                    <strong>OpenAI Codex (ChatGPT subscription):</strong>{" "}
+                    <span className={info.codex_signed_in ? "ok-text" : "warn-text"}>
+                      {info.codex_signed_in ? "Signed in" : "Not signed in"}
+                    </span>
+                  </div>
+                  {info.codex_signed_in ? (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={!signedIn || codexBusy}
+                      onClick={() => void logoutCodex()}
+                    >
+                      {codexBusy ? "Signing out…" : "Sign out"}
+                    </button>
+                  ) : (
+                    (!codexOauth || codexOauth.state === "idle" || codexOauth.state === "error" || codexOauth.state === "done") && (
+                      <button
+                        type="button"
+                        className="send-btn"
+                        disabled={!signedIn || codexBusy}
+                        title={signedIn ? "Start device-code ChatGPT subscription sign-in" : "Log in first (top right)"}
+                        onClick={() => void startCodexSignIn()}
+                      >
+                        {codexBusy ? "Starting sign-in…" : "Sign in with ChatGPT (Device Code)"}
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {!info.codex_signed_in && codexOauth && (codexOauth.state === "starting" || codexOauth.state === "awaiting_user") && (
+                  <div className="oauth-steps">
+                    {codexOauth.url && codexOauth.user_code ? (
+                      <>
+                        <div className="oauth-step">
+                          <span className="oauth-step-num">1</span>
+                          <div className="oauth-step-body">
+                            <div>Open OpenAI&apos;s device sign-in page in a new tab:</div>
+                            <div className="oauth-link-row">
+                              <a className="oauth-open-btn" href={codexOauth.url} target="_blank" rel="noreferrer">
+                                Open OpenAI device sign-in ↗
+                              </a>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                onClick={() => void navigator.clipboard.writeText(codexOauth.url ?? "")}
+                              >
+                                Copy link
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="oauth-step">
+                          <span className="oauth-step-num">2</span>
+                          <div className="oauth-step-body">
+                            <div>Enter this one-time code (sign-in completes automatically):</div>
+                            <div className="oauth-link-row" style={{ alignItems: "center" }}>
+                              <code style={{ fontSize: "1.1rem", fontWeight: 700, letterSpacing: "0.08em", padding: "4px 10px" }}>
+                                {codexOauth.user_code}
+                              </code>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                onClick={() => void navigator.clipboard.writeText(codexOauth.user_code ?? "")}
+                              >
+                                Copy code
+                              </button>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                disabled={codexBusy}
+                                onClick={() => void cancelCodexSignIn()}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="muted">Starting Codex device-code sign-in session…</div>
+                    )}
+                  </div>
+                )}
+
+                {codexOauth?.error && !info.codex_signed_in && (
+                  <div className="error-text" style={{ marginTop: 8 }}>{codexOauth.error}</div>
+                )}
+
+                {!info.codex_signed_in && (
+                  <details className="fold" style={{ marginTop: 10 }}>
+                    <summary>Or sign in from a terminal</summary>
+                    <div className="command" style={{ marginTop: 6 }}>
+                      <code>docker compose exec assistant codex login --device-auth</code>
+                      <button
+                        type="button"
+                        onClick={() => void navigator.clipboard.writeText("docker compose exec assistant codex login --device-auth")}
                       >
                         copy
                       </button>

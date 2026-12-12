@@ -1,0 +1,438 @@
+"""OpenAI Codex CLI (`codex`) integration for ChatGPT Plus / Pro subscriptions.
+
+Runs the official OpenAI Codex CLI inside the isolated `assistant` container under the same
+MCP-only, zero-shell guardrails as Claude Code:
+  * `--ignore-user-config` and `--ignore-rules` so no ambient `~/.codex/config.toml` or exec
+    rules can re-enable tools or alter MCP endpoints (auth is still read from `CODEX_HOME`).
+  * Built-in shell, exec, browser, computer-use, apps, image, multi-agent, plugin, daemon, and
+    web-search features explicitly disabled via `--disable ...` and `-c web_search="disabled"`,
+    with `-c sandbox_mode="read-only"` as defense-in-depth on top of `assistant-gate`'s nftables.
+  * Streamable HTTP MCP server wired strictly to CORVUS (`mcp_servers.corvus.url`) with optional
+    `bearer_token_env_var="TH_CORVUS_MCP_TOKEN"` for `TH_MCP_TOKEN` or per-crow bearer leases.
+  * Device-code OAuth login (`codex login --device-auth`) driven headlessly from the Assistant tab.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+# Built-in Codex CLI features disabled on every invocation so only CORVUS MCP tools exist.
+CODEX_DISABLED_FEATURES: tuple[str, ...] = (
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "browser_use",
+    "computer_use",
+    "image_generation",
+    "multi_agent",
+    "plugins",
+    "daemon_auto_start",
+    "sleep_tool",
+)
+
+CODEX_BEARER_ENV = "TH_CORVUS_MCP_TOKEN"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_DEVICE_URL_RE = re.compile(r"https://auth\.openai\.com/codex/device[^\s]*")
+_DEVICE_CODE_RE = re.compile(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,6})\b")
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def codex_home() -> Path:
+    raw = os.environ.get("CODEX_HOME", "").strip()
+    return Path(raw) if raw else (Path.home() / ".codex")
+
+
+def codex_signed_in() -> bool:
+    """True when Codex CLI has persisted ChatGPT OAuth credentials (or CODEX_API_KEY)."""
+    if os.environ.get("CODEX_API_KEY", "").strip():
+        return True
+    auth_file = codex_home() / "auth.json"
+    if not auth_file.is_file():
+        return False
+    try:
+        data = json.loads(auth_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or not data:
+        return False
+    tokens = data.get("tokens")
+    if isinstance(tokens, dict) and (tokens.get("access_token") or tokens.get("refresh_token") or tokens.get("id_token")):
+        return True
+    return bool(data.get("OPENAI_API_KEY") or data.get("access_token") or data.get("refresh_token"))
+
+
+def _toml_str(value: str) -> str:
+    """Encode a plain string as a TOML basic string literal for `-c key="value"`."""
+    return json.dumps(value)
+
+
+def build_codex_argv(
+    *,
+    binary: str = "codex",
+    model: str = "",
+    mcp_url: str = "http://127.0.0.1:8787/mcp",
+    bearer_env_var: str | None = None,
+    session_id: str | None = None,
+    ephemeral: bool = False,
+) -> list[str]:
+    """Build hardened `codex exec` (or `codex exec resume`) argv for Raven or a Crow.
+
+    Always reads the prompt from stdin (`-`) so operator/crow text starting with `-` is safe.
+    """
+    argv: list[str] = [binary, "exec"]
+    if session_id:
+        argv.append("resume")
+
+    argv += [
+        "--json",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+    ]
+    if ephemeral:
+        argv.append("--ephemeral")
+    if not session_id:
+        argv += ["--sandbox", "read-only"]
+
+    argv += [
+        "-c", 'sandbox_mode="read-only"',
+        "-c", 'web_search="disabled"',
+        "-c", f"mcp_servers.turboharness.url={_toml_str(mcp_url)}",
+    ]
+    if bearer_env_var:
+        argv += ["-c", f"mcp_servers.turboharness.bearer_token_env_var={_toml_str(bearer_env_var)}"]
+
+    for feat in CODEX_DISABLED_FEATURES:
+        argv += ["--disable", feat]
+
+    if model.strip():
+        argv += ["-m", model.strip()]
+
+    if session_id:
+        argv.append(session_id)
+
+    argv.append("-")
+    return argv
+
+
+def _codex_tool_name(item: dict) -> str:
+    """Format a Codex `mcp_tool_call` item into CORVUS's `mcp__turboharness__<tool>` convention."""
+    tool = str(item.get("tool") or item.get("name") or "").strip()
+    server = str(item.get("server") or "turboharness").strip()
+    if not tool:
+        return "mcp__turboharness__unknown"
+    if tool.startswith("mcp__"):
+        return tool
+    return f"mcp__{server}__{tool}"
+
+
+def _stringify_result(result: Any) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    if isinstance(result, dict):
+        content = result.get("content")
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+                elif isinstance(block, str):
+                    parts.append(block)
+            if parts:
+                return "\n".join(parts)
+        return json.dumps(result)
+    return json.dumps(result)
+
+
+def normalize_codex_event(raw: dict) -> tuple[str | None, str | None, list[dict]]:
+    """Translate one `codex exec --json` JSONL object into CORVUS's Claude-compatible stream shape.
+
+    Returns `(session_id, partial_text, claude_lines)`:
+      * `session_id`: set on `thread.started` so Raven remembers the thread for `exec resume`.
+      * `partial_text`: live agent text on `item.updated` for the Console streaming preview.
+      * `claude_lines`: zero or more Claude-format stream-json dicts consumed by `assistant.reduce()`
+        and `workers.Murder._run_crow()`.
+    """
+    etype = str(raw.get("type") or "")
+    if etype == "thread.started":
+        tid = str(raw.get("thread_id") or "").strip() or None
+        lines = [{"type": "system", "session_id": tid}] if tid else []
+        return tid, None, lines
+
+    if etype == "item.started":
+        item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
+        if item.get("type") == "mcp_tool_call":
+            args = item.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {"raw": args}
+            if not isinstance(args, dict):
+                args = {}
+            return None, None, [
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": str(item.get("id") or ""),
+                                "name": _codex_tool_name(item),
+                                "input": args,
+                            }
+                        ]
+                    },
+                }
+            ]
+        return None, None, []
+
+    if etype == "item.updated":
+        item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
+        if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            return None, item["text"], []
+        return None, None, []
+
+    if etype == "item.completed":
+        item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
+        itype = str(item.get("type") or "")
+        if itype == "agent_message":
+            text = str(item.get("text") or "")
+            if not text:
+                return None, None, []
+            return None, None, [
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+            ]
+        if itype == "mcp_tool_call":
+            err = item.get("error")
+            is_error = bool(err)
+            if is_error:
+                content = str(err.get("message") if isinstance(err, dict) else err)
+            else:
+                content = _stringify_result(item.get("result"))
+            return None, None, [
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": str(item.get("id") or ""),
+                                "content": content,
+                                "is_error": is_error,
+                            }
+                        ]
+                    },
+                }
+            ]
+        return None, None, []
+
+    if etype == "turn.completed":
+        usage_raw = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+        usage = {
+            "input_tokens": int(usage_raw.get("input_tokens") or 0),
+            "cache_read_input_tokens": int(usage_raw.get("cached_input_tokens") or 0),
+            "output_tokens": int(usage_raw.get("output_tokens") or 0),
+        }
+        return None, None, [
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "",
+                "usage": usage,
+            }
+        ]
+
+    if etype in ("turn.failed", "error"):
+        err = raw.get("error")
+        if isinstance(err, dict):
+            msg = str(err.get("message") or "Codex turn failed")
+        else:
+            msg = str(raw.get("message") or err or "Codex turn failed")
+        return None, None, [
+            {
+                "type": "result",
+                "subtype": "error",
+                "is_error": True,
+                "result": msg,
+                "usage": {},
+            }
+        ]
+
+    return None, None, []
+
+
+def parse_device_auth(text: str) -> tuple[str | None, str | None]:
+    """Extract `(verification_url, user_code)` from `codex login --device-auth` output."""
+    clean = strip_ansi(text)
+    url_m = _DEVICE_URL_RE.search(clean)
+    code_m = _DEVICE_CODE_RE.search(clean)
+    return (url_m.group(0).rstrip(".,);") if url_m else None), (code_m.group(1) if code_m else None)
+
+
+class CodexLoginFlow:
+    """Headless device-code OAuth sign-in (`codex login --device-auth`) driven from the GUI."""
+
+    def __init__(self, binary_fn, workspace: Path) -> None:
+        self._binary_fn = binary_fn
+        self.workspace = workspace
+        self.state: str = "idle"  # idle | starting | awaiting_user | done | error
+        self.url: str | None = None
+        self.user_code: str | None = None
+        self.error: str = ""
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader: asyncio.Task | None = None
+        self._buf: str = ""
+        self._started_at: float = 0.0
+
+    def status(self) -> dict:
+        signed = codex_signed_in()
+        if signed and self.state in ("starting", "awaiting_user"):
+            self.state = "done"
+            self.url = None
+            self.user_code = None
+            self.error = ""
+        return {
+            "state": self.state,
+            "url": self.url,
+            "user_code": self.user_code,
+            "signed_in": signed,
+            "error": self.error,
+            "elapsed_s": round(time.monotonic() - self._started_at, 1) if self._started_at else 0.0,
+        }
+
+    def _login_env(self) -> dict[str, str]:
+        drop = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env["BROWSER"] = "false"
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        return env
+
+    def _close_sync(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.terminate()
+
+    async def cancel(self) -> dict:
+        task = self._reader
+        self._reader = None
+        self._close_sync()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self.state = "idle"
+        self.url = None
+        self.user_code = None
+        self.error = ""
+        self._buf = ""
+        self._started_at = 0.0
+        return self.status()
+
+    async def start(self) -> dict:
+        await self.cancel()
+        self.state = "starting"
+        self.url = None
+        self.user_code = None
+        self.error = ""
+        self._buf = ""
+        self._started_at = time.monotonic()
+
+        codex_home().mkdir(parents=True, exist_ok=True)
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                self._binary_fn(), "login", "--device-auth",
+                cwd=self.workspace,
+                env=self._login_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            self._close_sync()
+            self.state = "error"
+            self.error = f"Could not start Codex CLI login: {exc}"
+            return self.status()
+
+        async def pump() -> None:
+            proc = self._proc
+            if proc is None or proc.stdout is None:
+                return
+            try:
+                while True:
+                    chunk = await proc.stdout.read(2048)
+                    if not chunk:
+                        break
+                    self._buf = (self._buf + strip_ansi(chunk.decode("utf-8", errors="replace")))[-12000:]
+                    url, code = parse_device_auth(self._buf)
+                    if url and not self.url:
+                        self.url = url
+                    if code and not self.user_code:
+                        self.user_code = code
+                    if self.url and self.user_code and self.state == "starting":
+                        self.state = "awaiting_user"
+                rc = await proc.wait()
+                if rc == 0 or codex_signed_in():
+                    self.state = "done"
+                    self.url = None
+                    self.user_code = None
+                    self.error = ""
+                elif self.state not in ("idle", "done"):
+                    tail = [
+                        ln.strip()
+                        for ln in self._buf.splitlines()
+                        if ln.strip() and "https://" not in ln and "WARNING:" not in ln
+                    ]
+                    self.state = "error"
+                    self.error = (tail[-1][:300] if tail else f"Codex login exited with code {rc}")
+            except asyncio.CancelledError:
+                raise
+            finally:
+                self._close_sync()
+
+        self._reader = asyncio.get_running_loop().create_task(pump())
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline and self.state == "starting":
+            await asyncio.sleep(0.1)
+        if self.state == "starting":
+            self.error = "Still waiting for Codex CLI to print the device-auth code…"
+        return self.status()
+
+    async def logout(self) -> dict:
+        await self.cancel()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._binary_fn(), "logout",
+                cwd=self.workspace,
+                env=self._login_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await asyncio.wait_for(proc.communicate(), 15)
+        except (OSError, asyncio.TimeoutError):
+            pass
+        with contextlib.suppress(OSError):
+            (codex_home() / "auth.json").unlink()
+        self.state = "idle"
+        self.url = None
+        self.user_code = None
+        self.error = ""
+        return self.status()

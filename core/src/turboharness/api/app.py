@@ -2401,6 +2401,26 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         harness.evidence.append("assistant_oauth_logged_out", {}, operator=who)
         return res
 
+    @app.get("/api/assistant/codex/oauth/status")
+    async def assistant_codex_oauth_status(who: str = Depends(operator)) -> dict:
+        return await assistant_call("GET", "/codex/oauth/status")
+
+    @app.post("/api/assistant/codex/oauth/start")
+    async def assistant_codex_oauth_start(who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/codex/oauth/start", timeout=30.0)
+        harness.evidence.append("assistant_codex_oauth_started", {"state": res.get("state")}, operator=who)
+        return res
+
+    @app.post("/api/assistant/codex/oauth/cancel")
+    async def assistant_codex_oauth_cancel(who: str = Depends(operator)) -> dict:
+        return await assistant_call("POST", "/codex/oauth/cancel")
+
+    @app.post("/api/assistant/codex/oauth/logout")
+    async def assistant_codex_oauth_logout(who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/codex/oauth/logout", timeout=25.0)
+        harness.evidence.append("assistant_codex_oauth_logged_out", {}, operator=who)
+        return res
+
     # -- Murder of Crows (parallel scoped workers) --
 
     @app.get("/api/murder/role")

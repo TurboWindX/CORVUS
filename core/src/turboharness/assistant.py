@@ -48,6 +48,14 @@ from fastapi import FastAPI, HTTPException
 import httpx
 from pydantic import BaseModel, Field
 
+from .codex_cli import (
+    CODEX_BEARER_ENV,
+    CodexLoginFlow,
+    build_codex_argv,
+    codex_signed_in,
+    normalize_codex_event,
+)
+
 MCP_SERVER = "turboharness"
 TOOL_PREFIX = f"mcp__{MCP_SERVER}__"
 KEEP_EVENTS = 4000  # in memory and offered to the GUI; the file on disk keeps everything
@@ -312,7 +320,7 @@ class Provider:
     use_api_key: bool = False  # send token as ANTHROPIC_API_KEY (for direct Anthropic API mode)
     use_bedrock: bool = False  # set CLAUDE_CODE_USE_BEDROCK=1; auth via AWS env or saved bearer/keys
     needs_model: bool = True  # whether an explicit model id is required
-    runtime: Literal["claude_cli", "augur_openai"] = "claude_cli"
+    runtime: Literal["claude_cli", "codex_cli", "augur_openai"] = "claude_cli"
     note: str = ""  # short operator-facing guidance shown in the Assistant tab
 
 
@@ -325,6 +333,16 @@ PROVIDERS: dict[str, Provider] = {
         suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
         needs_model=False,
         note="Uses your Claude Code subscription OAuth login. Engagement data stays within Anthropic.",
+    ),
+    "codex": Provider(
+        "codex",
+        "OpenAI Codex (ChatGPT Subscription)",
+        third_party=True,
+        category="subscription",
+        suggested=("gpt-5.4", "gpt-5.3-codex", "o4-mini"),
+        needs_model=False,
+        runtime="codex_cli",
+        note="Uses your ChatGPT Plus/Pro subscription via OpenAI Codex CLI (device-code sign-in, zero shell tools) — works for both Raven and Murder of Crows.",
     ),
     "glm": Provider(
         "glm",
@@ -425,7 +443,7 @@ PROVIDERS: dict[str, Provider] = {
         token_env="TH_ASSISTANT_OPENAI_API_KEY",
         default_base_url="https://api.openai.com/v1",
         runtime="augur_openai",
-        note="Direct OpenAI Chat Completions via AUGUR (zero bridge) — works for both Brain and Murder of Crows.",
+        note="Direct OpenAI Chat Completions via AUGUR (zero bridge) — works for both Raven and Murder of Crows.",
     ),
     "gemini_api": Provider(
         "gemini_api",
@@ -437,7 +455,7 @@ PROVIDERS: dict[str, Provider] = {
         token_env="TH_ASSISTANT_GEMINI_API_KEY",
         default_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         runtime="augur_openai",
-        note="Direct Google Gemini API via Google's OpenAI-compatible endpoint (zero bridge) — works for both Brain and Murder of Crows.",
+        note="Direct Google Gemini API via Google's OpenAI-compatible endpoint (zero bridge) — works for both Raven and Murder of Crows.",
     ),
     "custom_openai": Provider(
         "custom_openai",
@@ -451,7 +469,7 @@ PROVIDERS: dict[str, Provider] = {
         default_base_url="http://host.docker.internal:8000/v1",
         default_token="local",
         runtime="augur_openai",
-        note="Any local or self-hosted OpenAI-compatible server (vLLM, llama.cpp, Ollama /v1, LM Studio /v1) via AUGUR — works for both Brain and Murder of Crows.",
+        note="Any local or self-hosted OpenAI-compatible server (vLLM, llama.cpp, Ollama /v1, LM Studio /v1) via AUGUR — works for both Raven and Murder of Crows.",
     ),
 }
 
@@ -552,6 +570,8 @@ class Brain:
         self.workspace = workspace
         self.state_dir = state_dir
         self.claude = claude
+        self.codex = os.environ.get("TH_CODEX_BIN") or shutil.which("codex") or "codex"
+        self.codex_version: str | None = None
         self.extra_args = extra_args
         self._augur_runner = augur_runner
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -662,6 +682,21 @@ class Brain:
             cur = self.threads.get(self.active_thread_id)
             if cur is not None:
                 cur["session"] = session
+                cur["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                self._save_threads()
+
+    @property
+    def codex_session(self) -> str:
+        cur = self.threads.get(self.active_thread_id)
+        if cur is not None and isinstance(cur.get("codex_session"), str):
+            return cur["codex_session"]
+        return ""
+
+    def _remember_codex(self, session: str) -> None:
+        if session and session != self.codex_session:
+            cur = self.threads.get(self.active_thread_id)
+            if cur is not None:
+                cur["codex_session"] = session
                 cur["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 self._save_threads()
 
@@ -888,6 +923,10 @@ class Brain:
             return True, ""
         if provider.third_party and not self.allow_third_party:
             return False, "third-party providers are off (enable in Assistant settings or set TH_ASSISTANT_ALLOW_THIRD_PARTY=1)"
+        if provider.name == "codex":
+            if self._codex_oauth_signed_in():
+                return True, ""
+            return False, "sign in with ChatGPT (device code) in Assistant settings or run `docker compose exec assistant codex login --device-auth`"
         if provider.use_bedrock:
             has_aws, _, _ = self._resolved_bedrock_aws()
             if has_aws:
@@ -966,6 +1005,7 @@ class Brain:
             "model": self.model,
             "third_party_allowed": self.allow_third_party,
             "oauth_signed_in": self._claude_oauth_signed_in(),
+            "codex_signed_in": self._codex_oauth_signed_in(),
             "signed_in": self.signed_in(),
             "providers": providers,
             "catalog": catalog,
@@ -1112,6 +1152,21 @@ class Brain:
                 "provider": name,
                 "detail": "Claude Code is not signed in yet. Run `docker compose exec assistant claude` once to sign in.",
             }
+        if spec.name == "codex":
+            if shutil.which(self.codex) is None and not Path(self.codex).is_file():
+                return {
+                    "ok": False,
+                    "provider": name,
+                    "detail": "OpenAI Codex CLI is not installed in the assistant container (rebuild image).",
+                }
+            if self._codex_oauth_signed_in():
+                ver = f" ({self.codex_version})" if self.codex_version else ""
+                return {"ok": True, "provider": name, "detail": f"OpenAI Codex subscription credentials present{ver}."}
+            return {
+                "ok": False,
+                "provider": name,
+                "detail": "OpenAI Codex is not signed in yet. Click Sign in with ChatGPT (Device Code) above.",
+            }
         ready, reason = self._ready(spec)
         if not ready:
             return {"ok": False, "provider": name, "detail": reason}
@@ -1184,10 +1239,15 @@ class Brain:
         home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         return bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")) or (home / ".credentials.json").is_file()
 
+    def _codex_oauth_signed_in(self) -> bool:
+        return codex_signed_in()
+
     def signed_in(self) -> bool:
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
         if spec.name == "anthropic":
             return self._claude_oauth_signed_in()
+        if spec.name == "codex":
+            return self._codex_oauth_signed_in()
         return self._ready(spec)[0]
 
     def _load_usage(self) -> dict[str, int | float | str | None]:
@@ -1301,6 +1361,15 @@ class Brain:
             self.version = out.decode("utf-8", "replace").strip().splitlines()[0] if out.strip() else None
         except (OSError, asyncio.TimeoutError, IndexError) as exc:
             self.problem = f"Claude Code does not start: {exc}"
+        # Soft probe for OpenAI Codex CLI (optional secondary subscription runtime).
+        if shutil.which(self.codex) is not None or Path(self.codex).is_file():
+            with contextlib.suppress(OSError, asyncio.TimeoutError, IndexError):
+                cproc = await asyncio.create_subprocess_exec(
+                    self.codex, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                cout, _ = await asyncio.wait_for(cproc.communicate(), 15)
+                if cout.strip():
+                    self.codex_version = cout.decode("utf-8", "replace").strip().splitlines()[0]
 
     def _env(self, provider_name: str | None = None) -> dict[str, str]:
         # Strip anything that would point the child at a backend, so each turn is
@@ -1597,8 +1666,102 @@ class Brain:
                 nxt, self.queued = self.queued, ""
                 self.start(nxt, "operator")
 
+    def codex_env(self, *, bearer_token: str | None = None) -> dict[str, str]:
+        """Clean subprocess environment for OpenAI Codex CLI (drops conflicting API keys)."""
+        drop = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        tok = bearer_token if bearer_token is not None else os.environ.get("TH_MCP_TOKEN", "").strip()
+        if tok:
+            env[CODEX_BEARER_ENV] = tok
+        else:
+            env.pop(CODEX_BEARER_ENV, None)
+        return env
+
+    def codex_command(
+        self,
+        *,
+        model: str | None = None,
+        session_id: str | None = None,
+        ephemeral: bool = False,
+        bearer_token: str | None = None,
+    ) -> list[str]:
+        tok = bearer_token if bearer_token is not None else os.environ.get("TH_MCP_TOKEN", "").strip()
+        return build_codex_argv(
+            binary=self.codex,
+            model=model if model is not None else self.model,
+            mcp_url=f"{self._core_base_url()}/mcp",
+            bearer_env_var=CODEX_BEARER_ENV if tok else None,
+            session_id=session_id,
+            ephemeral=ephemeral,
+        )
+
+    async def _turn_codex(self, text: str) -> None:
+        finished, errors = False, []
+        try:
+            argv = self.codex_command(session_id=self.codex_session or None, ephemeral=False)
+            self.proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=self.workspace,
+                env=self.codex_env(),
+                limit=LINE_LIMIT,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert self.proc.stdin and self.proc.stdout and self.proc.stderr
+            self.proc.stdin.write(text.encode("utf-8"))
+            await self.proc.stdin.drain()
+            self.proc.stdin.close()
+
+            async def read_errors() -> None:
+                async for raw in self.proc.stderr:
+                    errors.append(raw.decode("utf-8", "replace").rstrip()[:500])
+                    del errors[:-20]
+
+            watcher = asyncio.get_running_loop().create_task(read_errors())
+            async for raw in self.proc.stdout:
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(line, dict):
+                    continue
+                sid, partial, claude_lines = normalize_codex_event(line)
+                if sid:
+                    self._remember_codex(sid)
+                if partial is not None:
+                    self.partial = partial
+                for cl in claude_lines:
+                    if cl.get("type") == "assistant":
+                        self.partial = ""
+                    for event in reduce(cl):
+                        if event["kind"] == "done":
+                            finished = True
+                            self._record_usage(event)
+                        self.emit(event)
+            code = await self.proc.wait()
+            await watcher
+            if not finished:
+                if self._stopped:
+                    self.emit({"kind": "done", "ok": False, "error": "stopped by the operator"})
+                else:
+                    said = " ".join(ln for ln in errors if ln)[-1500:]
+                    self.emit({"kind": "done", "ok": False, "error": f"Codex CLI ended (exit {code}) without an answer. {said}".strip()})
+        except Exception as exc:
+            self.emit({"kind": "done", "ok": False, "error": f"could not run Codex CLI: {exc}"})
+        finally:
+            self.proc, self.busy, self.partial = None, False, ""
+            if self.queued and not self._stopped:
+                nxt, self.queued = self.queued, ""
+                self.start(nxt, "operator")
+
     async def _turn(self, text: str) -> None:
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        if spec.runtime == "codex_cli":
+            await self._turn_codex(text)
+            return
         if spec.runtime != "claude_cli":
             await self._turn_augur(text)
             return
@@ -1691,6 +1854,66 @@ class Brain:
     async def side_question(self, text: str, timeout: float = 90.0) -> dict:
         """Run a stateless one-shot Q&A turn without touching the active thread or session."""
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
+        if spec.runtime == "codex_cli":
+            started = time.monotonic()
+            argv = self.codex_command(session_id=None, ephemeral=True)
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=self.workspace,
+                env=self.codex_env(),
+                limit=LINE_LIMIT,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write(text.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
+            texts: list[str] = []
+            tools: list[str] = []
+            done_event: dict | None = None
+            stderr_lines: list[str] = []
+
+            async def _err() -> None:
+                async for raw in proc.stderr:
+                    stderr_lines.append(raw.decode("utf-8", "replace").rstrip()[:400])
+                    del stderr_lines[:-10]
+
+            async def _out() -> None:
+                nonlocal done_event
+                async for raw in proc.stdout:
+                    try:
+                        line = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(line, dict):
+                        continue
+                    _, _, claude_lines = normalize_codex_event(line)
+                    for cl in claude_lines:
+                        for ev in reduce(cl):
+                            if ev["kind"] == "text":
+                                texts.append(ev["text"])
+                            elif ev["kind"] == "tool":
+                                tools.append(str(ev.get("name") or ""))
+                            elif ev["kind"] == "done":
+                                done_event = ev
+
+            try:
+                await asyncio.wait_for(asyncio.gather(_out(), _err(), proc.wait()), timeout=timeout)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    proc.terminate()
+                return {"ok": False, "text": "", "tools": tools, "error": "Codex side question timed out"}
+            ok = bool(done_event and done_event.get("ok")) or (proc.returncode == 0 and bool(texts))
+            return {
+                "ok": ok,
+                "text": "\n\n".join(t for t in texts if t.strip()).strip(),
+                "tools": tools,
+                "error": "" if ok else str((done_event or {}).get("error") or " ".join(stderr_lines)[-400:] or "Codex side question failed"),
+                "cost_usd": None,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }
         if spec.runtime != "claude_cli":
             started = time.monotonic()
             texts: list[str] = []
@@ -1883,6 +2106,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     core = core if core is not None else env.get("TH_CORE_ADDR", "")
 
     oauth = ClaudeOAuthFlow(brain)
+    codex_oauth = CodexLoginFlow(lambda: brain.codex, brain.workspace)
 
     # The murder (the crows) and local model manager: imported here to avoid circular top-level imports.
     from . import local_llm, workers
@@ -1901,6 +2125,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             yield
         finally:
             await oauth.cancel()
+            await codex_oauth.cancel()
             await local_manager.stop()
             await brain.stop()
             await murder.stop()      # no crow outlives the service
@@ -1910,6 +2135,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     app = FastAPI(title="TurboHarness assistant", lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.brain = brain
     app.state.oauth = oauth
+    app.state.codex_oauth = codex_oauth
     app.state.murder = murder
 
     @app.get("/state")
@@ -1989,6 +2215,22 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     @app.post("/oauth/logout")
     async def oauth_logout() -> dict:
         return await oauth.logout()
+
+    @app.get("/codex/oauth/status")
+    async def codex_oauth_status() -> dict:
+        return codex_oauth.status()
+
+    @app.post("/codex/oauth/start")
+    async def codex_oauth_start() -> dict:
+        return await codex_oauth.start()
+
+    @app.post("/codex/oauth/cancel")
+    async def codex_oauth_cancel() -> dict:
+        return await codex_oauth.cancel()
+
+    @app.post("/codex/oauth/logout")
+    async def codex_oauth_logout() -> dict:
+        return await codex_oauth.logout()
 
     @app.post("/stop")
     async def stop() -> dict:

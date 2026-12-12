@@ -88,7 +88,7 @@ Designed around enterprise networks rather than web applications.
 ### Multi-Thread Chat & Murder of Crows
 ![CORVUS Multi-Thread Chat and Murder of Crows](assets/screenshot-chat.png)
 
-### Dual-Role LLM Configuration (Brain + Parallel Workers)
+### Dual-Role LLM Configuration (Raven + Murder of Crows)
 ![CORVUS Assistant and Murder of Crows Worker Role](assets/screenshot-assistant.png)
 
 ## Where CORVUS is not the right tool
@@ -138,9 +138,9 @@ Open **http://127.0.0.1:8787** (published on loopback only). First run asks for 
    - **Footer:** Scope · Assistant · Network · Autonomy
 2. **Scope & VPN (`Scope` tab or header engagement switcher)** — create, switch, archive/reset, or delete engagements directly in the GUI. Edit in-scope/excluded CIDRs and domains, pick a detected egress adapter, or upload/paste WireGuard (`.conf`) and OpenVPN (`.ovpn`/`.auth`) profiles and click **Use & Start** to persist the VPN chain and reload `gate` live.
 3. **Assistant (`Assistant` tab)** — configure your LLM provider with zero terminal commands:
-   - Click **Sign in with Claude** to complete Claude subscription OAuth in the browser and paste the authorization code (credentials persist in the `th-assistant` volume).
-   - Or configure **Claude API**, **AWS Bedrock**, **GLM (z.ai)**, **Gemini**, **OpenRouter**, **Ollama**, **LM Studio**, or any custom Anthropic-compatible endpoint, test connectivity, and switch active provider/model from the header chip in the console.
-   - Optionally pick a second, cheaper provider and model for the parallel workers, with their own limits (see [Brain and crows](#brain-and-crows)).
+   - Click **Sign in with Claude** for your Claude subscription, or **OpenAI Codex (ChatGPT Subscription)** for browser device-code sign-in with ChatGPT Plus/Pro (credentials persist in the `th-assistant` volume).
+   - Or configure **OpenAI API**, **Claude API**, **AWS Bedrock**, **GLM (z.ai)**, **Gemini**, **OpenRouter**, **Ollama**, **LM Studio**, or any custom OpenAI/Anthropic-compatible endpoint, test connectivity, and switch active provider/model from the header chip in the console.
+   - Optionally pick a second, cheaper provider and model for the parallel workers, with their own limits (see [Raven and crows](#raven-and-crows)).
 4. **Graph & Mission** — start a scan from the Mission panel or ask the assistant in the console, then click **Approve**. While a scan runs, hosts appear part by part and open ports stream in live. Use the top-right **`Compact | Key | All`** toolbar toggle to keep large Windows ranges readable:
    - **Compact (default):** shows high-signal service pills inside each host card with per-host expand/collapse (`N ports ▸`). Services with attached findings always remain visible.
    - **Key:** shows notable service nodes and folds dynamic/ephemeral RPC ports (`49152+`) into one clickable summary node per host.

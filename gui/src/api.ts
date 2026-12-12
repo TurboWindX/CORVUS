@@ -550,7 +550,7 @@ export interface AssistantEvent {
   /** Murder of Crows event fields (kind === "crow") */
   crow?: string;
   murder?: string;
-  runtime?: "claude_cli" | "augur_openai";
+  runtime?: "claude_cli" | "codex_cli" | "augur_openai";
   event?: "started" | "tool" | "local_reject" | "finished";
   tool?: string;
   call?: number;
@@ -580,7 +580,7 @@ export interface CrowRole {
   limits: CrowLimits;
   ready: boolean;
   why?: string;
-  runtime?: "claude_cli" | "augur_openai";
+  runtime?: "claude_cli" | "codex_cli" | "augur_openai";
   cost_known?: boolean;
   local?: boolean;
   local_verified?: boolean;
@@ -724,7 +724,7 @@ export interface AssistantState {
   conversation?: boolean;
   provider?: string;
   model?: string;
-  runtime?: "claude_cli" | "augur_openai";
+  runtime?: "claude_cli" | "codex_cli" | "augur_openai";
   cost_known?: boolean;
   last_seq?: number;
   auto_propose?: boolean;
@@ -757,7 +757,7 @@ export interface ProviderInfo {
   needs_token?: boolean;
   needs_model?: boolean;
   use_bedrock?: boolean;
-  runtime?: "claude_cli" | "augur_openai";
+  runtime?: "claude_cli" | "codex_cli" | "augur_openai";
   cost_known?: boolean;
   note?: string;
 }
@@ -767,6 +767,7 @@ export interface ModelChoice {
   model: string;
   third_party_allowed: boolean;
   oauth_signed_in?: boolean;
+  codex_signed_in?: boolean;
   signed_in?: boolean;
   providers: ProviderInfo[];
   catalog?: ProviderInfo[];

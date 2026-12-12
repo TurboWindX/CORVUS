@@ -462,7 +462,7 @@ export function ChatTab({
           <div className="chat-stage-title">
             <strong>{activeThread?.title ?? "Main conversation"}</strong>
             <span className="muted">
-              CORVUS brain · MCP-only governed session{busy ? " · running…" : ""}
+              CORVUS Raven · MCP-only governed session{busy ? " · running…" : ""}
             </span>
           </div>
           <div className="chat-stage-actions">
@@ -582,7 +582,7 @@ export function ChatTab({
                 className={`crow-filter-pill${agentFilter === "brain" ? " active" : ""}`}
                 onClick={() => setAgentFilter("brain")}
               >
-                Brain
+                Raven
               </button>
               {crowNames.map((cname) => {
                 const live = murderPoll.data?.crows?.find((c) => c.name === cname);

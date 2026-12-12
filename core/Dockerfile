@@ -32,6 +32,16 @@ RUN HOME=/opt/claude bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s 
     && ln -s /opt/claude/.local/bin/claude /usr/local/bin/claude \
     && chmod -R a+rX /opt/claude \
     && claude --version
+# OpenAI Codex CLI (rust-v0.177.3, static musl binary pinned by SHA-256) so ChatGPT Plus/Pro
+# subscribers can sign in with `codex login --device-auth` and run Raven or Crows under the
+# same MCP-only, zero-shell guardrails as Claude Code.
+ADD --checksum=sha256:bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a \
+    https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz /tmp/codex.tar.gz
+RUN mkdir -p /tmp/codex-extract \
+    && tar xzf /tmp/codex.tar.gz -C /tmp/codex-extract \
+    && install -m 0755 /tmp/codex-extract/codex-x86_64-unknown-linux-musl /usr/local/bin/codex \
+    && rm -rf /tmp/codex-extract /tmp/codex.tar.gz \
+    && codex --version
 # The caveman plugin (JuliusBrussee/caveman), for the brain's chat with the operator. The operator
 # workspace enables it (operator/.claude/settings.json) and its rule is in operator/CLAUDE.md:
 # short answers for chat, full sentences for everything the harness stores. The plugin acts
@@ -60,7 +70,8 @@ RUN chmod 755 /opt/th-plugins/entrypoint.sh /opt/th-plugins/seed.py \
     && node --version
 COPY operator/ /workspace/
 RUN useradd --system --uid 10002 --create-home --home-dir /home/th th \
-    && mkdir -p /home/th/.claude /home/th/.th-assistant && chown -R th /home/th && chmod -R a+rX /workspace
+    && ln -sf /workspace/CLAUDE.md /workspace/AGENTS.md \
+    && mkdir -p /home/th/.claude /home/th/.codex /home/th/.th-assistant && chown -R th /home/th && chmod -R a+rX /workspace
 USER th
 ENV HOME=/home/th DISABLE_AUTOUPDATER=1 TH_ASSISTANT_WORKSPACE=/workspace
 WORKDIR /workspace

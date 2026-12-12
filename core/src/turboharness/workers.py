@@ -58,6 +58,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .assistant import MCP_SERVER, PROVIDERS, Brain, ModelError
 from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
+from .codex_cli import normalize_codex_event
 from .crowfence import REFUSED_BY_CORE
 
 MAX_TEXT = 20000     # characters of a crow's text kept for the console
@@ -595,9 +596,59 @@ class Murder:
             ):
                 yield event
 
+    async def _codex_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        """Subprocess event source for OpenAI Codex CLI (`codex exec --ephemeral --json`)."""
+        argv = self.brain.codex_command(
+            model=self.model,
+            session_id=None,
+            ephemeral=True,
+            bearer_token=run.token or "",
+        )
+        env = self.brain.codex_env(bearer_token=run.token or "")
+        proc = await self._spawn(
+            *argv,
+            cwd=self.brain.workspace,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        run.proc = proc
+        assert proc.stdin and proc.stdout and proc.stderr
+        try:
+            full_prompt = f"{CROW_RULES.strip()}\n\n{self.prompt(run)}"
+            proc.stdin.write(full_prompt.encode("utf-8"))
+            await proc.stdin.drain()
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    raw = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                _, _, claude_lines = normalize_codex_event(raw)
+                for ev in claude_lines:
+                    yield ev
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            yield {"type": "_exit", "returncode": proc.returncode}
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+
     def _event_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         if run.runtime == "augur_openai":
             return self._augur_source(run)
+        if run.runtime == "codex_cli":
+            return self._codex_source(run)
         return self._cli_source(run)
 
     async def _run(self, run: CrowRun) -> None:
