@@ -27,7 +27,7 @@ from pydantic import BaseModel, ValidationError
 log = logging.getLogger(__name__)
 
 from .. import crowfence
-from ..depot import REVEAL_MAX
+from ..depot import REVEAL_MAX, DepotError
 from ..evidence.log import EvidenceLog
 from ..models import CoverageEntry, Plan, PlanStatus, StepState, StepStatus, Transport
 from ..policy.scope import _SEVERITY, ActionClass, Partition, Piece, ScopeEngine, Verdict, parse_target
@@ -652,6 +652,79 @@ class PlaybookEngine:
             with contextlib.suppress(Exception):
                 self.store.note_smb_hosts(facts, source=plan.id)
 
+    SERVED = ("pulled", "kept")  # a file row's status when the runner will hand the file over
+
+    async def _take_files(self, plan: Plan, step: StepState, desc, raw):
+        """Take a finished job's files into the depot, and say on each row what became of it.
+
+        The result carries files as rows only (id, size, digest, where it was); the bytes are
+        fetched one by one from the runner and sealed as they arrive, never whole in memory and
+        never through the result. Before a file is fetched its size is set against the
+        engagement's quota and the disk, and its digest against what the depot already holds (a
+        file pulled twice is one item with two sources, and nothing is fetched the second time).
+        The runner is told to let go of the job's files at the end, however this went: they are
+        in the clear on its disk until then.
+
+        Nothing here fails the plan. A file that was not taken in is a row that says why, which
+        the plan's result carries and the operator reads; what the tool found is still its result.
+        What is recorded of a file is its name, size and digest, never its content."""
+        if not isinstance(raw, dict) or not isinstance(raw.get("files"), list) or not raw["files"]:
+            return raw
+        rows = [dict(row) if isinstance(row, dict) else {"status": "error", "why": "a row the core cannot read"}
+                for row in raw["files"]]
+        for row in rows:
+            row.setdefault("file_kept", False)
+        job_id = str(raw.get("job_id") or "")
+        served = [row for row in rows if row.get("status") in self.SERVED]
+        if served and not job_id:
+            for row in served:
+                row["file_why"] = "the runner named the file but not the job that holds it"
+            served = []
+        if job_id:
+            try:
+                for row in served:
+                    row.update(await self._take_file(plan, desc, job_id, row))
+            finally:
+                with contextlib.suppress(Exception):
+                    await self.runner.release_files(job_id)
+        self.evidence.append("job_files", {
+            "plan": plan.id, "step": step.id, "tool": desc.tool, "files": len(rows),
+            "taken": [row["loot_id"] for row in rows if row.get("file_kept")],
+            "not_taken": [str(row.get("file_why") or row.get("why") or "")[:200] for row in rows if not row.get("file_kept")],
+        })
+        return {**raw, "files": rows}
+
+    async def _take_file(self, plan: Plan, desc, job_id: str, row: dict) -> dict:
+        """One file row: what became of the file (`file_kept`, and `loot_id` or `file_why`)."""
+        if self.depot is None:
+            return {"file_why": "no depot to keep it in"}
+        size, digest = row.get("size"), str(row.get("sha256") or "").lower()
+        try:
+            size = int(size)
+            if size < 0 or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise ValueError
+        except (TypeError, ValueError):
+            return {"file_why": "the runner's row names no size or no digest, so nothing was taken"}
+        refused = self.depot.file_room(size)
+        if refused:
+            return {"file_why": refused}
+        what = dict(name=str(row.get("name") or "file")[:512], size=size, sha256=digest,
+                    kind="kept" if row.get("status") == "kept" else "pulled", path=str(row.get("path") or "")[:1024],
+                    found_on=str(row.get("host") or "")[:256], tool=desc.tool, operator="runner", origin=plan.kind,
+                    note=str(row.get("rules") or "")[:400])
+        try:
+            if self.depot.has_file(digest) is not None:
+                view, _ = await asyncio.to_thread(self.depot.add_file, iter(()), **what)
+                return {"file_kept": True, "loot_id": view["id"], "file_why": "already in the depot: one more source on its item"}
+            async with await self.runner.job_file(job_id, str(row.get("id"))) as held:
+                if held.size != size or (held.sha256 and held.sha256 != digest):
+                    return {"file_why": "what the runner offers is not the file its row announced: nothing was taken"}
+                view, _ = await asyncio.to_thread(self.depot.add_file, held.chunks, **what)
+            return {"file_kept": True, "loot_id": view["id"]}
+        except (RunnerError, DepotError) as exc:
+            # the runner's words are about its own file and job; the depot's about size and digest
+            return {"file_why": f"not taken in: {exc}"[:300]}
+
     async def _run_acting(self, plan_id: str) -> None:
         """Run one acting plan (collect, enum, certipy_find, or any registered tool) through the
         shared lifecycle. The per-tool parts come from its `acting.Acting` descriptor; everything
@@ -767,6 +840,12 @@ class PlaybookEngine:
             finally:
                 self.activity.pop(plan.id, None)
                 self._keep_host_facts(self.runner, plan)
+
+            # A job that holds files (pulled off a share, or kept because a share rule hit them)
+            # hands them over here, before the ingest reads the result: each is streamed from the
+            # runner and sealed into the depot, and its row comes back saying what became of it.
+            # A file is data the job fetched, not the tool's output, so this is the one place.
+            raw = await self._take_files(plan, step, desc, raw)
 
             # ingest is the single place the raw output is handled: it does every depot/directory
             # write and returns only safe, projected fields. raw is not used again below.

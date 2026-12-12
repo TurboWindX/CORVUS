@@ -1,5 +1,5 @@
 import { ChangeEvent, Fragment, useState } from "react";
-import { api, DirectorySummary, download, LootItem, LootListing, usePoll } from "./api";
+import { api, DirectorySummary, download, downloadGet, FileQuota, LootItem, LootListing, usePoll } from "./api";
 import { DepotSections, partitionDepotItems } from "./depotsections";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
@@ -24,6 +24,72 @@ export const what = (item: LootItem) =>
   item.kind === "hash" ? item.hash_type : item.kind === "key" ? item.hash_type || item.label : item.label;
 
 /** Read a chosen file as text and hand it over; the input is cleared so the same file can be picked again. */
+/** A size as an operator reads it. */
+export const sizeText = (bytes: number): string =>
+  bytes >= 1024 ** 3
+    ? `${(bytes / 1024 ** 3).toFixed(2)} GiB`
+    : bytes >= 1024 ** 2
+      ? `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+      : `${bytes} B`;
+
+/** An item whose content is a sealed file of its own: too large to be a value, and downloaded
+ * whole (it is checked against the item before the first byte) rather than shown. */
+function FileCell({ item, off, act }: { item: LootItem; off: boolean; act: Act }) {
+  const kept = item.file;
+  if (!kept) return null;
+  return (
+    <>
+      <code>{kept.name}</code>
+      <span className="muted">
+        {" "}
+        {sizeText(kept.size)} · sealed file · sha256 {kept.sha256.slice(0, 12)}…
+        {kept.path && ` · ${kept.path}`}
+      </span>
+      <button
+        disabled={off}
+        onClick={() => void act(async () => { await downloadGet(`/loot/${item.id}/file`, kept.name); })}
+      >
+        Download
+      </button>
+    </>
+  );
+}
+
+/** The engagement's quota for sealed files: what is stored against it, and the number an
+ * operator can change it to. There is no maximum for one file; this is the only bound. */
+function FileQuotaCard({ act, off }: { act: Act; off: boolean }) {
+  const quota = usePoll<FileQuota>("/loot/files/quota", 10000);
+  const [wanted, setWanted] = useState("");
+  const usage = quota.data;
+  return (
+    <span className="muted file-quota">
+      {usage
+        ? `Sealed files: ${usage.files} (${sizeText(usage.stored_bytes)}) of a ${usage.quota_gb} GiB quota.`
+        : "Sealed files: …"}
+      <input
+        aria-label="file quota in GiB"
+        inputMode="numeric"
+        placeholder="GiB"
+        value={wanted}
+        disabled={off}
+        onChange={(e) => setWanted(e.target.value.replace(/[^0-9]/g, ""))}
+      />
+      <button
+        disabled={off || !wanted}
+        onClick={() =>
+          void act(async () => {
+            await api<FileQuota>("/loot/files/quota", { gb: Number(wanted) });
+            setWanted("");
+            void quota.refresh();
+          })
+        }
+      >
+        Set quota
+      </button>
+    </span>
+  );
+}
+
 function pick(event: ChangeEvent<HTMLInputElement>, then: (text: string, name: string) => void) {
   const file = event.target.files?.[0];
   event.target.value = "";
@@ -473,6 +539,7 @@ export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
         ))}
         {summary.valid > 0 && <span className="badge done">{summary.valid} shown to work</span>}
         <span className="muted">Values are encrypted at rest. Showing one is recorded in the evidence log.</span>
+        <FileQuotaCard act={act} off={off} />
       </div>
 
       <div className="two-col">
@@ -542,7 +609,9 @@ export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
                         )}
                       </td>
                       <td className="value">
-                        {secret ? (
+                        {item.file ? (
+                          <FileCell item={item} off={off} act={act} />
+                        ) : secret ? (
                           <>
                             <code>{secret.value || "(no value; see details)"}</code>
                             <button onClick={() => void navigator.clipboard.writeText(secret.value)}>Copy</button>

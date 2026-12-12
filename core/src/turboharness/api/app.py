@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import re
 import contextlib
 import hmac
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -161,6 +164,21 @@ class CrackedBody(BaseModel):
 
 class WipeBody(BaseModel):
     passphrase: str
+
+
+class FileQuotaBody(BaseModel):
+    # the engagement's quota for sealed files, in GiB: an operator sets it; a file has no size of
+    # its own. Strict: "20" in a string is not a number, and 2.5 is not a whole one.
+    gb: int = Field(strict=True, ge=1, le=100_000)
+
+
+
+
+def _download_name(name: str) -> str:
+    """A file item's name as a download's filename: its base name (never a path, whichever way
+    the slashes go), and none of its characters that a header could not carry."""
+    base = re.split(r"[\\/]", name)[-1]
+    return re.sub(r"[^A-Za-z0-9._ -]+", "_", base).strip(" .")[:120] or "file"
 
 
 class AssistantBody(BaseModel):
@@ -1998,6 +2016,42 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         harness.loot.wipe(who)
         harness.loot.unlock(body.passphrase)
         return harness.loot.summary()
+
+    # -- files in the depot: too large to be a value, sealed beside it (turboharness.lootfiles) --
+
+    @app.get("/api/loot/files/quota")
+    async def loot_file_quota() -> dict:
+        return harness.loot.file_usage()
+
+    @app.post("/api/loot/files/quota")
+    async def loot_file_quota_set(body: FileQuotaBody, who: str = Depends(operator)) -> dict:
+        return depot(lambda: harness.loot.set_file_quota_gb(body.gb, who))
+
+    @app.get("/api/loot/{loot_id}/file")
+    async def loot_file(loot_id: str, who: str = Depends(operator)) -> StreamingResponse:
+        """A file item's content, as a download for the operator. The whole sealed file is checked
+        against the item before the first byte is sent (a damaged seal is an error here, never a
+        short download), and the read is recorded without the content."""
+        try:
+            chunks = depot(lambda: harness.loot.open_file(loot_id, who))
+            first = await asyncio.to_thread(next, chunks, None)  # here, before the response starts
+        except DepotError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+        item = harness.loot.items.get(loot_id)
+        kept = item.file if item is not None else None
+        if kept is None:
+            raise HTTPException(404, f"unknown loot item: {loot_id}")
+        return StreamingResponse(
+            itertools.chain(() if first is None else (first,), chunks),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{_download_name(kept.name)}"',
+                "Content-Length": str(kept.size),
+                "X-TH-Sha256": kept.sha256,
+                "X-TH-Name": kept.name[:200],
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/loot/{loot_id}/update")
     async def loot_update(loot_id: str, body: LootUpdateBody, who: str = Depends(operator)) -> dict:

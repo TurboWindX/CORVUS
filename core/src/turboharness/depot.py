@@ -23,10 +23,12 @@ import io
 import json
 import os
 import secrets
+import shutil
 import threading
 import uuid
 import zipfile
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -38,11 +40,15 @@ from pydantic import BaseModel, Field
 
 from .evidence.log import EvidenceLog
 from .loot_parsers import HASH_TYPES, Parsed, hashcat_mode, identify_hash, parse
+from .lootfiles import FileStore, FileStoreError
 
 MAX_IMPORT_BYTES = 32 * 1024 * 1024
 MAX_ITEMS = 500_000
 MAX_SOURCES = 50
 MAX_VALUE = 64 * 1024
+FILE_QUOTA_GB = 20  # an engagement's sealed files together, until the operator changes it
+FILE_QUOTA_MAX_GB = 100_000
+FILE_RESERVE = 2 * 1024 ** 3  # left free on the disk for everything else, whatever a file's size
 REVEAL_MAX = 50  # items per read; a longer list is read in batches (PlaybookEngine._reveal_many)
 _AAD = b"turboharness-depot-v1"
 
@@ -100,12 +106,25 @@ class LootItem(BaseModel):
     tags: list[str] = Field(default_factory=list)
     meta: dict[str, str] = Field(default_factory=dict)
     note: str = ""
+    file: FileRef | None = None  # set: the item's content is a sealed file, never its value
     cracked_as: str | None = None  # on a hash: the password item it cracked to
     cracked_from: list[str] = Field(default_factory=list)  # on a password: the hashes
     sources: list[LootSource] = Field(default_factory=list)
     sightings: int = 1
     first_seen: datetime
     last_seen: datetime
+
+
+class FileRef(BaseModel):
+    """An item that is a file too large (or simply not small enough to be worth) sealing whole
+    as a value: its bytes are a sealed file of their own (lootfiles.FileStore), and this says
+    which and what it is. There is no maximum size."""
+    name: str = Field(max_length=512)
+    size: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    kind: str = "pulled"  # pulled (a file asked for by path) | kept (a file a share rule hit)
+    path: str = ""
+    mime: str = ""
 
 
 class LootImport(BaseModel):
@@ -138,6 +157,13 @@ def is_text_find(item: LootItem) -> bool:
     """Whether everything known about an item comes from text that was read, not from a tool
     that recovered the secret itself."""
     return bool(item.sources) and all(source.tool in TEXT_FIND_TOOLS for source in item.sources)
+
+
+def _existing(path: Path) -> Path:
+    """The nearest directory that exists at or above `path`: a disk is asked about a place that is there."""
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    return path
 
 
 def _now() -> datetime:
@@ -176,7 +202,10 @@ class Depot:
         self.items: dict[str, LootItem] = {}
         self.imports: dict[str, LootImport] = {}
         self._index: dict[tuple, str] = {}
+        self.quota_path = directory / "file-quota.json"
         directory.mkdir(parents=True, exist_ok=True)
+        # sealed files too large to be values: one file per item, under this engagement's directory
+        self.files = FileStore(directory / "loot-files", key=self._need_key)
         if self.path.exists():
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.items = {k: LootItem.model_validate(v) for k, v in data.get("items", {}).items()}
@@ -440,6 +469,9 @@ class Depot:
                     raise DepotError(f"unknown loot item: {loot_id}", status=404)
                 if kinds is not None and item.kind.value not in kinds:
                     raise DepotError(f"item {loot_id} is a {item.kind.value}, not one of: {', '.join(kinds)}", status=403)
+                if item.file is not None:
+                    # a sealed file has no value to read: it is downloaded by an operator (open_file)
+                    raise DepotError(f"item {loot_id} is a file: it is downloaded, not read", status=403)
                 out.append({**self.view(item), **self._open(item)})
             self.evidence.append("loot_read", {"items": ids}, operator=who)
             return out
@@ -658,8 +690,12 @@ class Depot:
                 if loot_id in other.cracked_from:
                     other.cracked_from.remove(loot_id)
             self._save()
+            if item.file is not None:
+                self.files.remove(loot_id)  # its sealed file goes with the item
             self.evidence.append(
-                "loot_deleted", {"item": loot_id, "kind": item.kind.value, "account": item.account}, operator=operator
+                "loot_deleted", {"item": loot_id, "kind": item.kind.value, "account": item.account,
+                                 **({"file": item.file.name, "size": item.file.size} if item.file is not None else {})},
+                operator=operator,
             )
 
     def wipe(self, operator: str) -> None:
@@ -674,7 +710,176 @@ class Depot:
             for path in (self.path, self.key_path):
                 if path.exists():
                     path.unlink()
-            self.evidence.append("depot_wiped", {"items": count}, operator=operator)
+            sealed = len(self.files.ids())
+            shutil.rmtree(self.files.directory, ignore_errors=True)
+            self.evidence.append("depot_wiped", {"items": count, "files": sealed}, operator=operator)
+
+    # -- files ------------------------------------------------------------------------------
+
+    def file_quota_gb(self) -> int:
+        """The engagement's quota for sealed files together, in GiB: what the operator set, or
+        the default. There is no maximum size for one file; this is the only bound of the depot's."""
+        try:
+            return int(json.loads(self.quota_path.read_text(encoding="utf-8"))["gb"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return FILE_QUOTA_GB
+
+    def set_file_quota_gb(self, gb: int, operator: str) -> dict:
+        """The operator sets the quota. May be set below what is already stored: nothing already
+        in the depot is removed, and nothing more is taken in until it is under it again."""
+        if not isinstance(gb, int) or not 1 <= gb <= FILE_QUOTA_MAX_GB:
+            raise DepotError(f"the file quota is a whole number of GiB from 1 to {FILE_QUOTA_MAX_GB}")
+        self.quota_path.write_text(json.dumps({"gb": gb}), encoding="utf-8")
+        self.evidence.append("depot_file_quota_set", {"gb": gb, "stored": self.files.total()}, operator=operator)
+        return self.file_usage()
+
+    def file_usage(self) -> dict:
+        """The quota and what is stored against it."""
+        stored = self.files.total()
+        return {"quota_gb": self.file_quota_gb(), "quota_bytes": self.file_quota_gb() * 1024 ** 3,
+                "stored_bytes": stored, "files": len(self.files.ids())}
+
+    def file_room(self, size: int) -> str | None:
+        """Why a sealed file of `size` bytes cannot be taken in now, or None when it can: the
+        engagement's quota first, then the disk it lands on. No file has a size of its own it
+        may not exceed."""
+        if not isinstance(size, int) or size < 0:
+            return "a file's size is a number of bytes"
+        used = self.files.total()
+        if used + size > self.file_quota_gb() * 1024 ** 3:
+            return ("over the engagement's file quota: %.1f GiB is stored, the quota is %d GiB, and this file is %.1f GiB"
+                    % (used / 1024 ** 3, self.file_quota_gb(), size / 1024 ** 3))
+        free = shutil.disk_usage(_existing(self.files.directory)).free
+        if size > free - FILE_RESERVE:
+            return ("not enough disk: %.1f GiB free, %.1f GiB kept in reserve, and this file is %.1f GiB"
+                    % (free / 1024 ** 3, FILE_RESERVE / 1024 ** 3, size / 1024 ** 3))
+        return None
+
+    def has_file(self, sha256: str) -> LootItem | None:
+        """The item that already holds a file with this digest, if any. Asked before a file is
+        fetched: the same file pulled twice is one item with two sources."""
+        wanted = str(sha256 or "").lower()
+        if len(wanted) != 64:
+            return None
+        with self._lock:
+            item_id = self._index.get((LootKind.file.value, "", "", "", self._fingerprint("file", wanted)))
+            return self.items.get(item_id) if item_id else None
+
+    def add_file(
+        self,
+        chunks: Iterable[bytes],
+        *,
+        name: str,
+        size: int,
+        sha256: str,
+        kind: str = "pulled",
+        path: str = "",
+        mime: str = "",
+        found_on: str = "",
+        note: str = "",
+        operator: str = "operator",
+        origin: str = "runner",
+        tool: str = "",
+    ) -> tuple[dict, bool]:
+        """Take in a file as loot: sealed to the store as it streams in (never whole in memory),
+        checked against the size and the digest announced for it, and filed as an item of kind
+        `file` whose value is empty and whose `file` says what and where it is. The depot's lock
+        is not held while the file streams: a file is gigabytes, and every other add would wait.
+
+        Returns the item's view and whether it is new. A file whose digest is already in the
+        depot is not filed twice: its sources gain one, and what was streamed is dropped. A
+        stream that is not the file it was said to be raises, and leaves nothing behind."""
+        sha256 = str(sha256 or "").lower()
+        if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+            raise DepotError("a file is announced by its SHA-256, as 64 hex characters")
+        with self._lock:
+            self._need_key()
+            refused = self.file_room(size)
+            if refused:
+                raise DepotError(refused, status=409)
+            known = self.has_file(sha256)
+        source = LootSource(origin=origin, tool=tool, at=_now(), by=operator)
+        if known is not None:
+            # already in the depot: nothing is taken in. The stream is the caller's to close.
+            with self._lock:
+                return self._file_again(known, source, found_on, note, name), False
+        item_id = f"loot-{uuid.uuid4().hex[:10]}"
+        record = self.files.seal(item_id, chunks)
+        try:
+            if record["size"] != size or record["sha256"] != sha256:
+                raise DepotError("what arrived is not the file that was announced (its size or its digest differs)", status=409)
+            with self._lock:
+                again = self.has_file(sha256)
+                if again is not None:  # filed between the check above and now
+                    self.files.remove(item_id)
+                    return self._file_again(again, source, found_on, note, name), False
+                item = LootItem(
+                    id=item_id,
+                    kind=LootKind.file,
+                    label=name[:200],
+                    sealed=self._seal("", ""),
+                    fingerprint=self._fingerprint("file", sha256),
+                    found_on=[found_on.strip()] if found_on.strip() else [],
+                    tags=["snaffle", "kept_file"] if kind == "kept" else ["file"],
+                    note=note.strip()[:4000],
+                    sources=[source],
+                    first_seen=source.at,
+                    last_seen=source.at,
+                    file=FileRef(name=name[:512], size=size, sha256=sha256, kind=kind, path=path[:1024], mime=mime[:100]),
+                )
+                self._index[self._slot(item)] = item.id
+                self.items[item.id] = item
+                self._save()
+                self.evidence.append("loot_file_added", {"item": item.id, "name": item.file.name, "size": size,
+                                                         "sha256": sha256, "new": True}, operator=operator)
+                return self.view(item), True
+        except BaseException:
+            self.files.remove(item_id)
+            raise
+
+    def _file_again(self, item: LootItem, source: LootSource, found_on: str, note: str, name: str) -> dict:
+        """A file the depot already holds, met again: one more source on the item it is."""
+        with self._lock:
+            item.sources.append(source)
+            item.sightings += 1
+            item.last_seen = source.at
+            if found_on.strip() and found_on.strip() not in item.found_on:
+                item.found_on.append(found_on.strip())
+            if note.strip():
+                item.note = (item.note + "\n" + note.strip()).strip()[:4000]
+            self._save()
+            kept = item.file
+            self.evidence.append("loot_file_added", {"item": item.id, "name": kept.name if kept else name, "size": kept.size if kept else 0,
+                                                     "sha256": kept.sha256 if kept else "", "new": False}, operator=source.by)
+            return self.view(item)
+
+    def open_file(self, loot_id: str, who: str) -> Iterator[bytes]:
+        """A file item's content, in chunks, after the whole of it was verified against the item.
+        Nothing is yielded and nothing recorded until it has proved whole: a read is recorded
+        without the content, and a file that will not open leaves no "read" behind. Only an
+        operator reads a file: no tool of this harness is handed one (reveal refuses file items,
+        for every caller)."""
+        with self._lock:
+            self._need_key()
+            item = self.items.get(loot_id)
+            if item is None:
+                raise DepotError(f"unknown loot item: {loot_id}", status=404)
+            if item.file is None:
+                raise DepotError(f"item {loot_id} holds no file", status=409)
+            kept = item.file
+
+        def plain():
+            # the store's own refusals (a damaged, moved or foreign seal) are the depot's to answer
+            try:
+                self.files.verify(loot_id, kept.size, kept.sha256)
+                with self._lock:  # around the record only: never across a yield (a download streams on threads)
+                    self.evidence.append("loot_file_read", {"item": loot_id, "name": kept.name, "size": kept.size,
+                                                            "sha256": kept.sha256}, operator=who)
+                yield from self.files.verified_chunks(loot_id, kept.size, kept.sha256)
+            except FileStoreError as exc:
+                raise DepotError(f"the sealed file would not open: {exc}", status=409) from exc
+
+        return plain()
 
     # -- cracking hand-off ---------------------------------------------------
 

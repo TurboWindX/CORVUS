@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
 import json
 from typing import Callable, Protocol
+
 
 import httpx
 
@@ -47,6 +49,10 @@ from .tools.trust_abuse import TrustAbuseRequest
 from .tools.zerologon import ZerologonRequest
 from .tools.resolver import ResolveRequest
 from .tools.secretsdump import SecretsDumpRequest
+
+
+FILE_CHUNK = 1024 * 1024       # a job's file is asked for a mebibyte at a time
+FILE_CHUNKS_AHEAD = 4         # never more than these waiting for the sealer: a few mebibytes, whatever the file
 
 
 async def _after_stop(client: httpx.AsyncClient, job_id: str, seconds: float = 10.0) -> dict:
@@ -117,6 +123,8 @@ class Runner(Protocol):
                         live: Callable[[dict], None] | None = None) -> dict: ...
     async def run_resolve(self, request: ResolveRequest) -> dict: ...
     async def run_snaffle(self, request: SnaffleRequest) -> dict: ...
+    async def job_file(self, job_id: str, file_id: str) -> RunnerFile: ...
+    async def release_files(self, job_id: str) -> int: ...
 
     async def keyscan(self, host: str, port: int = 22) -> dict: ...
 
@@ -133,6 +141,77 @@ class Runner(Protocol):
     async def cancel_all(self) -> None: ...
 
     async def info(self) -> dict: ...
+
+
+class RunnerFile:
+    """One file a job holds on the runner, on its way to the depot: the size and the digest the
+    runner announces with it, and `chunks`, an iterator of its bytes, a mebibyte at a time.
+
+    The reader (the depot's FileStore.seal, on a thread of its own) pulls from a small queue; a
+    producer task on the event loop fills it from the runner, and is never more than a few chunks
+    ahead of the reader, so a file of any size costs a few mebibytes here. The queue is awaited
+    by the producer, never blocked on by a thread: a reader that stops early (a digest that did
+    not match) leaves no pool thread parked on a full queue. Left as an async context manager,
+    the stream is closed and the producer cancelled however the reading ends, and a reader still
+    waiting for a chunk is told the file was closed instead of waiting for ever."""
+
+    def __init__(self, size: int, sha256: str, response: httpx.Response, held: contextlib.AsyncExitStack) -> None:
+        self.size, self.sha256 = size, sha256
+        self._response, self._held = response, held
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._task: asyncio.Task | None = None
+        self._waiting: concurrent.futures.Future | None = None
+        self._closed = False
+
+    async def __aenter__(self) -> RunnerFile:
+        self._loop = asyncio.get_running_loop()
+        self._queue = asyncio.Queue(maxsize=FILE_CHUNKS_AHEAD)
+        self._task = self._loop.create_task(self._pump())
+        return self
+
+    async def __aexit__(self, *_) -> bool:
+        self._closed = True
+        if self._waiting is not None:
+            self._waiting.cancel()                # a reader blocked on the queue is released
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._task
+        await self._held.aclose()
+        return False
+
+    async def _pump(self) -> None:
+        try:
+            async for chunk in self._response.aiter_bytes(chunk_size=FILE_CHUNK):
+                await self._queue.put(chunk)
+            await self._queue.put(None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- said to the reader where it is reading
+            await self._queue.put(exc)
+
+    @property
+    def chunks(self):
+        """The file's bytes, a chunk at a time. Raises RunnerError if the stream broke off, or if
+        the file was closed before this reader came to its end."""
+        def read():
+            while True:
+                if self._closed or self._loop is None:
+                    raise RunnerError("the file was closed before it was read to its end")
+                waiting = asyncio.run_coroutine_threadsafe(self._queue.get(), self._loop)
+                self._waiting = waiting
+                try:
+                    item = waiting.result()
+                except concurrent.futures.CancelledError:
+                    raise RunnerError("the file was closed before it was read to its end") from None
+                self._waiting = None
+                if item is None:
+                    return
+                if isinstance(item, BaseException):
+                    raise RunnerError(f"the file broke off on its way from the runner: {item}") from item
+                yield item
+        return read()
 
 
 class HttpRunner:
@@ -152,8 +231,10 @@ class HttpRunner:
     async def _keep_host_facts(self, response: httpx.Response) -> None:
         """What NetExec said about a host (read off the run by the runner, carried on the job
         view) is collected whatever becomes of the job: it is printed before any login is tried.
-        A job is polled many times, so the same fact is not kept twice."""
-        if response.status_code != 200 or "/jobs/" not in response.request.url.path:
+        A job is polled many times, so the same fact is not kept twice. A job's file is not a job
+        view: its body is bytes on their way to the depot and is never read here."""
+        path = response.request.url.path
+        if response.status_code != 200 or "/jobs/" not in path or "/files/" in path:
             return
         try:
             facts = response.json().get("host_facts")
@@ -488,6 +569,55 @@ class HttpRunner:
         """Post a job that runs Snaffler's classifiers over the shares of the hosts. Returns the
         hits (metadata) and the records for the depot: the text around each match, sealed there."""
         return await self._job("/snaffle", request.model_dump(mode="json"), "snaffle", "snaffle")
+
+    async def job_file(self, job_id: str, file_id: str) -> RunnerFile:
+        """Open one file a finished job holds on the runner (GET /jobs/{job}/files/{file_id}), for
+        the core to seal into the depot: its size and digest as the runner announces them, and its
+        bytes as chunks -- a mebibyte at a time, never the file whole.
+
+            async with await runner.job_file(job_id, "f1") as held:
+                sealed = await asyncio.to_thread(store.seal, item_id, held.chunks)
+
+        The context manager is what closes a stream left half-read (a digest that did not match, a
+        plan stopped). A job or a file the runner will not serve is a RunnerError here, before a
+        byte is read; a stream that breaks off mid-file is a RunnerError raised out of the
+        iterator, so nothing is sealed as whole."""
+        held = contextlib.AsyncExitStack()
+        client = await held.enter_async_context(self._client())
+        try:
+            response = await client.send(client.build_request("GET", f"/jobs/{job_id}/files/{file_id}"), stream=True)
+        except BaseException as exc:
+            await held.aclose()
+            if isinstance(exc, httpx.HTTPError):
+                raise RunnerError(f"runner unreachable: {exc}") from exc
+            raise
+        if response.status_code != 200:
+            said = (await response.aread())[:200]
+            await held.aclose()
+            raise RunnerError(f"runner has no file {file_id} for job {job_id}: {response.status_code} {said!r}")
+        try:
+            size = int(response.headers.get("x-th-size") or "")
+        except ValueError as exc:
+            await held.aclose()
+            raise RunnerError(f"the runner's file {file_id} of job {job_id} came with no size") from exc
+        return RunnerFile(size=size, sha256=(response.headers.get("x-th-sha256") or "").lower(), response=response, held=held)
+
+    async def release_files(self, job_id: str) -> int:
+        """Tell the runner the core has the job's files (POST /jobs/{job}/files/release): they are
+        shredded there. Returns how many were. Called after the last file is sealed and filed, or
+        on giving up: the runner shreds them an hour after the job in any case, and at its start."""
+        try:
+            async with self._client() as client:
+                answered = await client.post(f"/jobs/{job_id}/files/release")
+        except httpx.HTTPError as exc:
+            raise RunnerError(f"runner unreachable: {exc}") from exc
+        if answered.status_code != 200:
+            raise RunnerError(f"the runner would not release the files of job {job_id}: "
+                              f"{answered.status_code} {answered.text[:200]}")
+        try:
+            return int(answered.json().get("released") or 0)
+        except ValueError as exc:
+            raise RunnerError(f"the runner's answer on releasing job {job_id}'s files was not a number") from exc
 
     async def run_fileread(self, request: FileReadRequest) -> dict:
         """Post a job that reads chosen files off a host's shares. Returns what the job found: the

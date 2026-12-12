@@ -28,6 +28,15 @@ export interface CollectionSpec {
   output_prefix: string | null;
 }
 
+export interface FileRef {
+  name: string;
+  size: number;
+  sha256: string;
+  kind: string;
+  path: string;
+  mime: string;
+}
+
 export type FindingStatus = "proposed" | "confirmed" | "dismissed";
 
 export type Handling = "open" | "fixed";
@@ -310,6 +319,7 @@ export interface LootItem {
   tags: string[];
   meta: Record<string, string>;
   note: string;
+  file: FileRef | null;
   cracked_as: string | null;
   cracked_from: string[];
   sources: LootSource[];

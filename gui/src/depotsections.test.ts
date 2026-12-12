@@ -8,6 +8,7 @@ function makeItem(overrides: Partial<LootItem> & { id: string; kind: string }): 
     realm: "corp.example",
     hash_type: "",
     hashcat_mode: null,
+    file: null,
     hash_name: "",
     label: "",
     found_on: [],

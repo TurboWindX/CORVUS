@@ -48,7 +48,11 @@ the repository root is for developing the harness itself.
 - The loot depot holds credentials, hashes, keys, tickets and secret-bearing files
   that the tools recovered or the operator imported from tool output. `loot_list`
   shows what is there without values; `loot_get` returns values and each read is
-  logged. Read a value only when the task needs it, and do not print values in
+  logged. An item that is a file (one with a `file` on it: a database backup, a
+  disk image, a file pulled off a share) is never handed to you: you see its
+  name, size and digest, `loot_get` refuses it, and only the operator downloads
+  it. Do not try to read one and do not describe what is in it. Read a value
+  only when the task needs it, and do not print values in
   your answers unless the operator asks to see them. You cannot import, export or
   delete, and you cannot change an item's status by hand: say what the operator
   should do (Depot tab). Cracking is a plan (`crack`). `loot_add_from_evidence`

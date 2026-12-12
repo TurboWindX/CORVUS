@@ -1050,6 +1050,41 @@ export async function download(path: string, body: unknown, fallbackName: string
   URL.revokeObjectURL(url);
 }
 
+/** What the depot holds as sealed files, against the engagement's quota (an operator sets it). */
+export interface FileQuota {
+  quota_gb: number;
+  quota_bytes: number;
+  stored_bytes: number;
+  files: number;
+}
+
+/**
+ * GET a file as the operator and save it. The operator token cannot ride on a plain link. Where
+ * the browser lets a file be written as it arrives (the File System Access API), it is streamed
+ * to the one the operator picks: a file of gigabytes never sits whole in the page's memory.
+ * Elsewhere it is held as a blob first. Nothing is saved when the server refused.
+ */
+export async function downloadGet(path: string, fallbackName: string): Promise<void> {
+  const response = await fetch(`/api${path}`, { headers: { "X-Operator-Token": getToken() } });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({ detail: response.statusText }));
+    throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+  }
+  const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") ?? "")?.[1] ?? fallbackName;
+  const picker = (window as unknown as { showSaveFilePicker?: (o: object) => Promise<{ createWritable: () => Promise<WritableStream<Uint8Array>> }> }).showSaveFilePicker;
+  if (picker && response.body) {
+    const handle = await picker({ suggestedName: name });
+    await response.body.pipeTo(await handle.createWritable());
+    return;
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 /** Poll an endpoint. Returns the latest data, the last error and a manual refresh. */
 export function usePoll<T>(path: string, everyMs = 2000) {
   const [data, setData] = useState<T | null>(null);

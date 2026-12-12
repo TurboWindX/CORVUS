@@ -169,6 +169,12 @@ class FileStore:
         self.verify(item_id, size, sha256)
         yield from self._chunks(item_id, size, sha256)
 
+    def verified_chunks(self, item_id: str, size: int, sha256: str) -> Iterator[bytes]:
+        """The plain file in chunks for a caller that has just run verify() itself and wants
+        something done between the two (the depot records the read only once the file proved
+        whole): the same checks run again on every chunk as it is yielded."""
+        return self._chunks(item_id, size, sha256)
+
     def _chunks(self, item_id: str, size: int, sha256: str = "") -> Iterator[bytes]:
         path = self._path(item_id)
         try:

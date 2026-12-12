@@ -164,9 +164,13 @@ services:
       # Listen on the control network only, so targets cannot reach the job API.
       TH_RUNNER_BIND: 10.213.250.3
       TH_EGRESS_GATE: http://127.0.0.1:8791
+      # Where a job holds a file it pulled off a share (or kept) until the core has sealed it
+      # into the depot: on disk, in the clear, for as long as that takes and no longer.
+      TH_FILE_HOLD_DIR: /var/lib/th-files
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements:ro
+      - th-runner-files:/var/lib/th-files
     cap_drop: [ALL]
     cap_add: [NET_RAW]
     # No network of its own: it shares the gate's, and starts only once the lock is in place.
@@ -220,3 +224,4 @@ volumes:
   th-gate-ctl: {}
   th-pivot-ctl: {}
   th-local-llm: {}
+  th-runner-files: {}
