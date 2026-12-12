@@ -86,25 +86,31 @@ def create_snaffle(
     engine,
     hosts: list[str],
     username: str,
-    credential_id: str,
+    credential_id: str | None = None,
     *,
+    ticket_id: str | None = None,
     domain: str | None = None,
     min_triage: str = "yellow",
     shares: list[str] | None = None,
+    domain_controller: str | None = None,
+    hostnames: dict[str, str] | None = None,
     requested_by: str = "brain",
 ) -> Plan:
     """Classify the shares of one or more hosts with Snaffler's rule set, as a plan. The hosts are
-    the policy targets. The login is a depot item (a password or an NT hash), revealed at run time
-    and never written to the plan or the log. With `shares`, only those are walked. An authenticated
-    read: scope, the autonomy ceiling and operator approval gate it."""
+    the policy targets. The login is one depot item -- `credential_id` (a password, an NT hash or
+    an AES key) or `ticket_id` (a Kerberos ticket) -- revealed at run time and never written to the
+    plan or the log. An AES key or a ticket is a Kerberos login, and needs `domain_controller` (the
+    DC's address, which the job asks as the KDC) and `hostnames` (each host's DNS name). With
+    `shares`, only those are walked. An authenticated read: scope, the autonomy ceiling and
+    operator approval gate it."""
     from .engine import PlaybookError  # local import avoids an import cycle at module load
 
     if "snaffle" not in engine.playbooks:
         raise PlaybookError("the snaffle playbook is not available")
     try:
         spec = snaffle.SnaffleSpec(
-            hosts=hosts, username=username, credential_id=credential_id, domain=domain, min_triage=min_triage,
-            shares=shares,
+            hosts=hosts, username=username, credential_id=credential_id, ticket_id=ticket_id, domain=domain,
+            min_triage=min_triage, shares=shares, domain_controller=domain_controller, hostnames=hostnames,
         )
     except ValueError as exc:
         raise PlaybookError(str(exc).replace("Value error, ", "")) from exc
@@ -154,8 +160,11 @@ def create_snaffle(
         {
             "plan": plan.id, "playbook": "snaffle", "kind": "snaffle",
             "requested": plan.requested_targets, "allowed": plan.targets,
-            "hosts": spec.hosts, "username": spec.username, "credential_id": credential_id,
+            "hosts": spec.hosts, "username": spec.username, "credential_id": credential_id, "ticket_id": ticket_id,
             "min_triage": spec.min_triage, "shares": spec.shares or [], "action_class": action_class.value, "status": status.value,
+            "kerberos": bool(ticket_id or (engine.depot and credential_id in engine.depot.items
+                                           and engine.depot.items[credential_id].kind.value == "key")),
+            "domain_controller": spec.domain_controller, "hostnames": spec.hostnames or {},
             "scope": [part.model_dump(mode="json") for part in partitions],
         },
         operator=requested_by,

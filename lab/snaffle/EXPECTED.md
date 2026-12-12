@@ -95,6 +95,18 @@ on these files held in memory.
 3. **SYSVOL named, and with it a share that is not there** (`--shares SYSVOL,no-such-share`):
    SYSVOL's two lines (its own and `unattend.xml`), and an error file holding only
    "no-such-share: no such share".
+4. **A Kerberos login on this server, which is no domain controller** (the lab has no KDC, so
+   what it can show is the road to a login as far as impacket goes, and what the run says): with an
+   AES key, one error line, "could not log in: the domain controller at <server> did not answer on
+   port 88, or the host did not answer: [Errno Connection error (<server>:88)] [Errno 111]
+   Connection refused", and no result line; with a ticket and no cache file, "could not log in: no
+   ticket: KRB5CCNAME names no file here, and a ticket login is the cache it names". The second
+   was wrong first (seen here on 2026-12-12): with no cache file impacket goes on to ask the KDC
+   with empty hands, and a file that is no cache came out as a bare unpacking error. A Kerberos
+   login against a real domain has not been run from this lab; it needs one.
+
+`check.sh` is run in a fresh container each time and refuses to run twice in one: nothing of an
+earlier run may be read as this one's, and the script removes no directory.
 
 `check.sh` then runs the plan's own path (`plan.py`): the runner's job, the tool as the image
 carries it, the result files, and the splitting of the result the plan stores -- through the runner

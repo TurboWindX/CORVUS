@@ -37,7 +37,10 @@ if [ -f /app/src/turboharness/shareclass.py ]; then OURS="/opt/impacket/bin/pyth
 show() { for path in "$1"/Snaffler_*[0-9].tsv; do [ -f "$path" ] && sed 's/\t/<TAB>/g' "$path" | cut -c1-200; done; }
 errors() { for path in "$1"/Snaffler_error_*.tsv; do [ -f "$path" ] && sed 's/\t/<TAB>/g' "$path" | cut -c1-330; done; }
 count() { cat "$1"/Snaffler_2*[0-9].tsv 2>/dev/null | wc -l | tr -d ' '; }   # (not `wc -l < pattern`: dash leaves that unexpanded here)
-rm -rf /ws; mkdir -p /ws/list /ws/named /ws/one /ws/listed; cd /ws
+# A fresh container each time: nothing of an earlier run may be read as this one's, and nothing
+# here removes a directory (the container is --rm, and its /ws goes with it).
+if [ -e /ws/list ]; then echo "this container has run the check before: run it in a fresh one"; exit 1; fi
+mkdir -p /ws/list /ws/named /ws/one /ws/listed; cd /ws
 
 judge() {
   # judge <golden file part> <directory>: are the directory's result lines exactly that part of
@@ -100,6 +103,27 @@ python /repo/lab/snaffle/compare.py /ws/sysvol.tsv /ws/one/Snaffler_2*[0-9].tsv 
 [ "$(sed 's/\t/<TAB>/g' /ws/one/Snaffler_error_*.tsv | tr -d '\r')" = "ERROR<TAB>${TARGET}<TAB>no-such-share: no such share" ] || { echo "   the error file was expected to hold only: no-such-share: no such share"; one=1; }
 echo "exit $one"
 
+echo "== 4. a Kerberos login on a server that is no domain controller (this lab has no KDC)"
+# What the lab can show of Kerberos: not a login (there is no KDC to ask) but the road to one, as
+# far as impacket goes with each kind of secret, and what the run then says. The server answers
+# nothing on port 88; the run must say so, in those words, and write no result line.
+mkdir -p /ws/kerb/aes256 /ws/kerb/ccache /ws/kerb/nocache
+KEY=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+timeout 120 $OURS $FLAGS -b /ws/dl -o /ws/kerb/aes256 --dc "$TARGET" --hostnames "$TARGET=fs01.lab.example" \
+  "smb2+kerberos+aes256://LAB\\jdoe:${KEY}@${TARGET}" "$TARGET"; echo "exit $?"
+errors /ws/kerb/aes256
+kerb=0
+[ "$(count /ws/kerb/aes256)" = "0" ] || { echo "   no result line was expected"; kerb=1; }
+grep -q "could not log in: the domain controller at ${TARGET} did not answer on port 88" /ws/kerb/aes256/Snaffler_error_*.tsv \
+  || { echo "   the error file was expected to say the domain controller did not answer on port 88"; kerb=1; }
+# a ticket login, and no ticket: said to be that, and nothing is asked of the controller
+timeout 120 $OURS $FLAGS -b /ws/dl -o /ws/kerb/nocache --dc "$TARGET" --hostnames "$TARGET=fs01.lab.example" \
+  "smb2+kerberos+ccache://LAB\\jdoe@${TARGET}" "$TARGET"; echo "exit $?"
+errors /ws/kerb/nocache
+grep -q "could not log in: no ticket: KRB5CCNAME names no file here" /ws/kerb/nocache/Snaffler_error_*.tsv \
+  || { echo "   the error file was expected to say there is no ticket"; kerb=1; }
+echo "exit $kerb"
+
 echo "== through the runner's own job (lab/snaffle/plan.py)"
 cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD"
 plan=$?
@@ -107,7 +131,7 @@ echo "plan exit $plan"
 # exit 0: every case shown and every line right. 1: a line differs, is missing or is extra, or a
 # job did not end as it should. 2: all of that is right, but the case of a host that LISTS its
 # shares could not be shown (the lab server's share list would not wake).
-[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$plan" = 0 ] || exit 1
+[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$plan" = 0 ] || exit 1
 [ "$unshown" = 0 ] || { echo "== exit 2: right, but the listing case is NOT SHOWN in this run (run it again)"; exit 2; }
 echo "== exit 0: every case shown"
 exit 0

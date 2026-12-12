@@ -86,11 +86,41 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
                              name takes its place, any other is added in front; the plan passes
                              nothing here yet
   <url> <host>...            the login, then the hosts; the URL's own host is not a target
-The login is NTLM only, as the plan allows: smb2+ntlm-password://DOMAIN\\user:password@host or
+  --dc IP                    the domain controller's address, for a Kerberos login
+  --hostnames A=N,B=N        each host's DNS name, for a Kerberos login
+The login is NTLM (smb2+ntlm-password://DOMAIN\\user:password@host or
 smb2+ntlm-nt://DOMAIN\\user:<NT hash>@host, the secret percent-encoded; without a domain the
-account is a local one. A directory that is a reparse point is not entered and a walk stops at
-forty levels, so a link loop cannot run it forever. A failure on one host, share, directory or
-file is one error line; the rest goes on.
+account is a local one) or Kerberos (KERBEROS, below). A directory that is a reparse point is not
+entered and a walk stops at forty levels, so a link loop cannot run it forever. A failure on one
+host, share, directory or file is one error line; the rest goes on.
+
+KERBEROS. As the Windows user it runs under, Snaffler needs no choice to make; here the login
+is chosen by what the plan holds, and this is the convention of the tools around this one
+(tools/fileread.py, tools/secretsdump.py): a password or an NT hash is an NTLM login; an AES
+key or a ticket is a Kerberos login. In the URL:
+  smb2+kerberos+password://DOMAIN\\user:password@host      (the classifier takes it; the plan
+                                                           sends a password as NTLM)
+  smb2+kerberos+nt://DOMAIN\\user:<NT hash>@host           (the hash keys an RC4 service ticket)
+  smb2+kerberos+aes128://DOMAIN\\user:<32 hex>@host
+  smb2+kerberos+aes256://DOMAIN\\user:<64 hex>@host
+  smb2+kerberos+ccache://DOMAIN\\user@host                 (the ticket: the file KRB5CCNAME names)
+A Kerberos login names the account's domain (it is the realm), is asked of the domain controller
+by its address (--dc: this runner resolves no name), and of each host by the DNS name its service
+ticket is issued for (--hostnames address=name: the ticket is for cifs/<name>, and an address is
+no name to a KDC). The session itself is opened by the host's address. What is missing is said
+at the command line and the run ends there, before anything is asked of any host.
+NOT YET RUN AGAINST A REAL DOMAIN (2026-12-12): built from impacket's kerberosLogin (read in the
+runner image, 0.13.1) and what the other Kerberos tools here do, tested on stand-ins with its
+signatures and on the command line; the only server it has reached is the lab's, which is no
+domain controller (lab/snaffle/check.sh: the failure of that run, in the words below). An
+operator who holds a domain account or a ticket by any legitimate means gives the plan the
+depot item (a password, an NT hash, an AES key or a ticket), the domain controller's address
+and each host's DNS name.
+A Kerberos login that fails is said in plain words (KERBEROS_ERRORS): a clock skew of more than
+five minutes is the KDC's refusal 37, and it is named as the clocks and not as a wrong secret,
+with the runner's clock to bring into step; an unknown account, an unknown service name (the
+host's DNS name wrong, or the host not joined), a refused secret, an expired ticket, and a
+controller that does not answer on port 88 each have their line.
 
 WHICH SHARES. Without --shares the host is asked what it shares (NetShareEnum) and every disk
 share it names is offered to the share rules, hidden ones included. A share named with --shares is
@@ -121,10 +151,9 @@ front of a UTF-16 file's text rode into the line. In three of the four the walk'
 had answered to the wrong call: the stand-ins now have impacket's signatures, and the lab is what
 decides.
 
-STILL NOT WHAT SNAFFLER.EXE DOES: it logs in with Kerberos, as the Windows user it runs under;
-it finds its targets in the directory and follows DFS; it can copy the matched files out (-m) and
-match domain user names (-u); it reads a config file (-z) and writes JSON (-t). Each of those is
-a group of work in its own right.
+STILL NOT WHAT SNAFFLER.EXE DOES: it finds its targets in the directory and follows DFS; it can
+copy the matched files out (-m) and match domain user names (-u); it reads a config file (-z)
+and writes JSON (-t). Each of those is a group of work in its own right.
 """
 
 from __future__ import annotations
@@ -133,6 +162,8 @@ import argparse
 import concurrent.futures
 import contextlib
 import datetime
+import ipaddress
+import os
 import pathlib
 import queue
 import re
@@ -143,6 +174,14 @@ from urllib.parse import unquote
 
 RULES_DIR = pathlib.Path(__file__).resolve().parent / "rules" / "snaffler" / "DefaultRules"
 SCHEMA = re.compile(r"^smb2\+ntlm-(password|nt)$")
+# the Kerberos logins, named as the tools around this one name them: the password, the NT hash
+# (an RC4 service ticket), an AES-128 or AES-256 key, or a ticket in the cache KRB5CCNAME names
+KERBEROS_SCHEMA = re.compile(r"^smb2\+kerberos\+(password|nt|aes128|aes256|ccache)$")
+KEY_LENGTH = {"aes128": 32, "aes256": 64}
+FQDN = re.compile(r"^(?!\d+\.\d+\.\d+\.\d+$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?"
+                  r"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?)+$")
+CLOCK_SKEW = ("the domain controller's clock and this runner's differ by more than five minutes: that is "
+              "not a wrong secret, it is the clocks; bring this runner's clock into step and run it again")
 MAX_DEPTH = 40
 MIB = 1024 * 1024
 SIZE_SKIPPED = "Skipped due to file size constraints"
@@ -542,15 +581,24 @@ class ImpacketHost:
     """One SMB session to one host: list shares, list a directory, read a file. impacket is
     imported here and only here."""
 
-    def __init__(self, host: str, user: str, secret: str, domain: str, by_hash: bool) -> None:
-        self.host, self.user, self.secret, self.domain, self.by_hash = host, user, secret, domain, by_hash
+    def __init__(self, host: str, login: dict, name: str = "") -> None:
+        """`host` is the address; `name` the host's DNS name, which a Kerberos login needs and NTLM
+        does not (the address again when none was given)."""
+        self.host, self.login = host, login
+        self.user, self.secret, self.domain = login["user"], login["secret"], login["domain"]
+        self.by_hash, self.kerberos = login["by_hash"], login["kerberos"]
+        self.name = (name or host) if login["kerberos"] else host
         self.conn = None
 
     def connect(self) -> None:
         from impacket.smbconnection import SMBConnection
 
-        conn = SMBConnection(self.host, self.host, sess_port=445, timeout=30)
-        if self.by_hash:
+        # the session is opened by the host's address; the name is what a Kerberos service ticket
+        # names (cifs/<name>), and impacket builds that from the first argument
+        conn = SMBConnection(self.name, self.host, sess_port=445, timeout=30)
+        if self.kerberos:
+            kerberos_login(conn, self.login, self.user, self.domain)
+        elif self.by_hash:
             conn.login(self.user, "", self.domain, "", self.secret)
         else:
             conn.login(self.user, self.secret, self.domain)
@@ -925,16 +973,153 @@ def _read(session, share: str, rel: str, opt: Options, gate, stats: Stats):
 
 
 def parse_url(url: str) -> dict:
+    """The login at the front of the command line, and nothing else. NTLM:
+      smb2+ntlm-password://DOMAIN\\user:password@host
+      smb2+ntlm-nt://DOMAIN\\user:<NT hash>@host
+    Kerberos (the host is the first target; the run needs --dc and every host's DNS name):
+      smb2+kerberos+password://DOMAIN\\user:password@host
+      smb2+kerberos+nt://DOMAIN\\user:<NT hash>@host
+      smb2+kerberos+aes128://DOMAIN\\user:<32 hex>@host
+      smb2+kerberos+aes256://DOMAIN\\user:<64 hex>@host
+      smb2+kerberos+ccache://DOMAIN\\user@host      (the ticket: the file KRB5CCNAME names)
+    The secret is percent-encoded. A Kerberos login names the account's domain: it is the realm."""
     scheme, _, rest = url.partition("://")
+    kind = ""
     if not SCHEMA.match(scheme):
-        raise ValueError("the login must be smb2+ntlm-password:// or smb2+ntlm-nt:// (NTLM only)")
+        found = KERBEROS_SCHEMA.match(scheme)
+        if not found:
+            raise ValueError("the login is smb2+ntlm-password://, smb2+ntlm-nt:// or smb2+kerberos-"
+                             "+password|nt|aes128|aes256|ccache://")
+        kind = found.group(1)
     account, _, host = rest.rpartition("@")
     name, _, secret = account.partition(":")
     domain, _, user = name.rpartition("\\")
-    if not user or not host or not secret:
+    if not user or not host:
+        raise ValueError("the login is <scheme>://DOMAIN\\user[:secret]@host")
+    if kind == "ccache":
+        if secret:
+            raise ValueError("a ticket login carries no secret: smb2+kerberos+ccache://DOMAIN\\user@host")
+    elif not secret:
         raise ValueError("the login is <scheme>://DOMAIN\\user:secret@host")
-    return {"user": user, "secret": unquote(secret), "domain": domain, "host": host,
-            "by_hash": scheme.endswith("-nt")}
+    if kind and not domain:
+        raise ValueError("a Kerberos login names the account's domain: <scheme>://DOMAIN\\user@host")
+    secret = unquote(secret)
+    if kind in KEY_LENGTH and not re.fullmatch(r"[0-9a-fA-F]{%d}" % KEY_LENGTH[kind], secret):
+        raise ValueError("an %s key is %d hex characters" % (kind.upper(), KEY_LENGTH[kind]))
+    return {"user": user, "secret": secret, "domain": domain, "host": host,
+            "by_hash": scheme.endswith("-nt"), "kerberos": kind or None, "dc": None}
+
+
+def host_names(text: str) -> dict[str, str]:
+    """--hostnames "address=DNS name,address=DNS name": what a Kerberos login names each target by."""
+    names = {}
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        address, _, name = item.partition("=")
+        address, name = address.strip(), name.strip().rstrip(".").lower()
+        try:
+            address = str(ipaddress.ip_address(address))
+        except ValueError:
+            raise ValueError("--hostnames gives address=DNS name, and %r is not an address" % address) from None
+        if not FQDN.match(name) or name.replace(".", "").isdigit():
+            raise ValueError("--hostnames gives address=DNS name, and %r is not a host's DNS name" % name)
+        names[address] = name
+    return names
+
+
+def kerberos_needs(login: dict, hosts: list[str], dc: str | None, names: dict[str, str]) -> str | None:
+    """What the run still needs before anything is asked of any host, or None. A Kerberos login
+    asks the KDC by address (this runner resolves no name) and names each host by the DNS name
+    its service ticket is issued for (cifs/<name>): an address is no name to a KDC."""
+    if not login.get("kerberos"):
+        if dc is not None or names:
+            return "--dc and --hostnames go with a Kerberos login only"
+        return None
+    if dc is None:
+        return "a Kerberos login needs --dc: the domain controller's address (this runner resolves no name)"
+    try:
+        ipaddress.ip_address(dc)
+    except ValueError:
+        return "--dc is the domain controller's address, and %r is not one (this runner resolves no name)" % dc
+    missing = [host for host in hosts if host not in names]
+    if missing:
+        return ("a Kerberos login needs each host's DNS name, the one its service ticket is issued for: "
+                "--hostnames %s" % ",".join("%s=fs01.domain.example" % host for host in missing[:2]))
+    return None
+
+
+def kerberos_arguments(login: dict) -> dict:
+    """What SMBConnection.kerberosLogin is given for this login, besides the user and the domain."""
+    kind = login["kerberos"]
+    if kind == "ccache":
+        return {"password": "", "kdcHost": login["dc"], "useCache": True}
+    if kind in KEY_LENGTH:
+        return {"password": "", "aesKey": login["secret"], "kdcHost": login["dc"], "useCache": False}
+    if kind == "nt":
+        return {"password": "", "nthash": login["secret"], "kdcHost": login["dc"], "useCache": False}
+    return {"password": login["secret"], "kdcHost": login["dc"], "useCache": False}
+
+
+def kerberos_login(conn, login: dict, user: str, domain: str) -> None:
+    """SMBConnection.kerberosLogin for this login, with the two failures of a ticket that are no
+    KDC's answer said for what they are. impacket reads the ticket from the file KRB5CCNAME names
+    and, finding none, quietly goes on to ask the KDC with empty hands (seen on the lab's server,
+    which is no domain controller: the line blamed the controller); and a file that does not read
+    as a cache comes out of it as a bare unpacking error."""
+    if login["kerberos"] == "ccache" and not os.path.isfile(os.environ.get("KRB5CCNAME", "")):
+        raise ValueError("no ticket: KRB5CCNAME names no file here, and a ticket login is the cache it names")
+    try:
+        conn.kerberosLogin(user, domain=domain, **kerberos_arguments(login))
+    except Exception as exc:  # noqa: BLE001 -- sorted below by what kind of failure it is
+        if type(exc).__module__.split(".")[-1] == "kerberosv5" or status_of(exc) is not None \
+                or "SessionError" in type(exc).__name__:
+            raise                    # the KDC's answer, or the host's: said in words by explain()
+        if login["kerberos"] == "ccache":
+            raise ValueError("the ticket's cache did not read as one (%s): the file KRB5CCNAME names is "
+                             "not a Kerberos credential cache, or not one this library reads" % reason(exc)) from exc
+        raise
+
+
+# What a Kerberos login that does not work means, by the protocol's error code (RFC 4120). impacket
+# raises it on an object with getErrorCode(); 37, the clock skew, is the one that reads like a
+# wrong password everywhere else.
+KERBEROS_ERRORS = {
+    6: "the domain has no account named {user}@{domain}: the domain controller does not know that principal",
+    7: "the domain has no service named cifs/{name}: the host's DNS name is wrong, or the host is not joined to the domain",
+    10: "the domain controller does not serve the domain {domain}: check the account's domain and the controller's address",
+    24: "the domain controller refused the secret: that password, hash or key is not the account's",
+    14: "the domain controller would not take that key's type for this account",
+    32: "the ticket has expired",
+    44: "the ticket is not valid yet: this runner's clock is behind the domain controller's by more than a few minutes",
+    37: CLOCK_SKEW,
+}
+UNREACHABLE = ("connection refused", "no route to host", "timed out", "unreachable", "network is unreachable",
+               "name or service not known", "errno 111", "errno 113", "errno 110", "errno 101")
+
+
+def explain(exc: Exception, login: dict, name: str) -> str:
+    """A failed login in plain words, with what the server said after it."""
+    said = reason(exc)
+    # impacket's KerberosError (krb5.kerberosv5) carries the protocol's code; the session error
+    # that SMBConnection raises for the host's refusal carries an NT status, and is not read here
+    kerberos = type(exc).__module__.split(".")[-1] == "kerberosv5" or type(exc).__name__ == "KerberosError"
+    getter = getattr(exc, "getErrorCode", None)
+    if callable(getter) and kerberos:
+        try:
+            code = getter()
+        except Exception:  # noqa: BLE001 -- an error that will not say its code is just its text
+            code = None
+        if code in KERBEROS_ERRORS:
+            return "%s (%s)" % (KERBEROS_ERRORS[code].format(user=login.get("user", ""), domain=login.get("domain", ""),
+                                                              name=name), said)
+    dc = login.get("dc")
+    if dc is not None:
+        low = str(exc).lower()
+        if isinstance(exc, (TimeoutError, ConnectionRefusedError)) or any(word in low for word in UNREACHABLE):
+            return "the domain controller at %s did not answer on port 88, or the host did not answer: %s" % (dc, said)
+    return said
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -952,6 +1137,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shares", default="", help="share names to walk, comma-separated, instead of the host's list")
     parser.add_argument("--no-known-shares", action="store_true",
                         help="when the host will not list its shares, do not ask for the well-known names")
+    parser.add_argument("--dc", default="",
+                        help="the domain controller's address, for a Kerberos login (the KDC is asked by address)")
+    parser.add_argument("--hostnames", default="",
+                        help="address=DNS name for each host a Kerberos login names: the name its service ticket is for")
     parser.add_argument("--rules", default="",
                         help="a directory of Snaffler rule files (.toml) that replaces the default rule set")
     parser.add_argument("--add-rules", default="",
@@ -969,13 +1158,22 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print("shareclass: %s" % exc, file=sys.stderr)
         return 2
+    hosts = list(dict.fromkeys(args.targets or [login["host"]]))
+    login["dc"] = args.dc.strip() or None
+    try:
+        names = host_names(args.hostnames)
+        need = kerberos_needs(login, hosts, login["dc"], names)
+    except ValueError as exc:
+        need = str(exc)
+    if need:
+        print("shareclass: %s" % need, file=sys.stderr)
+        return 2
     try:
         rules = RuleSet.load(instead=pathlib.Path(args.rules) if args.rules else None,
                              extra=pathlib.Path(args.add_rules) if args.add_rules else None)
     except (OSError, tomllib.TOMLDecodeError, re.error, ValueError) as exc:
         print("shareclass: the rules could not be read: %s" % exc, file=sys.stderr)
         return 1
-    hosts = list(dict.fromkeys(args.targets or [login["host"]]))
     pathlib.Path(args.base_path).mkdir(parents=True, exist_ok=True)
     out_dir = pathlib.Path(args.out_file)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -989,12 +1187,12 @@ def main(argv: list[str] | None = None) -> int:
 
     def one(name: str) -> None:
         mine = Stats()
-        session = ImpacketHost(name, login["user"], login["secret"], login["domain"], login["by_hash"])
+        session = ImpacketHost(name, login, names.get(name, ""))
         try:
             try:
                 session.connect()
             except Exception as exc:  # noqa: BLE001 -- a refused login is an error line, not a crash
-                found.put(("error", error_line(name, "could not log in: " + reason(exc))))
+                found.put(("error", error_line(name, "could not log in: " + explain(exc, login, session.name))))
                 return
             classify_host(session, name, rules, opt, found, gate, mine)
         except Exception as exc:  # noqa: BLE001 -- what broke on one host is said; the rest go on

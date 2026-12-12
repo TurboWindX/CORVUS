@@ -10,6 +10,7 @@ writes to the error file, are for the lab.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -22,7 +23,7 @@ from turboharness.api import app as _app  # noqa: F401
 import turboharness.runner as runner_module
 from turboharness.policy.scope import ActionClass
 from turboharness.runner import create_runner_app
-from turboharness.tools import snaffle
+from turboharness.tools import snaffle, tickets
 from turboharness.workers import CROW_NEVER
 
 from test_api import PASSPHRASE, call, client, mcp_session, sign_in
@@ -238,7 +239,11 @@ def _runner(settings, monkeypatch, answer):
         workdir = Path(kwargs["cwd"])
         out_dir = Path(argv[argv.index("-o") + 1])
         assert out_dir == workdir / "out" and Path(argv[argv.index("-b") + 1]) == workdir / "dl"
-        spawns.append({"argv": list(argv), "cwd": str(workdir)})
+        env = kwargs.get("env") or {}
+        cache = env.get("KRB5CCNAME")
+        spawns.append({"argv": list(argv), "cwd": str(workdir), "env": env,
+                       "ticket_head": Path(cache).read_bytes()[:2].hex() if cache and Path(cache).is_file() else None,
+                       "ticket_mode": oct(Path(cache).stat().st_mode & 0o777) if cache and Path(cache).is_file() else None})
         return answer(out_dir)
 
     monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
@@ -540,3 +545,195 @@ def test_the_nudge_after_snaffle_points_at_the_hits_and_the_triage(settings, run
     with client(settings, runner) as other:  # the MCP session needs the client's own event loop
         entry = call(other, mcp_session(other), "procedure", {"id": "snaffle-triage"})
     assert "murder_dispatch" in entry["tools"] and any("<<data>>" in line for line in entry["cautions"])
+
+
+# -- Kerberos: an AES key or a ticket logs in with the domain controller and each host's DNS name ----------------
+
+DC = "10.213.77.30"          # inside the demo's scope, and not one of its exclusions
+NAMES = {"10.213.77.10": "fs01.corp.example", "10.213.77.11": "fs02.corp.example"}
+KEY128, KEY256 = "cd" * 16, "cd" * 32
+TICKET = tickets.STAND_IN          # a cache's first bytes and a marker: what a plan is previewed with
+import base64 as _base64
+DEPOT_TICKET = _base64.b64encode(b"\x05\x04" + bytes(range(256)) * 3).decode("ascii")
+
+
+def _kerberos(**login) -> snaffle.SnaffleRequest:
+    base = dict(hosts=list(HOSTS), username="jdoe", domain="corp.example", domain_controller=DC, hostnames=dict(NAMES))
+    base.update(login)
+    return snaffle.SnaffleRequest(**base)
+
+
+def test_a_key_or_a_ticket_logs_in_with_kerberos_and_the_command_line_names_the_controller_and_each_host():
+    key = _kerberos(aes_key=KEY128)
+    account = "corp.example" + B + "jdoe"
+    assert key.kerberos() and key.url() == f"smb2+kerberos+aes128://{account}:{KEY128}@{HOSTS[0]}"
+    assert key.url(mask=True) == f"smb2+kerberos+aes128://{account}:********@{HOSTS[0]}"
+    assert _kerberos(aes_key=KEY256).url(mask=True).startswith("smb2+kerberos+aes256://")
+    ticket = _kerberos(use_ccache=True, ccache_b64=TICKET)
+    assert ticket.kerberos() and ticket.url() == f"smb2+kerberos+ccache://{account}@{HOSTS[0]}"
+    assert ticket.url(mask=True) == ticket.url() and TICKET not in ticket.url()      # a ticket rides no URL
+    for req in (key, _kerberos(aes_key=KEY256), ticket):
+        argv = snaffle.build_argv(req, out_dir="/ws/out", base="/ws/dl")
+        where = argv.index("--dc")
+        assert argv[where:where + 4] == ["--dc", DC, "--hostnames", req.named()]
+        assert argv[-len(HOSTS):] == HOSTS and argv.index("--hostnames") < argv.index("-b") < argv.index(req.url())
+        shown = snaffle.render_command(req)
+        assert f"--dc {DC} --hostnames " in shown
+        assert KEY128 not in shown and KEY256 not in shown and TICKET not in shown
+    assert key.named() == "10.213.77.10=fs01.corp.example,10.213.77.11=fs02.corp.example"
+    assert key.login_secrets() == {KEY128} and ticket.login_secrets() == {TICKET.lower()}
+    # NTLM, as before: no controller and no names on the command line
+    plain = snaffle.build_argv(_req(), out_dir="/ws/out", base="/ws/dl")
+    assert "--dc" not in plain and "--hostnames" not in plain and _req().url().startswith("smb2+ntlm-password://")
+
+
+def test_what_a_kerberos_login_is_refused_for_and_that_ntlm_refuses_the_kerberos_fields():
+    with pytest.raises(ValidationError, match="exactly one of"):
+        _kerberos(password="x", aes_key=KEY128)
+    with pytest.raises(ValidationError, match="AES-128"):
+        _kerberos(aes_key="cd" * 15)
+    with pytest.raises(ValidationError, match="use_ccache without a ticket"):
+        _kerberos(use_ccache=True)
+    given = _kerberos(ccache_b64=TICKET)
+    assert given.use_ccache is True and given.kerberos()       # a ticket given is the login, whatever use_ccache was
+    # no domain: there is no local account in Kerberos
+    with pytest.raises(ValidationError, match="no local account in Kerberos"):
+        snaffle.SnaffleRequest(hosts=HOSTS, username="jdoe", aes_key=KEY128, domain_controller=DC, hostnames=dict(NAMES))
+    # the controller: its address, because the runner resolves no name
+    with pytest.raises(ValidationError, match="needs domain_controller"):
+        _kerberos(aes_key=KEY128, domain_controller=None)
+    with pytest.raises(ValidationError, match="IP address"):
+        _kerberos(aes_key=KEY128, domain_controller="dc01.corp.example")
+    # the names: every host's, and each a DNS name and nothing else
+    with pytest.raises(ValidationError, match=r"missing: 10\.213\.77\.11"):
+        _kerberos(aes_key=KEY128, hostnames={"10.213.77.10": "fs01.corp.example"})
+    with pytest.raises(ValidationError, match="name at least one host"):
+        _kerberos(aes_key=KEY128, hostnames={})
+    with pytest.raises(ValidationError, match="DNS name"):
+        _kerberos(aes_key=KEY128, hostnames={**NAMES, "10.213.77.11": "10.0.0.9"})
+    with pytest.raises(ValidationError, match="DNS name"):
+        _kerberos(aes_key=KEY128, hostnames={**NAMES, "10.213.77.11": "fs02"})
+    with pytest.raises(ValidationError, match="not among the hosts"):
+        _kerberos(aes_key=KEY128, hostnames={**NAMES, "10.213.77.99": "fs99.corp.example"})
+    # NTLM refuses both: a password or a hash is never a Kerberos login in this harness
+    for login in ({"password": "x"}, {"nt_hash": "ab" * 16}):
+        with pytest.raises(ValidationError, match="go with a Kerberos login"):
+            _kerberos(**login)
+    assert _req().kerberos() is False
+
+
+def test_the_spec_names_a_login_or_a_ticket_and_passes_the_kerberos_fields_through():
+    plain = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", domain="corp.example")
+    assert plain.credential_id == "loot-1" and plain.ticket_id is None
+    request = plain.to_request(password="x")
+    assert request.password == "x" and request.kerberos() is False and request.hostnames is None
+    keyed = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-2", domain="corp.example",
+                                domain_controller=DC, hostnames=dict(NAMES))
+    request = keyed.to_request(aes_key=KEY256)
+    assert request.aes_key == KEY256 and request.kerberos() and request.named().startswith("10.213.77.10=fs01")
+    with_ticket = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", ticket_id="loot-3", domain="corp.example",
+                                      domain_controller=DC, hostnames=dict(NAMES))
+    request = with_ticket.to_request(ccache_b64=TICKET)      # the engine reveals ccache_b64 for a ticket
+    assert request.use_ccache and request.ccache_b64 == TICKET and request.kerberos()
+    for both in ({"credential_id": "a", "ticket_id": "b"}, {}):
+        with pytest.raises(ValidationError, match="exactly one login"):
+            snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", domain="corp.example", **both)
+    for lacking in ({}, {"domain_controller": DC}, {"hostnames": {"10.213.77.10": "fs01.corp.example"}}):
+        with pytest.raises(ValidationError, match="a Kerberos ticket needs domain_controller"):
+            snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", ticket_id="loot-3", domain="corp.example", **lacking)
+    with pytest.raises(ValidationError, match="the account's domain"):
+        snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", ticket_id="loot-3", domain_controller=DC, hostnames=dict(NAMES))
+
+
+def test_the_job_takes_a_key_or_a_ticket_and_checks_the_domain_controller_too(settings, monkeypatch):
+    c, spawns = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
+    ticket = _kerberos(use_ccache=True, ccache_b64=DEPOT_TICKET)
+    state = _ran(c, ticket.model_dump(mode="json"))
+    assert state["status"] == "done", state.get("stderr")
+    (spawn,) = spawns
+    argv = spawn["argv"]
+    assert argv[argv.index("--dc") + 1] == DC and "--hostnames" in argv and DEPOT_TICKET not in " ".join(argv)
+    # the ticket is written into the job's workspace, for this job alone, where KRB5CCNAME names it
+    assert Path(spawn["env"]["KRB5CCNAME"]) == Path(spawn["cwd"]) / "krb5ccache"
+    assert spawn["ticket_head"] == "0504" and not Path(spawn["cwd"]).exists()
+    if sys.platform != "win32":                 # (Windows keeps the mode a file is made with)
+        assert spawn["ticket_mode"] == "0o600"
+    assert DEPOT_TICKET not in str(state) and KEY128 not in str(state)
+    key = _kerberos(aes_key=KEY128)
+    state_key = _ran(c, key.model_dump(mode="json"))
+    second = spawns[-1]
+    assert second["argv"][second["argv"].index("--dc") + 1] == DC and "KRB5CCNAME" not in second["env"]
+    # the process is given the key, as it is given a password; the job's own record of its
+    # command carries stars
+    masked = "smb2+kerberos+aes128://corp.example" + B + "jdoe:********@" + HOSTS[0]
+    assert ("smb2+kerberos+aes128://corp.example" + B + "jdoe:" + KEY128 + "@" + HOSTS[0]) in second["argv"]
+    assert masked in state_key["argv"] and KEY128 not in str(state_key)
+    # the KDC is checked like a host: outside what was signed off, nothing is sent
+    _ran(c, {**ticket.model_dump(mode="json"), "domain_controller": "10.9.9.9"}, status=403)
+    _ran(c, {**ticket.model_dump(mode="json"), "domain_controller": "dc01"}, status=422)
+    assert len(spawns) == 2
+
+
+def _ticket_in_depot(c) -> str:
+    return c.post("/api/loot", json={"kind": "ticket", "value": DEPOT_TICKET, "account": "jdoe",
+                                     "realm": "corp.example"}, headers=_h(c)).json()["id"]
+
+
+def test_the_plan_takes_a_ticket_or_a_key_with_the_controller_and_the_names(settings, runner):
+    c = client(settings, runner)
+    password = _ready(c)
+    ticket = _ticket_in_depot(c)
+    key = c.post("/api/loot", json={"kind": "key", "value": KEY256, "account": "jdoe", "realm": "corp.example",
+                                    "hash_type": "aes256"}, headers=_h(c)).json()["id"]
+    body = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "domain_controller": DC, "hostnames": NAMES}
+    # a ticket: the plan is made, its command shows the controller and the names, and no ticket
+    plan = c.post("/api/snaffle", json={**body, "ticket_id": ticket}, headers=_h(c)).json()
+    assert plan["status"] == "pending_approval" and f"--dc {DC} --hostnames " in plan["steps"][0]["command"]
+    assert "smb2+kerberos+ccache://corp.example" + B + "jdoe@" in plan["steps"][0]["command"]
+    assert DEPOT_TICKET not in str(plan) and TICKET not in str(plan)
+    made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert made["kerberos"] is True and made["ticket_id"] == ticket
+    assert made["domain_controller"] == DC and made["hostnames"] == NAMES and made["credential_id"] is None
+    # an AES key from the depot is a Kerberos login too
+    plan = c.post("/api/snaffle", json={**body, "credential_id": key}, headers=_h(c)).json()
+    assert plan["status"] == "pending_approval" and "smb2+kerberos+aes128://corp.example" + B + "jdoe:********@" in plan["steps"][0]["command"]
+    assert KEY256 not in str(plan)
+    # ... and is refused at the making of the plan, by name, without the controller and the names
+    for lacking, words in (({"credential_id": key}, "domain_controller"),
+                          ({"credential_id": key, "domain_controller": DC}, "hostnames"),
+                          ({"credential_id": key, "hostnames": NAMES}, "domain_controller"),
+                          ({"credential_id": key, "hostnames": {"10.213.77.10": "fs01.corp.example"}}, "domain_controller"),
+                          ({"credential_id": key, "domain_controller": DC, "hostnames": {"10.213.77.10": "fs01.corp.example"}},
+                           "hostnames")):
+        refused = c.post("/api/snaffle", json={"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", **lacking},
+                         headers=_h(c))
+        assert refused.status_code == 422 and words in refused.json()["detail"], lacking
+        assert KEY256 not in refused.text
+    # a password is an NTLM login: the controller and the names are refused with it
+    refused = c.post("/api/snaffle", json={**body, "credential_id": password}, headers=_h(c))
+    assert refused.status_code == 422 and "Kerberos login" in refused.json()["detail"]
+    # a host by its DNS name is not a target: scope and egress are checked on addresses, so the
+    # plan takes an address and the name beside it
+    refused = c.post("/api/snaffle", json={"hosts": ["fs01.corp.example"], "username": "jdoe", "ticket_id": ticket,
+                                           "domain": "corp.example", "domain_controller": DC,
+                                           "hostnames": {"fs01.corp.example": "fs01.corp.example"}}, headers=_h(c))
+    assert refused.status_code == 422 and "IP address" in refused.json()["detail"]
+    # both or neither: refused
+    for both in ({"credential_id": password, "ticket_id": ticket}, {}):
+        assert c.post("/api/snaffle", json={**body, **both}, headers=_h(c)).status_code == 422
+
+
+def test_the_assistant_names_a_login_or_a_ticket(settings, runner):
+    with client(settings, runner) as c:
+        password = _ready(c)
+        session = mcp_session(c)
+        base = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "domain_controller": DC, "hostnames": NAMES}
+        assert "exactly one login" in call(c, session, "snaffle", base)["error"]
+        with_key = call(c, session, "snaffle", {**base, "credential_id": password})     # a password: NTLM
+        assert "Kerberos login" in with_key["error"] and with_key.get("plan_id") is None
+        ticket = _ticket_in_depot(c)
+        asked = call(c, session, "snaffle", {**base, "ticket_id": ticket})
+        assert asked["plan_id"] and f"--dc {DC} --hostnames " in c.harness.store.plans[asked["plan_id"]].steps[0].command
+        lacking = call(c, session, "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                               "ticket_id": ticket})
+        assert "domain_controller" in lacking["error"] and lacking.get("plan_id") is None

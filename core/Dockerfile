@@ -313,14 +313,26 @@ RUN pip install --no-cache-dir .
 # (core/src/turboharness/rules/snaffler: GPL-3.0 data, with its licence and a NOTICE). The
 # build-time checks load the rule set through the installed package, on each of the two pythons
 # it runs under (all 88 rules, the two PostMatch and the certificate rule included), see that
-# impacket's python has the library the certificate rule reads with, and print the help from
-# another directory: nothing is run against anything.
+# impacket's python has the library the certificate rule reads with, print the help from another
+# directory, and refuse the Kerberos logins that are badly formed with the reason and exit 2,
+# before anything is asked of any host: nothing is run against anything.
 RUN cd /tmp \
     && python -c "from turboharness.shareclass import RuleSet; print(len(RuleSet.load().all))" | grep -qx 88 \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import cert_reasons; assert cert_reasons(b'not a certificate', 'x.pfx') == ['HasPassword', 'LookNearbyFor.txtFiles']" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help >/dev/null \
-    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py smb2+kerberos+password://a:b@h 2>&1 \
-       | grep -q "NTLM only"
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py 'smb2+kerberos+password://a:b@10.0.0.5' 10.0.0.5 2>&1 \
+       | grep -q "names the account's domain" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py 'smb2+kerberos+ccache://CORP\u@10.0.0.5' 10.0.0.5 2>&1 \
+       | grep -q "needs --dc" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'smb2+kerberos+aes256://CORP\u:cd@10.0.0.5' 10.0.0.5 2>&1 \
+       | grep -q "AES256 key is 64 hex" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'smb2+kerberos+aes256://CORP\u:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd@10.0.0.5' 10.0.0.5 2>&1 \
+       | grep -q "needs each host's DNS name" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc dc01.corp.example --hostnames 10.0.0.5=fs01.corp.example \
+       'smb2+kerberos+aes128://CORP\u:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd@10.0.0.5' 10.0.0.5 2>&1 | grep -q "is not one" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'smb2+ntlm-password://CORP\u:p@10.0.0.5' 10.0.0.5 2>&1 \
+       | grep -q "go with a Kerberos login only" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import parse_url, kerberos_arguments; assert kerberos_arguments({**parse_url('smb2+kerberos+ccache://CORP' + chr(92) + 'u@10.0.0.5'), 'dc': '10.0.0.1'}) == {'password': '', 'kdcHost': '10.0.0.1', 'useCache': True}"
 # The mount point of the pivot-ssh control volume, owned by the uid that service runs as: a new
 # named volume takes the ownership of the directory the image has there (the service cannot make
 # the socket in a directory root owns, and it holds no capability to take one).

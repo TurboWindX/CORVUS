@@ -1067,19 +1067,25 @@ def build_mcp(
         return _plan_view(plan, gui_url)
 
     @tool
-    async def snaffle(hosts: list[str], username: str, credential_id: str, domain: str | None = None,
-                      min_triage: str = "yellow", shares: list[str] | None = None) -> dict:
+    async def snaffle(hosts: list[str], username: str, credential_id: str | None = None,
+                      ticket_id: str | None = None, domain: str | None = None, min_triage: str = "yellow",
+                      shares: list[str] | None = None, domain_controller: str | None = None,
+                      hostnames: dict[str, str] | None = None) -> dict:
         """Run Snaffler's classifiers over every readable share of one or more hosts and triage
         the hits Black, Red, Yellow, Green (MITRE T1135, T1552). Reads only. hosts: up to 16
-        target IPs (the policy targets). credential_id: a depot login that can read the shares,
-        a password or an NT hash. min_triage: the lowest kept, black | red | yellow | green.
-        shares: only these, by name (default: every share the host lists). The plan carries each
-        hit's host, share, path, triage and rule with its loot_id; the text around a match is in
-        the depot as a file item (loot_list, kind=file). Nothing runs until the operator approves
-        (or a mandate covers it). The when and the what-next: playbook('snaffle')."""
+        target IPs (the policy targets). credential_id: a depot login (password, NT hash or AES
+        key) or ticket_id: a Kerberos ticket; a key or a ticket also needs domain_controller (the
+        DC's IP) and hostnames (IP -> the host's DNS name). min_triage: the lowest kept. shares:
+        only these, by name. The plan carries each hit's metadata with its loot_id; the text
+        around a match is a file item in the depot. Nothing runs until the operator approves (or
+        a mandate covers it). The when and the what-next: playbook('snaffle')."""
+        if (credential_id is None) == (ticket_id is None):
+            return {"error": "name exactly one login: credential_id (a depot password, NT hash or AES key) "
+                             "or ticket_id (a depot Kerberos ticket)"}
         try:
             plan = create_snaffle(harness.playbooks, hosts, username, credential_id, domain=domain,
-                                  min_triage=min_triage, shares=shares, requested_by="brain")
+                                  min_triage=min_triage, shares=shares, ticket_id=ticket_id,
+                                  domain_controller=domain_controller, hostnames=hostnames, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)

@@ -36,7 +36,8 @@ CAN = {"adaccount.AccountRequest", "delegation.DelegationRequest", "fileread.Fil
        "certipy.CertipyAdWriteRequest", "certipy.CertipyFindRequest", "certipy.CertipyReqRequest",
        "dacl.DaclRequest", "kerberoast.KerberoastRequest", "ldap_enum.LdapEnumRequest",
        "lsass.LsassRequest", "mssql.MssqlRequest", "nxc_reads.NxcReadRequest",
-       "shadowcred.ShadowCredRequest", "sharphound.SharphoundRequest", "esc5.Esc5Request"}
+       "shadowcred.ShadowCredRequest", "sharphound.SharphoundRequest", "esc5.Esc5Request",
+       "snaffle.SnaffleRequest"}
 
 
 def _requests() -> dict[str, type]:

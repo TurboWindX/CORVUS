@@ -591,10 +591,13 @@ class ReadFilesBody(BaseModel):
 class SnaffleBody(BaseModel):
     hosts: list[str]              # the hosts whose shares are classified (addresses): the policy targets
     username: str
-    credential_id: str            # a depot login that can read the shares: a password or an NT hash
+    credential_id: str | None = None  # a depot login that can read the shares: a password, an NT hash or an AES key
+    ticket_id: str | None = None      # or a depot Kerberos ticket, with domain_controller and hostnames
     domain: str | None = None
     min_triage: str = "yellow"    # the lowest triage kept: black | red | yellow | green
     shares: list[str] | None = None  # left out: every share the hosts list; given: only these, by name
+    domain_controller: str | None = None  # the DC's address: an AES key or a ticket logs in with Kerberos
+    hostnames: dict[str, str] | None = None  # address -> the host's DNS name, for a Kerberos login
 
 
 class ResolveBody(BaseModel):
@@ -1663,7 +1666,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         try:
             created = create_snaffle(
                 harness.playbooks, body.hosts, body.username, body.credential_id,
-                domain=body.domain, min_triage=body.min_triage, shares=body.shares, requested_by=who,
+                domain=body.domain, min_triage=body.min_triage, shares=body.shares,
+                ticket_id=body.ticket_id, domain_controller=body.domain_controller, hostnames=body.hostnames,
+                requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

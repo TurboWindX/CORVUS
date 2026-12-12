@@ -18,6 +18,7 @@ real host answers (list shares, list a directory, read a file). What is held dow
 from __future__ import annotations
 
 import datetime
+import os
 from pathlib import Path
 import queue
 import threading
@@ -433,7 +434,7 @@ def test_a_share_name_that_comes_back_with_its_terminator_is_cut_there():
                     {"shi1_netname": "ADMIN$\x00", "shi1_type": 0},                        # no comment field at all
                     {"shi1_netname": "plain", "shi1_type": 0, "shi1_remark": ""}]
 
-    host = sc.ImpacketHost("10.0.0.5", "u", "p", "CORP", False)
+    host = sc.ImpacketHost("10.0.0.5", sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5"))
     host.conn = Conn()
     assert host.list_shares() == [("scripts\x00", "the scripts\x00"), ("ADMIN$\x00", ""), ("plain", "")]   # as sent
     assert sc.clean("public\x00\x00") == "public" and sc.clean("plain") == "plain" and sc.clean("\x00") == ""
@@ -504,7 +505,7 @@ def test_the_share_codes_are_told_apart_by_what_the_host_answers():
                 raise self.answer
             return self.answer
 
-    host = sc.ImpacketHost("10.0.0.5", "u", "p", "CORP", False)
+    host = sc.ImpacketHost("10.0.0.5", sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5"))
     host.conn = Conn([1])
     assert host.share_exists("C$") is True
     host.conn = Conn(Refused(0xC00000CC))
@@ -559,10 +560,11 @@ def test_a_relay_runs_the_named_content_rules_in_their_order_and_a_bak_is_looked
 
 def test_the_login_url_and_the_command_line_the_plan_passes():
     got = sc.parse_url(r"smb2+ntlm-password://CORP\jdoe:P%40ss%3Aw%2Fd@10.0.0.5")
-    assert got == {"user": "jdoe", "secret": "P@ss:w/d", "domain": "CORP", "host": "10.0.0.5", "by_hash": False}
+    assert got == {"user": "jdoe", "secret": "P@ss:w/d", "domain": "CORP", "host": "10.0.0.5", "by_hash": False,
+                   "kerberos": None, "dc": None}
     local = sc.parse_url(r"smb2+ntlm-nt://jdoe:aabb@h")
-    assert local["by_hash"] is True and local["domain"] == "" and local["secret"] == "aabb"
-    for bad in ("smb2+kerberos+password://a:b@h", "smb2+ntlm-password://onlyuser@h", "file:///x"):
+    assert local["by_hash"] is True and local["domain"] == "" and local["secret"] == "aabb" and local["kerberos"] is None
+    for bad in ("smb2+kerberos://a:b@h", "smb2+kerberos+rc4://d\\a:b@h", "smb2+ntlm-password://onlyuser@h", "file:///x"):
         with pytest.raises(ValueError):
             sc.parse_url(bad)
     parsed = sc.build_parser().parse_args([
@@ -900,7 +902,7 @@ def test_a_file_is_opened_the_way_impacket_opens_one():
         def closeFile(self, treeId, fileId):
             calls.append(("close", treeId, fileId))
 
-    host = sc.ImpacketHost("10.0.0.5", "u", "p", "CORP", False)
+    host = sc.ImpacketHost("10.0.0.5", sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5"))
     host.conn = Conn()
     host.can_read("Users", "admin" + BS + "vault.kdbx")
     assert calls == [("tree", "Users"), ("open", 7, "admin" + BS + "vault.kdbx", 1, 7), ("close", 7, 9)]
@@ -1024,3 +1026,261 @@ def test_a_rule_directory_can_replace_the_default_set_or_be_laid_over_it(tmp_pat
     assert parsed.add_rules == str(custom) and parsed.rules == ""
     # main: a rule directory that is not there ends the run with the reason, before anything is asked of a host
     assert sc.main([r"--rules", str(tmp_path / "nowhere"), r"smb2+ntlm-nt://a:bb@127.0.0.1"]) == 1
+
+
+# -- Kerberos: the login, the controller's address, each host's name, and the failures in words ----------------
+
+
+def _login(scheme: str, secret: str = "") -> dict:
+    tail = ":" + secret if secret else ""
+    return sc.parse_url(("smb2+kerberos+%s://CORP" + BS + "jdoe%s@10.0.0.5") % (scheme, tail))
+
+
+def test_the_kerberos_logins_are_read_from_the_url_and_nothing_else():
+    password = _login("password", "P%40ss")
+    assert (password["user"], password["secret"], password["domain"], password["host"]) == ("jdoe", "P@ss", "CORP", "10.0.0.5")
+    assert password["kerberos"] == "password" and password["by_hash"] is False and password["dc"] is None
+    assert _login("nt", "ab" * 16)["kerberos"] == "nt"
+    key128, key256 = _login("aes128", "cd" * 16), _login("aes256", "cd" * 32)
+    assert (key128["kerberos"], key256["kerberos"]) == ("aes128", "aes256")
+    ticket = _login("ccache")
+    assert ticket == {"user": "jdoe", "secret": "", "domain": "CORP", "host": "10.0.0.5", "by_hash": False,
+                      "kerberos": "ccache", "dc": None}
+    # what is refused, before anything is asked of any host
+    for url, words in (
+            (r"smb2+kerberos+ccache://CORP\jdoe:x@10.0.0.5", "carries no secret"),
+            (r"smb2+kerberos+password://jdoe:x@10.0.0.5", "names the account's domain"),
+            (r"smb2+kerberos+password://CORP\jdoe@10.0.0.5", "user:secret"),
+            (r"smb2+kerberos+aes128://CORP\jdoe:cd@10.0.0.5", "AES128 key is 32 hex"),
+            (r"smb2+kerberos+aes256://CORP\jdoe:" + "cd" * 16 + "@10.0.0.5", "AES256 key is 64 hex"),
+            (r"smb2+kerberos+aes256://CORP\jdoe:" + "zz" * 32 + "@10.0.0.5", "64 hex")):
+        with pytest.raises(ValueError, match=words):
+            sc.parse_url(url)
+
+
+def test_each_host_is_named_for_a_kerberos_login_and_the_controller_is_an_address():
+    assert sc.host_names(" 10.0.0.5 = FS01.Corp.Example. ,10.0.0.6=fs02.corp.example") == {
+        "10.0.0.5": "fs01.corp.example", "10.0.0.6": "fs02.corp.example"}
+    assert sc.host_names("") == {}
+    for given, words in (("fs01=fs01.corp.example", "is not an address"),
+                         ("10.0.0.5=fs01", "is not a host's DNS name"),
+                         ("10.0.0.5=10.0.0.6", "is not a host's DNS name"),
+                         ("10.0.0.5=fs01.corp.example;rm", "is not a host's DNS name"),
+                         ("10.0.0.5", "is not a host's DNS name")):
+        with pytest.raises(ValueError, match=words):
+            sc.host_names(given)
+    hosts = ["10.0.0.5", "10.0.0.9"]
+    both = {"10.0.0.5": "fs01.corp.example", "10.0.0.9": "fs02.corp.example"}
+    # NTLM needs nothing of this, and refuses them: they would say the run is something it is not
+    ntlm = sc.parse_url(r"smb2+ntlm-password://CORP\jdoe:x@10.0.0.5")
+    assert ntlm["kerberos"] is None and sc.kerberos_needs(ntlm, hosts, None, {}) is None
+    refused = "--dc and --hostnames go with a Kerberos login only"
+    assert sc.kerberos_needs(ntlm, hosts, "10.0.0.1", {}) == refused
+    assert sc.kerberos_needs(ntlm, hosts, None, both) == refused     # the names alone, too
+    # a Kerberos login: the controller's address, and every host's name
+    need = sc.kerberos_needs(_login("ccache"), hosts, None, both)
+    assert need == "a Kerberos login needs --dc: the domain controller's address (this runner resolves no name)"
+    assert "is not one" in sc.kerberos_needs(_login("aes256", "cd" * 32), hosts, "dc01.corp.example", both)
+    need = sc.kerberos_needs(_login("ccache"), hosts, "10.0.0.1", {"10.0.0.5": "fs01.corp.example"})
+    assert need == ("a Kerberos login needs each host's DNS name, the one its service ticket is issued for: "
+                    "--hostnames 10.0.0.9=fs01.domain.example")
+    assert sc.kerberos_needs(_login("nt", "ab" * 16), hosts, "10.0.0.1", both) is None
+    assert sc.kerberos_needs(_login("aes128", "cd" * 16), hosts, "10.0.0.1", both) is None
+    # what is handed to impacket for each kind: the KDC by address, and only the one secret
+    for login, expected in ((_login("ccache"), {"password": "", "kdcHost": "10.0.0.1", "useCache": True}),
+                            (_login("aes256", "cd" * 32), {"password": "", "aesKey": "cd" * 32, "kdcHost": "10.0.0.1", "useCache": False}),
+                            (_login("aes128", "cd" * 16), {"password": "", "aesKey": "cd" * 16, "kdcHost": "10.0.0.1", "useCache": False}),
+                            (_login("nt", "ab" * 16), {"password": "", "nthash": "ab" * 16, "kdcHost": "10.0.0.1", "useCache": False}),
+                            (_login("password", "S3cret"), {"password": "S3cret", "kdcHost": "10.0.0.1", "useCache": False})):
+        login["dc"] = "10.0.0.1"
+        assert sc.kerberos_arguments(login) == expected, login["kerberos"]
+
+
+def test_the_session_is_opened_by_the_hosts_address_and_the_kerberos_ticket_is_asked_for_its_name(monkeypatch, tmp_path):
+    """ImpacketHost.connect, on a stand-in for impacket's SMBConnection with its signatures
+    (SMBConnection(remoteName, remoteHost, ..., sess_port, timeout), login(user, password, domain, lmhash, nthash),
+    kerberosLogin(user, password, domain, lmhash, nthash, aesKey, kdcHost, TGT, TGS, useCache)).
+    The session is made by the host's address; the name is the first argument because impacket asks
+    the ticket for cifs/<that> (CCache.parseFile(domain, user, 'cifs/%s' % self.getRemoteName()))."""
+    import sys
+    import types
+
+    made: dict = {}
+
+    class Conn:
+        def __init__(self, remoteName, remoteHost, sess_port=None, timeout=None):
+            made["session"] = (remoteName, remoteHost, sess_port, timeout)
+
+        def login(self, user, password, domain, lmhash="", nthash=""):
+            made["login"] = (user, password, domain, lmhash, nthash)
+
+        def kerberosLogin(self, user, password="", domain="", lmhash="", nthash="", aesKey="", kdcHost=None,
+                          TGT=None, TGS=None, useCache=True):
+            made["login"] = (user, password, domain, lmhash, nthash, aesKey, kdcHost, TGT, TGS, useCache)
+
+    stub = types.ModuleType("impacket.smbconnection")
+    stub.SMBConnection = Conn
+    monkeypatch.setitem(sys.modules, "impacket.smbconnection", stub)
+    cache = tmp_path / "krb5ccache"
+    cache.write_bytes(bytes([5, 4]) + b"ab")          # the file the runner writes for a ticket job
+    monkeypatch.setenv("KRB5CCNAME", str(cache))
+    # NTLM, as before: by the address, twice, and nothing of Kerberos
+    host = sc.ImpacketHost("10.0.0.5", sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5"), "fs01.corp.example")
+    host.connect()
+    assert made["session"] == ("10.0.0.5", "10.0.0.5", 445, 30) and made["login"] == ("u", "p", "CORP", "", "")
+    # a ticket: the name first, the address second, the cache read through KRB5CCNAME
+    login = _login("ccache")
+    login["dc"] = "10.0.0.1"
+    host = sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example")
+    host.connect()
+    assert made["session"] == ("fs01.corp.example", "10.0.0.5", 445, 30)
+    assert made["login"] == ("jdoe", "", "CORP", "", "", "", "10.0.0.1", None, None, True)
+    # a key: the key and the address of the KDC, and the cache not read
+    login = _login("aes256", "cd" * 32)
+    login["dc"] = "10.0.0.1"
+    sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example").connect()
+    assert made["login"] == ("jdoe", "", "CORP", "", "", "cd" * 32, "10.0.0.1", None, None, False)
+    login = _login("nt", "ab" * 16)
+    login["dc"] = "10.0.0.1"
+    sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example").connect()
+    assert made["login"] == ("jdoe", "", "CORP", "", "ab" * 16, "", "10.0.0.1", None, None, False)
+    # with no name given, the address stands in (and the run refuses that before coming here)
+    assert sc.ImpacketHost("10.0.0.5", login).name == "10.0.0.5"
+    ntlm = sc.parse_url(r"smb2+ntlm-password://CORP\jdoe:p@10.0.0.5")
+    assert sc.ImpacketHost("10.0.0.5", ntlm, "fs01.corp.example").name == "10.0.0.5"     # NTLM has no use for a name
+
+
+class KerberosError(Exception):
+    """What impacket raises for a Kerberos failure (krb5.kerberosv5.KerberosError): a code."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__("Kerberos SessionError: KDC_ERR_PREAUTH_FAILED(Preauthentication failed)")
+        self.code = code
+
+    def getErrorCode(self) -> int:
+        return self.code
+
+
+def test_a_kerberos_login_that_fails_is_said_in_plain_words_and_a_clock_skew_is_not_a_wrong_password():
+    login = _login("ccache")
+    login["dc"] = "10.0.0.1"
+    skew = sc.explain(KerberosError(37), login, "fs01.corp.example")
+    assert skew.startswith("the domain controller's clock and this runner's differ by more than five minutes")
+    assert "not a wrong secret" in skew and "bring this runner's clock into step" in skew and "Kerberos SessionError" in skew
+    assert sc.explain(KerberosError(44), login, "fs01.corp.example").startswith("the ticket is not valid yet")
+    assert "refused the secret" in sc.explain(KerberosError(24), login, "fs01.corp.example")
+    assert sc.explain(KerberosError(32), login, "fs01.corp.example").startswith("the ticket has expired")
+    # the two that are about names: the account's, and the host's
+    assert "no account named jdoe@CORP" in sc.explain(KerberosError(6), login, "fs01.corp.example")
+    said = sc.explain(KerberosError(7), login, "fs01.corp.example")
+    assert "no service named cifs/fs01.corp.example" in said and "not joined to the domain" in said
+    assert "does not serve the domain CORP" in sc.explain(KerberosError(10), login, "fs01.corp.example")
+    # a controller that cannot be reached
+    said = sc.explain(ConnectionRefusedError("[Errno 111] Connection refused"), login, "fs01.corp.example")
+    assert said.startswith("the domain controller at 10.0.0.1 did not answer on port 88") and "[Errno 111]" in said
+    assert "did not answer" in sc.explain(TimeoutError("timed out"), login, "fs01.corp.example")
+    assert "did not answer" in sc.explain(OSError("[Errno 113] No route to host"), login, "fs01.corp.example")
+    # an NTLM login is told as it was: its own text, and none of Kerberos' readings
+    plain = sc.explain(PermissionError("STATUS_LOGON_FAILURE"), sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5"), "x")
+    assert plain == "STATUS_LOGON_FAILURE"
+    # ... and a Kerberos code is read as one whoever raises it: an NTLM session never raises one
+    # (it has no KDC to ask), so there is no NTLM reading of it to prefer
+    assert "refused the secret" in sc.explain(KerberosError(24), sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5"), "x")
+
+
+def test_a_ticket_login_with_no_ticket_or_an_unreadable_one_is_said_to_be_that(monkeypatch, tmp_path):
+    """Seen on the lab's server, which is no domain controller: with no cache file impacket goes on
+    to ask the KDC with empty hands (and the line blamed the controller), and with a file that is
+    no cache it fails in an unpacking error. The runner's stand-in takes impacket's part."""
+    import struct
+    import sys
+    import types
+
+    made: dict = {}
+
+    class KerberosError(Exception):
+        def getErrorCode(self):
+            return 37
+
+    class Conn:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def kerberosLogin(self, user, password="", domain="", **kwargs):
+            made["asked"] = True
+            cache = os.environ.get("KRB5CCNAME")
+            if cache is None:
+                raise ConnectionRefusedError("[Errno 111] Connection refused")     # what the lab showed
+            if open(cache, "rb").read(6) != bytes([5, 4]) + b"ab":
+                raise struct.error("unpack requires a buffer of 4 bytes")
+            raise KerberosError()
+
+    stub = types.ModuleType("impacket.smbconnection")
+    stub.SMBConnection = Conn
+    monkeypatch.setitem(sys.modules, "impacket.smbconnection", stub)
+    monkeypatch.delenv("KRB5CCNAME", raising=False)
+    login = _login("ccache")
+    login["dc"] = "10.0.0.1"
+    # no file where KRB5CCNAME points (or no KRB5CCNAME at all): said, and impacket not asked
+    with pytest.raises(ValueError, match="no ticket: KRB5CCNAME names no file here"):
+        sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example").connect()
+    assert "asked" not in made
+    # a file that is no cache: said for what it is, with what the library said
+    (tmp_path / "cache").write_bytes(b"not a cache at all")
+    monkeypatch.setenv("KRB5CCNAME", str(tmp_path / "cache"))
+    with pytest.raises(ValueError, match="did not read as one .*unpack requires a buffer"):
+        sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example").connect()
+    # the KDC's own answer passes through to be read in words
+    (tmp_path / "cache").write_bytes(bytes([5, 4]) + b"ab")
+    with pytest.raises(KerberosError):
+        sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example").connect()
+    # and none of this touches a login by key: an error that is neither the KDC's nor the host's is
+    # raised as it came, with nothing said about a ticket
+    (tmp_path / "cache").write_bytes(b"not a cache at all")     # the stand-in fails on it for any login
+    keyed = _login("aes256", "cd" * 32)
+    keyed["dc"] = "10.0.0.1"
+    with pytest.raises(struct.error):
+        sc.ImpacketHost("10.0.0.5", keyed, "fs01.corp.example").connect()
+    # through the walk: one error line, in those words, and no result
+    monkeypatch.delenv("KRB5CCNAME", raising=False)
+    found: queue.Queue = queue.Queue()
+    session = sc.ImpacketHost("10.0.0.5", login, "fs01.corp.example")
+    try:
+        session.connect()
+    except Exception as exc:  # noqa: BLE001 -- as main() does
+        found.put(("error", sc.error_line("10.0.0.5", "could not log in: " + sc.explain(exc, login, session.name))))
+    assert queue_out(found) == ["ERROR\t10.0.0.5\tcould not log in: no ticket: KRB5CCNAME names no file here, "
+                                "and a ticket login is the cache it names"]
+
+
+def queue_out(found: queue.Queue) -> list[str]:
+    lines = []
+    while not found.empty():
+        lines.append(found.get()[1])
+    return lines
+
+
+def test_a_kerberos_run_that_lacks_something_ends_before_any_host_is_asked(capsys, monkeypatch):
+    def no_network(self) -> None:
+        raise AssertionError("the run reached a host: it should have ended at the command line")
+
+    monkeypatch.setattr(sc.ImpacketHost, "connect", no_network)
+    url = r"smb2+kerberos+ccache://CORP\jdoe@10.0.0.5"
+    cases = [
+        ([url], "needs --dc: the domain controller's address"),
+        (["--dc", "dc01.corp.example", url], "is not one"),
+        (["--dc", "10.0.0.1", url], "--hostnames 10.0.0.5=fs01.domain.example"),
+        (["--dc", "10.0.0.1", "--hostnames", "10.0.0.5=fs01", url], "is not a host's DNS name"),
+        (["--dc", "10.0.0.1", "--hostnames", "10.0.0.9=fs01.corp.example", url, "10.0.0.5", "10.0.0.9"],
+         "--hostnames 10.0.0.5=fs01.domain.example"),
+        (["--dc", "10.0.0.1", r"smb2+ntlm-password://CORP\jdoe:p@10.0.0.5"], "go with a Kerberos login only"),
+        (["--hostnames", "10.0.0.5=fs01.corp.example", r"smb2+ntlm-nt://CORP\jdoe:ab@10.0.0.5"], "go with a Kerberos login only"),
+        ([r"smb2+ntlm-password://CORP\jdoe:p@10.0.0.5", "--hostnames", "10.0.0.5=fs01.corp.example", "10.0.0.5"],
+         "go with a Kerberos login only"),
+        ([r"smb2+kerberos+password://jdoe:p@10.0.0.5"], "names the account's domain"),
+    ]
+    for argv, words in cases:
+        assert sc.main(argv) == 2, argv
+        assert words in capsys.readouterr().err, argv
+    parsed = sc.build_parser().parse_args(["--dc", "10.0.0.1", "--hostnames", "10.0.0.5=fs01.corp.example", url, "10.0.0.5"])
+    assert (parsed.dc, parsed.hostnames) == ("10.0.0.1", "10.0.0.5=fs01.corp.example")

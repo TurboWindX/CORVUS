@@ -64,8 +64,24 @@ is the authority for what it does):
   * A file of an SCCM content library is reported under the name of the pointer that led to it:
     its path column is the stored file's path, then `#_as_#`, then the pointer's path without
     `.INI` (so a hash-named file is read with the rules of a `Deploy.ps1`).
-  * Kerberos is not offered: this tool logs in with NTLM (a password or an NT hash) and refuses
-    anything else, rather than pass a login it has not seen work.
+  * Kerberos, on the convention of tools/fileread.py and tools/secretsdump.py: a password or an
+    NT hash is an NTLM login; an AES key (a depot `key`) or a ticket (a depot `ticket`) is a
+    Kerberos login, and then the plan also carries `domain_controller` (the DC's address: the job
+    asks the KDC there, and the runner checks that address like a host) and `hostnames` (each
+    host's DNS name: the ticket is for cifs/<name>). The classifier gets `--dc` and `--hostnames`,
+    and the URL says which: smb2+kerberos+aes128://, aes256://, or ccache:// (the ticket is
+    written into the job's workspace and named by KRB5CCNAME, as for every ticket job). NOT YET
+    RUN AGAINST A REAL DOMAIN (2026-12-12): built, and tested on stand-ins and at the command
+    line; the plan's own way to the range is for the pivot session's run on GOAD.
+  * What is refused, and why: a host given by its DNS name (scope and egress are checked on
+    addresses: give the address, and the name in `hostnames`); a controller given by name (the
+    runner resolves none); a Kerberos login without the account's domain (it is the realm, and
+    there is no local account in Kerberos); a key of another length than 32 or 64 hex; and the
+    Kerberos-only fields with a password or a hash. An RC4 key is not a kind the depot holds
+    apart from an NT hash: an NT hash is sent as NTLM.
+  * A Kerberos failure is said for what it is. A clock skew of more than five minutes is the
+    KDC's own refusal (error 37): the run's error line says it is the clocks and not the secret,
+    because the runner's clock is the host's clock.
 VERIFIED in the runner image against a Samba file server. First side by side with pySnaffler, the
 tool this plan ran before (it is no longer in the image): six lines, the same from both, the text
 around each match included; two lines were CORVUS's alone, both the rule set's doing -- it reads
@@ -110,7 +126,9 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .fileread import STARS, _check_domain, _check_hash, _check_host, _check_password, _check_username
+from .fileread import STARS, _check_aes, _check_dc_ip, _check_domain, _check_hash, _check_host, _check_password, _check_username
+from .ticketlogin import TicketLogin
+from .tickets import check_fqdn
 from .logins import sam
 from ..policy.scope import ActionClass
 
@@ -169,30 +187,54 @@ def _check_shares(value: list[str] | None) -> list[str] | None:
 # -- the request -------------------------------------------------------------------------------------------
 
 
+def _check_hostnames(value: dict[str, str] | None) -> dict[str, str] | None:
+    """address -> the host's DNS name, as a Kerberos ticket names it (cifs/<name>)."""
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("hostnames: name at least one host, or leave it out")
+    out: dict[str, str] = {}
+    for address, name in value.items():
+        out[str(_check_host(None, address))] = check_fqdn(name)
+    return out
+
+
 class SnaffleSpec(BaseModel):
     """The persistable part: everything but the login. The plan stores this and names one depot
-    item (a password or an NT hash); the engine reveals it at run time and calls to_request()."""
+    item -- a login (credential_id: a password, an NT hash or an AES key) or a Kerberos ticket
+    (ticket_id) -- and the engine reveals it at run time and calls to_request().
+
+    Two logins. A password or an NT hash is NTLM. An AES key or a ticket is Kerberos, and that one
+    needs the domain controller's address and every host's DNS name: the ticket is asked of the
+    KDC by address (the runner resolves no name) and issued for cifs/<the host's name>."""
 
     model_config = ConfigDict(extra="forbid")
 
     hosts: list[str] = Field(min_length=1, max_length=MAX_HOSTS)
     username: str
-    credential_id: str
-    domain: str | None = None      # omitted for a local account
+    credential_id: str | None = None   # a depot login: a password, an NT hash or an AES key
+    ticket_id: str | None = None       # a depot Kerberos ticket, with domain_controller and hostnames
+    domain: str | None = None      # omitted for a local account (an NTLM login only)
     min_triage: str = "yellow"     # black | red | yellow | green: the lowest triage kept
     shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)   # left out: every share the host lists
+    domain_controller: str | None = None      # the DC's address: a Kerberos login asks the KDC
+    hostnames: dict[str, str] | None = None   # address -> the host's DNS name, for a Kerberos login
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
     _realm = field_validator("domain")(classmethod(_check_domain))
     _user = field_validator("username")(classmethod(_check_username))
+    _dc = field_validator("domain_controller")(classmethod(_check_dc_ip))
+    _names = field_validator("hostnames")(_check_hostnames)
 
-    @field_validator("credential_id")
+    @field_validator("credential_id", "ticket_id")
     @classmethod
-    def _loot_id(cls, value: str) -> str:
+    def _loot_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         value = value.strip()
         if not _LOOT_ID.match(value):
-            raise ValueError("credential_id is a depot loot id")
+            raise ValueError("credential_id and ticket_id are depot loot ids")
         return value
 
     @field_validator("min_triage")
@@ -205,24 +247,39 @@ class SnaffleSpec(BaseModel):
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleSpec:
-        seen = {host.lower() for host in self.hosts}
-        if len(seen) != len(self.hosts):
+        if (self.credential_id is None) == (self.ticket_id is None):
+            raise ValueError("name exactly one login: credential_id (a password, NT hash or AES key) or ticket_id (a Kerberos ticket)")
+        if len({host.lower() for host in self.hosts}) != len(self.hosts):
             raise ValueError("each host once")
+        if self.hostnames is not None and set(self.hostnames) - set(self.hosts):
+            raise ValueError("hostnames names a host that is not among the hosts")
+        if self.domain_controller is not None and self.domain is None:
+            raise ValueError("a Kerberos login names the account's domain: give domain")
+        if self.ticket_id is not None and (self.domain_controller is None or not _all_named(self)):
+            raise ValueError("a Kerberos ticket needs domain_controller (the domain controller's address) and "
+                             "hostnames (each host's DNS name, which the ticket names it by)")
         return self
 
     def action_class(self) -> ActionClass:
         return ACTION_CLASS
 
     def to_request(self, **secret) -> SnaffleRequest:
+        if self.ticket_id is not None:
+            secret = {"use_ccache": True, **secret}  # the engine revealed ccache_b64
         return SnaffleRequest(
             hosts=self.hosts, username=self.username, domain=self.domain, min_triage=self.min_triage,
-            shares=self.shares, **secret,
+            shares=self.shares, domain_controller=self.domain_controller, hostnames=self.hostnames, **secret,
         )
 
 
-class SnaffleRequest(BaseModel):
+def _all_named(spec) -> bool:
+    return bool(spec.hostnames) and all(host in spec.hostnames for host in spec.hosts)
+
+
+class SnaffleRequest(TicketLogin, BaseModel):
     """A runnable run: the hosts, the login, the lowest triage kept, the shares to walk if not all
-    of them. Nothing a share holds rides this model."""
+    of them. Nothing a share holds rides this model. The login is one of four: a password, an NT
+    hash (both NTLM), an AES key, or a ticket (both Kerberos)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -231,46 +288,80 @@ class SnaffleRequest(BaseModel):
     domain: str | None = None
     min_triage: str = "yellow"
     shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)
+    domain_controller: str | None = None
+    hostnames: dict[str, str] | None = None
     max_hits: int = Field(default=MAX_HITS, ge=1, le=1000)
-    # exactly one login
+    # exactly one login (ccache_b64 comes with TicketLogin)
     password: str | None = None
     nt_hash: str | None = None
+    aes_key: str | None = None
+    use_ccache: bool = False
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
     _realm = field_validator("domain")(classmethod(_check_domain))
     _user = field_validator("username")(classmethod(_check_username))
+    _dc = field_validator("domain_controller")(classmethod(_check_dc_ip))
+    _names = field_validator("hostnames")(_check_hostnames)
     _pw = field_validator("password")(classmethod(_check_password))
     _nt = field_validator("nt_hash")(classmethod(_check_hash))
+    _aes = field_validator("aes_key")(classmethod(_check_aes))
     _triage = field_validator("min_triage")(SnaffleSpec._triage.__func__)
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleRequest:
-        if (self.password is None) == (self.nt_hash is None):
-            raise ValueError("give exactly one of: password or nt_hash")
+        kinds = [self.password is not None, self.nt_hash is not None, self.aes_key is not None, self.use_ccache]
+        if sum(kinds) != 1:
+            raise ValueError("give exactly one of: password, nt_hash, aes_key or a ticket (use_ccache with ccache_b64)")
         if len({host.lower() for host in self.hosts}) != len(self.hosts):
             raise ValueError("each host once")
+        if self.hostnames is not None and set(self.hostnames) - set(self.hosts):
+            raise ValueError("hostnames names a host that is not among the hosts")
+        if not self.kerberos():
+            if self.domain_controller is not None or self.hostnames is not None:
+                raise ValueError("domain_controller and hostnames go with a Kerberos login (an AES key or a ticket)")
+            return self
+        if self.domain is None:
+            raise ValueError("a Kerberos login names the account's domain: give domain (there is no local account in Kerberos)")
+        if self.domain_controller is None:
+            raise ValueError("a Kerberos login needs domain_controller: the domain controller's address (the runner resolves no name)")
+        if not _all_named(self):
+            missing = [host for host in self.hosts if not self.hostnames or host not in self.hostnames]
+            raise ValueError("a Kerberos login needs hostnames: each host's DNS name, which its service ticket names "
+                             "(missing: %s)" % ", ".join(missing[:3]))
         return self
 
     def action_class(self) -> ActionClass:
         return ACTION_CLASS
 
+    def kerberos(self) -> bool:
+        return self.use_ccache or self.aes_key is not None
+
     def url(self, mask: bool = False) -> str:
         """The connection string. The domain and the user are one field (`DOMAIN\\user`); the
-        secret is percent-encoded whole, so every character a password may hold survives asyauth's
-        unquote."""
+        secret is percent-encoded whole, so every character a password may hold survives the
+        classifier's unquote. A ticket rides no URL: the scheme says where it is (KRB5CCNAME)."""
         account = f"{self.domain}\\{sam(self.username)}" if self.domain else self.username
         if self.password is not None:
             secret = STARS if mask else quote(self.password, safe="")
-            scheme = "smb2+ntlm-password"
-        else:
+            scheme = "smb2+kerberos+password" if self.kerberos() else "smb2+ntlm-password"
+        elif self.nt_hash is not None:
             secret = STARS if mask else self.nt_hash
-            scheme = "smb2+ntlm-nt"
+            scheme = "smb2+kerberos+nt" if self.kerberos() else "smb2+ntlm-nt"
+        elif self.aes_key is not None:
+            secret = STARS if mask else self.aes_key
+            scheme = "smb2+kerberos+aes128" if len(self.aes_key) == 32 else "smb2+kerberos+aes256"
+        else:
+            return f"smb2+kerberos+ccache://{account}@{self.hosts[0]}"
         return f"{scheme}://{account}:{secret}@{self.hosts[0]}"
+
+    def named(self) -> str:
+        """The classifier's --hostnames: address=DNS name for every host, in the hosts' order."""
+        return ",".join(f"{host}={self.hostnames[host]}" for host in self.hosts)
 
     def login_secrets(self) -> set[str]:
         """The secret values the job itself logs in with, lower-cased."""
-        return {value.lower() for value in (self.password, self.nt_hash) if value}
+        return {value.lower() for value in (self.password, self.nt_hash, self.aes_key, self.ccache_b64) if value}
 
 
 # -- the command line ---------------------------------------------------------------------------------------
@@ -288,6 +379,8 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         "--maxfile", str(MAX_FILE_BYTES),
         "--chars-before-match", str(CONTEXT_CHARS), "--chars-after-match", str(CONTEXT_CHARS),
         *(["--shares", named] if named else []),
+        # a Kerberos login: the KDC by address, and each host by the name its ticket is for
+        *(["--dc", req.domain_controller, "--hostnames", req.named()] if req.kerberos() else []),
         "-b", base, "-o", out_dir,
         req.url(mask),
         *req.hosts,

@@ -1356,7 +1356,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         """Every way the login may be spelled in what the tool prints: as it is, in any letter
         case, and percent-encoded as the connection string carries it."""
         forms = set()
-        for value in (req.password, req.nt_hash):
+        for value in (req.password, req.nt_hash, req.aes_key):
             if value:
                 forms |= {value, value.lower(), value.upper(), quote(value, safe=""), quote(value.lower(), safe="")}
         return forms
@@ -2402,8 +2402,12 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         return [_address(req.host, "the host key scan needs the host")]
 
     def _snaffle_targets(req: snaffle.SnaffleRequest) -> list[str]:
-        """Only the hosts: the tool talks to their SMB and to nothing else."""
-        return [_address(host, "snaffle needs the hosts") for host in req.hosts]
+        """The hosts, and for a Kerberos login the domain controller too: the job asks the KDC."""
+        targets = [_address(host, "snaffle needs the hosts") for host in req.hosts]
+        if req.kerberos():
+            targets.append(_address(req.domain_controller,
+                                    "snaffle with a Kerberos login needs the domain controller"))
+        return targets
 
     def _secretsdump_targets(req: secretsdump.SecretsDumpRequest) -> list[str]:
         """The host, and for a Kerberos login the domain controller too: the job talks to the KDC."""
@@ -2772,7 +2776,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         return _start("snaffle", snaffle.render_command(request),
                       lambda job, wd: run_snaffle(job, wd, request, egress),
                       initial={"hosts": request.hosts, "hits": [], "counts": {}, "total": 0, "eligible": 0,
-                               "truncated": False, "stats": ""})
+                               "truncated": False, "stats": ""},
+                      ticket=request.ccache_b64)     # a ticket login: into the workspace, as KRB5CCNAME names
 
     @app.post("/secretsdump")
     async def create_secretsdump(request: secretsdump.SecretsDumpRequest) -> dict:
