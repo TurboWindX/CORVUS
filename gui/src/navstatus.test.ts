@@ -59,6 +59,7 @@ describe("deriveNavIndicators", () => {
       waiting: ["p1", "p2"],
       running: [],
       findings: { proposed: 3, confirmed: 1 },
+      harness_issues: 2,
     } as unknown as Mission;
 
     const keptPlan = makePlan({
@@ -117,6 +118,7 @@ describe("deriveNavIndicators", () => {
     expect(ind["Left open"]).toMatchObject({ label: "1", tone: "ask" });
     expect(ind.Advisories).toMatchObject({ label: "2", tone: "ask" });
     expect(ind.Findings).toMatchObject({ label: "3", tone: "muted" });
+    expect(ind.Evidence).toMatchObject({ label: "2", tone: "ask" });
     expect(ind.Network).toMatchObject({ dot: true, tone: "allow" });
     expect(ind.Autonomy).toMatchObject({ label: "L2", tone: "ask" });
   });

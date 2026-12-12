@@ -205,6 +205,7 @@ export interface Mission {
   unidentified_services: number;
   waiting: string[];
   running: string[];
+  harness_issues?: number;
   chips: { label: string; text: string }[];
 }
 
@@ -526,6 +527,7 @@ export interface Evidence {
   intact: boolean;
   first_bad_seq: number | null;
   records: EvidenceRecord[];
+  open_harness_issues?: EvidenceRecord[];
 }
 
 // The operator session lives in this tab only and ends when the tab closes.

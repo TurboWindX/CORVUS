@@ -1,4 +1,4 @@
-import { Evidence, EvidenceRecord, usePoll } from "./api";
+import { api, Evidence, EvidenceRecord, usePoll } from "./api";
 
 const text = (value: unknown) => (Array.isArray(value) ? value.join(", ") : String(value ?? ""));
 
@@ -56,6 +56,10 @@ function summary({ kind, payload: p }: EvidenceRecord): string {
       return `${text(p.items)} items destroyed`;
     case "mandate_revoked":
       return `${text(p.mandate)}: ${text(p.reason)}`;
+    case "harness_issue":
+      return `[${text(p.kind)}]${p.tool ? ` ${text(p.tool)}` : ""}${p.plan ? ` (${text(p.plan)})` : ""}: ${text(p.detail)}`;
+    case "harness_issues_acknowledged":
+      return `${text(p.count)} issue(s) acknowledged`;
     default:
       return Object.entries(p)
         .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`)
@@ -63,9 +67,24 @@ function summary({ kind, payload: p }: EvidenceRecord): string {
   }
 }
 
-export function EvidenceTab() {
-  const { data } = usePoll<Evidence>("/evidence?limit=300", 3000);
+export function EvidenceTab({
+  act,
+  signedIn,
+}: {
+  act?: (fn: () => Promise<unknown>) => Promise<void>;
+  signedIn?: boolean;
+} = {}) {
+  const { data, refresh } = usePoll<Evidence>("/evidence?limit=300", 3000);
   if (!data) return <div className="empty">Loading…</div>;
+  const openIssues = data.open_harness_issues ?? [];
+
+  const acknowledgeIssues = () => {
+    if (!act) return;
+    void act(async () => {
+      await api("/evidence/issues/ack", {});
+      await refresh();
+    });
+  };
 
   return (
     <div className="evidence">
@@ -74,6 +93,33 @@ export function EvidenceTab() {
           ? "Hash chain intact: no record has been edited or removed."
           : `Hash chain broken at record ${data.first_bad_seq}. The log was modified.`}
       </div>
+      {openIssues.length > 0 && (
+        <section className="card" style={{ marginBottom: "0.75rem", borderColor: "var(--ask)" }}>
+          <div className="card-head">
+            <strong>
+              {openIssues.length} harness issue{openIssues.length === 1 ? "" : "s"} reported
+            </strong>
+            <span className="muted">flagged by Raven or Crows for operator review</span>
+            {signedIn && act && (
+              <button type="button" style={{ marginLeft: "auto" }} onClick={acknowledgeIssues}>
+                Acknowledge all
+              </button>
+            )}
+          </div>
+          <ul style={{ margin: "0.5rem 0 0", paddingLeft: "1.2rem" }}>
+            {openIssues.map((issue) => (
+              <li key={issue.seq} style={{ marginBottom: "0.3rem" }}>
+                <span className="badge ask" style={{ marginRight: "0.4rem" }}>
+                  {text(issue.payload.kind)}
+                </span>
+                <strong>{issue.operator}</strong>
+                {issue.payload.tool ? ` · ${text(issue.payload.tool)}` : ""}
+                {issue.payload.plan ? ` (${text(issue.payload.plan)})` : ""}: {text(issue.payload.detail)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <table>
         <thead>
           <tr>

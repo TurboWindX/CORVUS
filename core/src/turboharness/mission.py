@@ -148,6 +148,7 @@ def mission_report(
     kind: str = "client",
     authorization: dict | None = None,
     objective: dict | None = None,
+    harness_issues: int = 0,
 ) -> dict:
     ranges, hosts = coverage.get("ranges", []), coverage.get("hosts", [])
     waiting = [p.id for p in plans if p.status in (PlanStatus.pending_approval, PlanStatus.waiting_output)]
@@ -295,6 +296,7 @@ def mission_report(
         "unidentified_services": unknown,
         "waiting": waiting,
         "running": running,
+        "harness_issues": int(harness_issues),
         "chips": chips[:5],
     }
 

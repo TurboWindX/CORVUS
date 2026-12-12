@@ -98,7 +98,7 @@ the repository root is for developing the harness itself.
 `scope_check`, `scan_plan`, `plan_status`, `list_plans`, `discovered_hosts`,
 `host_details`, `coverage`, `evidence_search`, `finding_propose`, `list_findings`,
 `autonomy_status`, `resume_brief`, `loot_list`, `loot_get`, `loot_add_from_evidence`,
-`directory_summary`, `directory_object`, `escalation_paths`, `objective_status`, `network_status`,
+`directory_summary`, `directory_object`, `escalation_paths`, `objective_status`, `network_status`, `harness_issue`,
 `playbook`, `addcomputer`, `coerce`, `cert_auth`, `mssql`, `gettgt`, `nxc_reads`, `ad_account`, `adcs_esc5`, `dns_records`, `gpo_abuse`,
 `collect_directory`, `resolve_hosts`, `crack`, `read_files`, and the Active Directory tools below.
 Skill: `network-scan`.
@@ -148,8 +148,9 @@ the operator signed covers it. Then read the outcome with `plan_status`.
 - **Secrets do not come back in the answer.** Recovered hashes, passwords, keys and tickets go to
   the depot; the answer carries counts and account names. Look them up with `loot_list`.
 - **A refusal about an argument is a harness defect.** If a plan fails because a tool rejected a
-  flag, a module or an option, say so plainly: that is a bug in the harness and the operator needs
-  to hear of it. Do not reword the arguments to get past it.
+  flag, a module or an option, say so plainly and record it with `harness_issue`: that is a bug in
+  the harness and the operator needs to hear of it (especially during unattended L2/L3 runs). Do not
+  reword the arguments to get past it.
 
 What reads (creates nothing, changes nothing):
 

@@ -37,11 +37,25 @@ class EvidenceLog:
         self._seq = 0
         self._prev = GENESIS
         self._good_end = 0
+        self._open_issues: list[dict[str, Any]] = []
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             for record in self._iter():
                 self._seq, self._prev = record["seq"], record["hash"]
+                self._track_issue(record)
             self._heal()
+
+    def _track_issue(self, record: dict[str, Any]) -> None:
+        kind = record.get("kind")
+        if kind == "harness_issue":
+            self._open_issues.append(record)
+        elif kind == "harness_issues_acknowledged":
+            self._open_issues.clear()
+
+    def open_harness_issues(self) -> list[dict[str, Any]]:
+        """Unacknowledged `harness_issue` records (newest first)."""
+        with self._lock:
+            return list(reversed(self._open_issues))
 
     def _iter(self):
         """Yield each record, by byte, so a crash fragment can be told from tampering.
@@ -106,6 +120,7 @@ class EvidenceLog:
             with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
                 handle.write(json.dumps(record, ensure_ascii=True) + "\n")
             self._seq, self._prev = record["seq"], record["hash"]
+            self._track_issue(record)
             return record
 
     def read(self, limit: int | None = None) -> list[dict[str, Any]]:

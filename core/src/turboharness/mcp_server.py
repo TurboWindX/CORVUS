@@ -2215,6 +2215,59 @@ def build_mcp(
             "crows": framed_crows,
         }
 
+    _HARNESS_ISSUE_KINDS = (
+        "argument_defect",
+        "tool_error",
+        "missing_capability",
+        "blocked_unattended",
+        "other",
+    )
+    _MAX_OPEN_HARNESS_ISSUES = 50
+
+    @tool
+    async def harness_issue(
+        kind: str,
+        detail: str,
+        tool_name: str | None = None,
+        plan_id: str | None = None,
+    ) -> dict:
+        """Flag a harness defect, argument rejection, or unattended blocker for the operator.
+
+        Writes to `evidence.jsonl` and raises a badge in the GUI. Usable by Raven and Crows.
+        `kind`: one of `argument_defect`, `tool_error`, `missing_capability`,
+        `blocked_unattended`, `other`. `detail`: short plain description (max 600 chars).
+        """
+        k = (kind or "").strip()
+        if k not in _HARNESS_ISSUE_KINDS:
+            return {
+                "error": f"unknown kind {k!r}; expected one of: {', '.join(_HARNESS_ISSUE_KINDS)}"
+            }
+        text = (detail or "").strip()
+        if not text:
+            return {"error": "detail is required"}
+        if len(harness.evidence.open_harness_issues()) >= _MAX_OPEN_HARNESS_ISSUES:
+            return {
+                "error": f"too many unacknowledged harness issues ({_MAX_OPEN_HARNESS_ISSUES}); wait for operator review"
+            }
+        lease = current_crow()
+        payload: dict[str, Any] = {
+            "kind": k,
+            "detail": text[:600],
+            "tool": (tool_name or "").strip()[:80] or None,
+            "plan": (plan_id or "").strip()[:64] or None,
+        }
+        if lease is not None:
+            payload["crow"] = lease.crow_id
+            payload["murder"] = lease.murder_id
+        who = f"crow:{lease.name}" if lease is not None else "brain"
+        rec = harness.evidence.append("harness_issue", payload, operator=who)
+        return {
+            "recorded": True,
+            "seq": rec["seq"],
+            "kind": k,
+            "open_issues": len(harness.evidence.open_harness_issues()),
+        }
+
     @tool
     async def network_status() -> dict:
         """What the runner can reach compared with the scope, and the kill switch state."""

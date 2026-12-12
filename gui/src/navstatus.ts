@@ -119,6 +119,16 @@ export function deriveNavIndicators(input: NavStatusInput): Record<string, NavIn
     };
   }
 
+  // Evidence: unacknowledged harness issues reported by Raven or Crows during unattended runs.
+  const harnessIssues = mission?.harness_issues ?? 0;
+  if (harnessIssues > 0) {
+    out.Evidence = {
+      label: String(harnessIssues),
+      tone: "ask",
+      title: `${harnessIssues} unacknowledged harness issue${harnessIssues === 1 ? "" : "s"} reported by the assistant`,
+    };
+  }
+
   // Advisories: surface only high-signal unreviewed CVE/KEV matches (exact version or KEV with EPSS >= 50%).
   const highSignal = intel?.matches_summary?.unreviewed_high_signal ?? 0;
   if (highSignal > 0) {

@@ -2251,6 +2251,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             kind=harness.config.kind.value,
             authorization=harness.config.authorization.model_dump(),
             objective=harness.objective(),
+            harness_issues=len(harness.evidence.open_harness_issues()),
         )
 
     @app.get("/api/objective")
@@ -2688,7 +2689,24 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     async def evidence(limit: int = 200) -> dict:
         intact, bad = harness.evidence.verify()
         records = harness.evidence.read(limit=max(1, min(limit, 2000)))
-        return {"intact": intact, "first_bad_seq": bad, "records": records[::-1]}
+        return {
+            "intact": intact,
+            "first_bad_seq": bad,
+            "records": records[::-1],
+            "open_harness_issues": harness.evidence.open_harness_issues(),
+        }
+
+    @app.post("/api/evidence/issues/ack")
+    async def ack_harness_issues(who: str = Depends(operator)) -> dict:
+        open_issues = harness.evidence.open_harness_issues()
+        if not open_issues:
+            return {"acknowledged": 0}
+        harness.evidence.append(
+            "harness_issues_acknowledged",
+            {"count": len(open_issues), "through_seq": open_issues[0]["seq"]},
+            operator=who,
+        )
+        return {"acknowledged": len(open_issues)}
 
     # MCP endpoint for the brain, served at /mcp on the same port.
     app.router.routes.extend(mcp_app.routes)
