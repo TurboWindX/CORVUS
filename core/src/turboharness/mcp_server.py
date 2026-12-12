@@ -10,6 +10,7 @@ import contextlib
 import functools
 import inspect
 import secrets
+import time
 from collections.abc import Awaitable, Callable
 
 from mcp.server.mcpserver import MCPServer
@@ -18,7 +19,7 @@ from .depot import DepotError
 from .exploration import build_exploration_graph
 from .findings import FindingError
 from .knowledge import KnowledgeError
-from .models import Plan, Transport
+from .models import Plan, PlanStatus, Transport
 from .murder import MurderError, current_crow
 from .playbooks.acting_kerberoast import create_kerberoast
 from .playbooks.acting_spray import create_spray
@@ -208,6 +209,16 @@ def _plan_view(plan: Plan, gui_url: str) -> dict:
                 f"output file in the GUI: {gui_url}"
             ),
         }.get(plan.status.value),
+        **(
+            {
+                "wait_hint": (
+                    "This plan is running asynchronously. End your turn now — do NOT poll "
+                    "plan_status in a loop; the harness automatically wakes you when it finishes."
+                )
+            }
+            if plan.status in (PlanStatus.approved, PlanStatus.running)
+            else {}
+        ),
     }
 
 
@@ -1200,27 +1211,32 @@ def build_mcp(
 
     @tool
     async def ticketer(kind: str, domain: str, domain_sid: str, username: str,
-                       credential_id: str, spn: str | None = None,
+                       credential_id: str | None = None,
+                       key_ids: list[str] | None = None, login_id: str | None = None,
+                       auth_user: str | None = None, impersonate: str | None = None,
+                       spn: str | None = None,
                        extra_sid: str | None = None, groups: list[str] | None = None,
                        user_id: int | None = None, dc_ip: str | None = None) -> dict:
-        """Forge a Kerberos ticket offline (MITRE T1558.001 golden, T1558.002 silver).
+        """Forge a Kerberos ticket (MITRE T1558.001 golden, T1558.002 silver).
 
-        kind golden: a TGT from the krbtgt key (no spn). silver: a service ticket from a service
-        account's key (spn required). trust: an inter-realm ticket from a trust key, the hash of
-        the account named for the other domain in this one (spn krbtgt/<that domain>).
-        extra_sid, groups, user_id (golden and trust): what the PAC claims beyond the account.
+        golden: TGT from the krbtgt key (no spn). silver: service ticket from a service account's
+        key (spn required). trust: inter-realm ticket from a trust key (spn krbtgt/<domain>).
+        diamond: ask the KDC for a real ticket as a valid account, replace its PAC, re-sign it.
+        sapphire: the same with a powerful account's S4U2self+U2U PAC (impersonate; both keys,
+        the login's password, user_id). extra_sid/groups/user_id set what the PAC claims.
         Order and what each is for: playbook("ticketer").
 
-        The signing key is a depot item (credential_id), revealed at run time and masked in every
-        logged command. The forged ccache goes to the depot as a `ticket` item. Offline; intrusive.
-        domain, domain_sid: the domain that signed the key. dc_ip: optional policy target.
-
-        Approve (or an intrusive-class mandate), then check plan_status."""
+        Offline kinds name one signing-key item as credential_id. diamond/sapphire name key_ids
+        and the requester's login_id/auth_user; dc_ip is required (they contact the DC).
+        Secrets are revealed at run time and masked; the forged ccache becomes a depot `ticket`.
+        Intrusive. Approve (or an intrusive mandate), then check plan_status."""
         try:
             plan = create_ticketer(harness.playbooks, kind=kind, domain=domain,
                                    domain_sid=domain_sid, username=username,
-                                   credential_id=credential_id, spn=spn, dc_ip=dc_ip,
-                                   requested_by="brain")
+                                   credential_id=credential_id, key_ids=key_ids, login_id=login_id,
+                                   auth_user=auth_user, impersonate=impersonate,
+                                   spn=spn, extra_sid=extra_sid, groups=groups, user_id=user_id,
+                                   dc_ip=dc_ip, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)
@@ -1544,12 +1560,33 @@ def build_mcp(
             return {"error": str(exc)}
         return {"pivot": pivot_session.session_view(session)}
 
+    _plan_poll_at: dict[str, float] = {}
+    _PLAN_POLL_COOLDOWN_S = 15.0
+
     @tool
     async def plan_status(plan_id: str) -> dict:
-        """Current state of a plan and its steps."""
+        """Current state of a plan and its steps. Never poll in a loop while status is running or
+        approved: end your turn and the harness notifies you when it finishes."""
         plan = harness.store.plans.get(plan_id)
         if plan is None:
             return {"error": f"unknown plan: {plan_id}"}
+        if plan.status in (PlanStatus.approved, PlanStatus.running):
+            now = time.monotonic()
+            last = _plan_poll_at.get(plan_id)
+            if last is not None and (now - last) < _PLAN_POLL_COOLDOWN_S:
+                return {
+                    "plan_id": plan.id,
+                    "title": plan.title,
+                    "status": plan.status.value,
+                    "throttled": True,
+                    "wait_hint": (
+                        "STOP POLLING: this plan is still running (already checked <15s ago). "
+                        "End your turn now; the harness automatically wakes you when it finishes."
+                    ),
+                }
+            _plan_poll_at[plan_id] = now
+        else:
+            _plan_poll_at.pop(plan_id, None)
         return _plan_view(plan, gui_url)
 
     @tool
@@ -2171,6 +2208,10 @@ def build_mcp(
         out = {
             "murder_id": res.get("murder_id") or mid,
             "crows": res.get("crows") or [],
+            "wait_hint": (
+                "Crows run asynchronously. End your turn now — do NOT poll murder_results "
+                "in a loop; the harness automatically wakes you when the murder finishes."
+            ),
         }
         if crow_limits:
             out["crow_limits"] = {

@@ -160,3 +160,44 @@ def test_migrated_playbooks_carry_tradecraft(settings, runner):
         assert tc.prerequisites, f"{pid} tradecraft has no prerequisites"
     assert registry["adcs_exploit"].tradecraft.selection, "adcs_exploit should list ESC selection"
     assert registry["adcs_adwrite"].tradecraft.selection, "adcs_adwrite should list variant selection"
+
+
+def test_plan_status_returns_wait_hint_and_throttles_busy_polling(settings, runner):
+    from datetime import datetime, timezone
+    from turboharness.models import Plan, PlanStatus, Transport
+
+    h = Harness(settings, runner=runner)
+    mcp = build_mcp(h)
+    plan = Plan(
+        id="plan-running-1",
+        kind="network_scan",
+        playbook="network_scan",
+        title="Scan lab",
+        action_class="active_safe",
+        status=PlanStatus.running,
+        transport=Transport.execute,
+        profile="careful",
+        requested_targets=["10.213.77.10"],
+        targets=["10.213.77.10/32"],
+        scope=[],
+        created=datetime(2026, 12, 12, 13, 0, tzinfo=timezone.utc),
+        steps=[],
+    )
+    h.store.plans[plan.id] = plan
+
+    first = _call(mcp, "plan_status", plan_id=plan.id)
+    assert first["status"] == "running"
+    assert "do NOT poll" in first["wait_hint"]
+    assert "throttled" not in first
+
+    # Immediate re-poll while still running gets a compact throttled stop-polling response.
+    second = _call(mcp, "plan_status", plan_id=plan.id)
+    assert second["throttled"] is True
+    assert "STOP POLLING" in second["wait_hint"]
+
+    # Once finished, reading status is never throttled and wait_hint disappears.
+    plan.status = PlanStatus.done
+    done = _call(mcp, "plan_status", plan_id=plan.id)
+    assert done["status"] == "done"
+    assert "throttled" not in done
+    assert "wait_hint" not in done
