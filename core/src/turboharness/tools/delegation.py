@@ -74,6 +74,8 @@ class Operation(str, Enum):
     unconstrained = "unconstrained"  # findDelegation: detection-only (abuse is out of module scope)
     rbcd = "rbcd"                    # rbcd.py: write msDS-AllowedToActOnBehalfOfOtherIdentity (AD-write)
     rbcd_remove = "rbcd_remove"      # rbcd.py: -action remove, our delegate_from only (closes a kept write)
+    addspn = "addspn"                # addspn.py: add an SPN to an account (AD write; revert -r)
+    dnstool = "dnstool"              # dnstool.py: add an AD-integrated A record (AD write; revert remove)
     constrained = "constrained"      # getST -spn -impersonate: S4U2self+S4U2proxy as a victim (ticket)
     s4u2self = "s4u2self"            # getST -spn -impersonate -self: S4U2self only (ticket)
     request = "request"              # getST -spn -k -no-pass: a service ticket asked with a HELD ticket
@@ -82,12 +84,16 @@ class Operation(str, Enum):
 _READ_OPS = (Operation.enum, Operation.unconstrained)      # findDelegation, auth_traverse
 _TICKET_OPS = (Operation.constrained, Operation.s4u2self)  # getST with S4U, intrusive
 _GETST_OPS = (Operation.constrained, Operation.s4u2self, Operation.request)  # every getST run
+# writes that leave directory state: recorded with a revert hint, and reverted unless kept
+_WRITE_OPS = (Operation.rbcd, Operation.addspn, Operation.dnstool)
 # which op needs which binary: used by the runner to pick the example script.
 BINARY = {
     Operation.enum: "findDelegation.py",
     Operation.unconstrained: "findDelegation.py",
     Operation.rbcd: "rbcd.py",
     Operation.rbcd_remove: "rbcd.py",
+    Operation.addspn: "addspn.py",
+    Operation.dnstool: "dnstool.py",
     Operation.constrained: "getST.py",
     Operation.s4u2self: "getST.py",
     Operation.request: "getST.py",
@@ -137,6 +143,10 @@ class DelegationRequest(BaseModel):
     keep: bool = False
     delegate_from: str | None = None  # -delegate-from: attacker-controlled account (often a computer $)
     delegate_to: str | None = None    # -delegate-to: victim object whose RBCD attribute is written
+
+    # addspn / dnstool (AD writes): the record they add, and the account the SPN goes on
+    record_fqdn: str | None = None   # dnstool -r: the A record's FQDN
+    record_ip: str | None = None     # dnstool -d: the address it points at
 
     # constrained / s4u2self (getST): the victim to impersonate and the service ticket target
     impersonate: str | None = None    # -impersonate: the victim identity to mint a ticket AS
@@ -206,6 +216,27 @@ class DelegationRequest(BaseModel):
                 raise ValueError("dc_ip: an IP address or a hostname")
         return value
 
+    @field_validator("record_fqdn")
+    @classmethod
+    def _record(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().rstrip(".").lower()
+        if not _FQDN.match(value) or value.replace(".", "").isdigit():
+            raise ValueError("record_fqdn: a DNS name (the A record's owner), not an address")
+        return value
+
+    @field_validator("record_ip")
+    @classmethod
+    def _record_ip(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            raise ValueError("record_ip: the IPv4 address the record points at") from None
+
     @field_validator("password")
     @classmethod
     def _password(cls, value: str | None) -> str | None:
@@ -253,6 +284,20 @@ class DelegationRequest(BaseModel):
         if self.operation in (Operation.rbcd, Operation.rbcd_remove):
             if not self.delegate_from or not self.delegate_to:
                 raise ValueError(f"{self.operation.value} needs delegate_from (attacker) and delegate_to (victim)")
+        elif self.operation is Operation.addspn:
+            if not self.delegate_to or not self.spn:
+                raise ValueError("addspn needs delegate_to (the account) and spn (what to add)")
+            if self.aes_key is not None or self.use_ccache:
+                raise ValueError("addspn takes a password or an NT hash, not an AES key or a ticket")
+            if self.record_fqdn or self.record_ip:
+                raise ValueError("record_fqdn and record_ip are the dnstool operation's")
+        elif self.operation is Operation.dnstool:
+            if not self.record_fqdn or not self.record_ip:
+                raise ValueError("dnstool needs record_fqdn and record_ip")
+            if self.delegate_to or self.spn:
+                raise ValueError("dnstool adds a DNS record: delegate_to and spn are addspn's")
+            if self.use_ccache:
+                raise ValueError("dnstool takes a password, NT hash or AES key")
         elif self.operation in _TICKET_OPS:
             if not self.impersonate:
                 raise ValueError(f"{self.operation.value} needs impersonate (the victim to mint a ticket as)")
@@ -273,8 +318,8 @@ class DelegationRequest(BaseModel):
         if self.operation not in _GETST_OPS and (self.altservice or self.additional_ticket
                                                   or self.force_forwardable):
             raise ValueError("altservice/additional_ticket/force_forwardable only apply to getST ops")
-        if self.keep and self.operation != Operation.rbcd:
-            raise ValueError("keep only applies to rbcd")
+        if self.keep and self.operation not in _WRITE_OPS:
+            raise ValueError("keep only applies to the writing operations (rbcd, addspn, dnstool)")
         return self
 
     def action_class(self) -> ActionClass:
@@ -313,6 +358,8 @@ class DelegationSpec(BaseModel):
     keep: bool = False
     impersonate: str | None = None
     spn: str | None = None
+    record_fqdn: str | None = None
+    record_ip: str | None = None
     altservice: str | None = None
     additional_ticket: str | None = None
     force_forwardable: bool = False
@@ -323,6 +370,8 @@ class DelegationSpec(BaseModel):
     _spn = field_validator("spn", "altservice")(DelegationRequest._spn.__func__)
     _additional_ticket = field_validator("additional_ticket")(DelegationRequest._additional_ticket.__func__)
     _dc_ip = field_validator("dc_ip")(DelegationRequest._dc_ip.__func__)
+    _record = field_validator("record_fqdn")(DelegationRequest._record.__func__)
+    _record_ip = field_validator("record_ip")(DelegationRequest._record_ip.__func__)
 
     @field_validator("credential_id")
     @classmethod
@@ -343,6 +392,7 @@ class DelegationSpec(BaseModel):
             use_ccache=auth.pop("use_ccache"), target_user=self.target_user,
             include_disabled=self.include_disabled, delegate_from=self.delegate_from,
             delegate_to=self.delegate_to, keep=self.keep, impersonate=self.impersonate, spn=self.spn,
+            record_fqdn=self.record_fqdn, record_ip=self.record_ip,
             altservice=self.altservice, additional_ticket=self.additional_ticket,
             force_forwardable=self.force_forwardable, **auth,
         )
@@ -406,6 +456,12 @@ def build_argv(req: DelegationRequest, *, mask: bool = False) -> list[str]:
         argv += _auth_argv(req, mask=mask)
         return _guard(argv, exempt=exempt)
 
+    if req.operation is Operation.addspn:
+        return _addspn_argv(req, mask=mask)
+
+    if req.operation is Operation.dnstool:
+        return _dnstool_argv(req, mask=mask)
+
     if req.operation is Operation.request:
         # getST.py  identity  -spn S  [-altservice X]  -k -no-pass -dc-ip D: a service ticket for
         # the login itself, asked with the ticket the runner placed (no S4U, nothing impersonated)
@@ -450,6 +506,66 @@ def build_rbcd_revert_argv(req: DelegationRequest, *, mask: bool = False) -> lis
 def render_command(req: DelegationRequest) -> str:
     """The masked command line (example name + argv) for the operator to run by hand."""
     return " ".join([BINARY[req.operation], *build_argv(req, mask=True)])
+
+
+def _addspn_argv(req: DelegationRequest, *, mask: bool = False, remove: bool = False) -> list[str]:
+    """addspn.py: -u DOMAIN\\user, -p <password|LM:NT>, -t <account>, -s <spn> ([ -r ]), <DC>.
+    (AES keys and tickets are not addspn logins; the request model refuses them.)"""
+    identity = f"{req.domain}\\{req.username}"
+    secret = _STARS if mask else (req.password if req.password is not None else req._hashes())
+    argv = ["addspn.py", "-u", identity, "-p", secret, "-t", req.delegate_to, "-s", req.spn]
+    if remove:
+        argv.append("-r")
+    argv.append(req.dc_ip)
+    exempt = {identity, secret, _STARS, req.delegate_to, req.spn, req._hashes() if req.nt_hash else None}
+    exempt.discard(None)  # type: ignore[arg-type]
+    return _guard(argv, exempt=exempt)
+
+
+def _dnstool_argv(req: DelegationRequest, *, mask: bool = False, remove: bool = False) -> list[str]:
+    """dnstool.py: -u DOMAIN\\user, -p <password|LM:NT> or -aesKey, -r <fqdn>, -a add|ldapdelete,
+    -d <ip>, <DC>. The revert of an added record is ldapdelete of that record (`remove` only marks
+    it for cleanup and leaves it in the zone)."""
+    identity = f"{req.domain}\\{req.username}"
+    if req.aes_key is not None:
+        login = ["-aesKey", _STARS if mask else req.aes_key]
+    else:
+        secret = _STARS if mask else (req.password if req.password is not None else req._hashes())
+        login = ["-p", secret]
+    argv = ["dnstool.py", "-u", identity, *login, "-r", req.record_fqdn,
+            "-a", "ldapdelete" if remove else "add", "-d", req.record_ip, req.dc_ip]
+    exempt = {identity, req.record_fqdn, req.record_ip, req.dc_ip, _STARS,
+              req.password, req.aes_key, req._hashes() if req.nt_hash else None}
+    exempt.discard(None)  # type: ignore[arg-type]
+    return _guard(argv, exempt=exempt)
+
+
+def build_write_revert_argv(req: DelegationRequest, *, mask: bool = False) -> list[str]:
+    """The inverse of one of the writing operations: rbcd's remove, addspn -r, dnstool ldapdelete."""
+    if req.operation is Operation.rbcd:
+        return build_rbcd_revert_argv(req, mask=mask)
+    if req.operation is Operation.addspn:
+        return _addspn_argv(req, mask=mask, remove=True)
+    if req.operation is Operation.dnstool:
+        return _dnstool_argv(req, mask=mask, remove=True)
+    raise ValueError("build_write_revert_argv is only for rbcd, addspn and dnstool")
+
+
+def write_change_record(req: DelegationRequest) -> dict:
+    """The ChangeRecord metadata for a writing operation, plus its masked revert command."""
+    if req.operation not in _WRITE_OPS:
+        raise ValueError("write_change_record is only for rbcd, addspn and dnstool")
+    kind, obj, value = {
+        Operation.rbcd: ("rbcd", req.delegate_to, req.delegate_from),
+        Operation.addspn: ("spn", req.delegate_to, req.spn),
+        Operation.dnstool: ("dns", req.record_fqdn, req.record_ip),
+    }[req.operation]
+    return {
+        "kind": kind,
+        "object": obj,
+        "value": value,
+        "revert_hint": " ".join([BINARY[req.operation], *build_write_revert_argv(req, mask=True)]),
+    }
 
 
 def rbcd_change_record(req: DelegationRequest) -> dict:
@@ -551,6 +667,13 @@ def parse_rbcd_revert(stdout: str) -> dict:
         if err:
             out["error"] = err.group("msg")
     return out
+
+
+def parse_write(stdout: str) -> dict:
+    """addspn/dnstool outcome: {error}. Both exit non-zero on failure; this surfaces the first
+    "[-]" line for the record, and the runner keeps the exit code as the primary verdict."""
+    err = _ERR.search(stdout)
+    return {"error": err.group("msg") if err else None}
 
 
 def parse_find(stdout: str) -> list[dict]:

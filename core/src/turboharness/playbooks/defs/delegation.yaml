@@ -28,12 +28,14 @@ tradecraft:
     - "For a right to write a computer: an account of ours to be trusted by it. A computer account (addcomputer), or any account we hold that has a service principal name."
   selection:
     - "enum lists every relationship of the domain in one read; target_user narrows it to one account. Run it once after the first credential, before asking what to abuse."
-    - "unconstrained lists the hosts with unconstrained delegation: a lead for a coercion, which no tool here runs on its own."
+    - "unconstrained lists the hosts with unconstrained delegation. To take their TGTs, start relay_start scenario krbrelayx with the delegating account's key (playbook relay:krbrelayx), then relay_coerce the host; relay_stop stores the captured tickets."
     - "rbcd writes delegate_from into the attribute of delegate_to. By default it is taken back off in the same run, which proves the right and leaves nothing behind."
     - "rbcd with keep=true leaves the write in place, because a ticket has to be requested while it exists. Close it with rbcd_remove, with the same three arguments and the same login, as soon as the ticket is held."
     - "constrained requests a service ticket as impersonate through the delegation: spn names the service on the target (cifs/host.domain for file sharing and most remote execution, host, ldap, mssql). Login as the account that holds the delegation -- for a kept rbcd, as delegate_from."
     - "s4u2self asks only for a ticket to the account itself; altservice rewrites the service of a ticket, force-forwardable is for an old domain controller."
     - "request asks a service ticket for the login itself, with no impersonation: it is how a ticket the depot holds becomes one for a service (a ticket-granting ticket from gettgt, a forged one from ticketer, the inter-realm ticket from a trust). credential_id names the ticket item, username the account the ticket is for, spn the service."
+    - "addspn adds an SPN to delegate_to (krbrelayx's setup step for a Kerberos relay): an AD write, reverted in the same run unless keep=true. It takes a password or NT hash login, not an AES key or a ticket."
+    - "dnstool adds an AD-integrated A record (record_fqdn -> record_ip) through the DC: an AD write, reverted (ldapdelete) in the same run unless keep=true. A kept SPN or DNS record stays open; the plan's note says so, with the exact revert command."
   chain:
     - "A ticket lands in the depot as a ticket item: use it with remote_exec or secretsdump by ticket_id (with the DC's address and the host's name), or read what it is for with loot_list."
     - "The order for a right to write a computer: rbcd keep (as the account with the right), constrained (as delegate_from, impersonating an account that is local administrator on the computer, spn cifs/that computer), rbcd_remove."

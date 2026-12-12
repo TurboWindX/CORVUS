@@ -37,7 +37,7 @@ def _manifest() -> dict:
 # subcommand, impacket examples by file name.
 USES = {
     "dacl": ["nxc ldap", "dacledit.py", "owneredit.py", "changepasswd.py"],
-    "delegation": ["findDelegation.py", "rbcd.py", "getST.py"],
+    "delegation": ["findDelegation.py", "rbcd.py", "getST.py", "addspn.py", "dnstool.py"],
     "addcomputer": ["addcomputer.py"],
     "certlogin": ["certipy auth"],
     "mssql": ["nxc mssql"],
@@ -59,7 +59,7 @@ USES = {
     "spray": ["nxc smb", "nxc ldap", "nxc winrm", "nxc mssql"],
     "gpp": ["nxc smb"], "spider": ["nxc smb"], "dcsync": ["nxc smb"],
     "lsass": ["nxc smb"], "dpapi": ["nxc smb"], "nopac": ["nxc smb"], "zerologon": ["nxc smb"],
-    "relay": ["nxc smb", "ntlmrelayx.py"],
+    "relay": ["nxc smb", "ntlmrelayx.py", "krbrelayx.py"],
     "responder": ["Responder.py"],
     "ticketer": ["ticketer.py"], "trust_abuse": ["raiseChild.py"],
     "secretsdump": ["nxc smb", "secretsdump.py"],  # both routes the recipe lists

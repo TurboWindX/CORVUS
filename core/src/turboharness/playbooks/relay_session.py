@@ -29,7 +29,10 @@ from ..relay_models import (
     ChangeRecord, CoerceRecord, CoerceStatus, LootRef, RelaySession, RelayStatus, playbook_id,
 )
 from ..tools import responder as responder_tool
-from ..tools.relay import EXEC_OUTPUT_CAP, RESPONDER_SCENARIOS, CoerceRequest, CoercionMethod, RelayStartSpec, Scenario
+from ..tools.relay import (
+    EXEC_OUTPUT_CAP, RESPONDER_SCENARIOS, CoerceRequest, CoercionMethod, KrbRelayStartRequest,
+    RelayStartSpec, Scenario,
+)
 
 _INTRUSIVE = ActionClass.intrusive
 
@@ -92,7 +95,20 @@ async def _bring_up(engine, relay_store, session: RelaySession, approver: str) -
         # only what the scope policy allowed is ever handed to the runner: for a poisoning
         # session that list IS the one it answers
         spec = spec.model_copy(update={"targets": list(session.targets)})
-    info = await engine.runner.relay_start(spec)
+    if session.scenario is Scenario.krbrelayx:
+        # The delegating account's Kerberos key is revealed only now, for this call: it is not on
+        # the session, the start spec, the evidence log or the runner record.
+        if not session.credential_id:
+            raise PlaybookError("krbrelayx needs the delegating account's key: no depot item was named")
+        revealed = engine.depot.reveal([session.credential_id], approver)[0]
+        secrets = _secret_kwargs(revealed)
+        try:
+            request = KrbRelayStartRequest(spec=spec, **secrets)
+        except ValueError as exc:
+            raise PlaybookError(str(exc)) from exc
+        info = await engine.runner.relay_start_krbrelayx(request)
+    else:
+        info = await engine.runner.relay_start(spec)
     session.runner_sid = info.get("id", "")
     session.status = RelayStatus.listening
     session.approved_by = approver
@@ -100,14 +116,18 @@ async def _bring_up(engine, relay_store, session: RelaySession, approver: str) -
     engine.evidence.append(
         "relay_started",
         {"session": session.id, "runner_sid": session.runner_sid, "scenario": session.scenario.value,
-         "listener_ip": session.listener_ip, "targets": session.targets},
+         "listener_ip": session.listener_ip, "targets": session.targets,
+         "account": spec.account, "credential_id": session.credential_id or None,
+         "timeout_s": spec.timeout_s if session.scenario is Scenario.krbrelayx else None},
         operator=approver,
     )
 
 
 async def start_relay(
     engine, relay_store, *, relay_target: str, scenario: str, listener_ip: str,
-    requested_by: str = "brain", **options,
+    requested_by: str = "brain", credential_id: str | None = None,
+    account: str | None = None, salt: str | None = None, timeout_s: int | None = None,
+    **options,
 ) -> RelaySession:
     """Propose (and, if a mandate covers it, bring up) a relay listener. Intrusive: scope + approval
     + the autonomy ceiling gate the TARGET. The listener is a persistent process on the runner.
@@ -121,6 +141,29 @@ async def start_relay(
         scen = Scenario(scenario)
     except ValueError as exc:
         raise PlaybookError(f"unknown relay scenario: {scenario}") from exc
+    if scen is Scenario.krbrelayx:
+        # the delegating account's key, the DC to ask and a bounded listener lifetime
+        if not credential_id:
+            raise PlaybookError("krbrelayx needs credential_id: the depot item holding the delegating "
+                                "account's password, NT hash or AES key")
+        if not account:
+            raise PlaybookError("krbrelayx needs account: the account trusted for unconstrained delegation")
+        item = engine.depot.items.get(credential_id) if engine.depot is not None else None
+        if item is None:
+            raise PlaybookError(f"unknown depot item: {credential_id}")
+        if item.kind.value not in ("password", "hash", "key") or (
+                item.kind.value == "hash" and item.hash_type != "nt"):
+            raise PlaybookError(f"krbrelayx cannot use depot item {credential_id} (a "
+                                f"{item.kind.value}{'/' + item.hash_type if item.hash_type else ''}): "
+                                "the delegating account's password, NT hash or AES key is needed")
+        if item.kind.value == "password" and not salt:
+            raise PlaybookError("krbrelayx needs salt for a password login: the account's Kerberos salt "
+                                "(case-sensitive), used to derive its keys")
+        options.update({"account": account, "salt": salt})
+        if timeout_s is not None:
+            options["timeout_s"] = timeout_s
+    elif credential_id or account or salt or timeout_s is not None:
+        raise PlaybookError("credential_id, account, salt and timeout_s are options of scenario krbrelayx")
     try:
         spec = RelayStartSpec(relay_target=relay_target, scenario=scen, listener_ip=listener_ip, **options)
     except (ValueError, TypeError) as exc:
@@ -148,7 +191,7 @@ async def start_relay(
 
     session = RelaySession(
         scenario=scen, playbook=playbook_id(scen), start_spec=spec, listener_ip=listener_ip,
-        action_class=action_class,
+        action_class=action_class, credential_id=credential_id or "",
         requested_target=requested, targets=allowed, scope=partitions,
         requested_by=requested_by,
     )
@@ -168,7 +211,8 @@ async def start_relay(
         "relay_created",
         {"session": session.id, "playbook": session.playbook, "scenario": scen.value,
          "requested": requested, "allowed": session.targets, "listener_ip": listener_ip,
-         "action_class": action_class.value,
+         "action_class": action_class.value, "account": spec.account,
+         "credential_id": credential_id,
          "ad_write": session.is_ad_write(), "status": session.status.value,
          "scope": [p.model_dump(mode="json") for p in partitions]},
         operator=requested_by,
@@ -352,6 +396,28 @@ def _ingest(engine, session: RelaySession, payload: dict) -> dict:
     outcome = payload.get("outcome") or {}
     pfx = payload.get("pfx") or {}
     origin = f"relay:{session.id}"
+    # krbrelayx: the TGTs it decrypted are KEY MATERIAL. Each ccache goes to the depot as a
+    # `ticket` item; the session, the evidence log and the summary get counts and principals only.
+    tickets = [row for row in (payload.get("tickets") or []) if isinstance(row, dict)]
+    for ticket in tickets:
+        b64 = ticket.get("b64")
+        if not b64:
+            continue
+        account = str(ticket.get("account") or "")
+        realm = str(ticket.get("realm") or "")
+        item = engine.depot.add_manual(
+            "ticket", str(b64), account=account, realm=realm,
+            origin=f"relay:krbrelayx:{session.id}", tool="krbrelayx",
+            label=str(ticket.get("name") or ""), found_on=session.listener_ip,
+            note="TGT captured from a coerced authentication with unconstrained delegation",
+        )
+        session.loot.append(LootRef(kind="ticket", loot_id=item["id"], account=account,
+                                    note=str(ticket.get("service") or "")))
+    # A saved ticket reported by krbrelayx but absent from the loot dir must not read as nothing.
+    missing = sum(1 for row in tickets if not row.get("b64"))
+    if missing:
+        session.note = (session.note + f" | WARNING: {missing} ticket(s) krbrelayx reported saving were "
+                        "not readable from the runner; the workspace is gone").strip(" |")
     # A minted cert that the runner could not collect (name mismatch / unflushed write) would
     # otherwise be SILENTLY lost: the operator would read a clean "stopped" with nothing stored and
     # believe the op found nothing, when an ESC8 cert is the whole payoff. Track it as a SAFE flag.
@@ -471,6 +537,7 @@ def _ingest(engine, session: RelaySession, payload: dict) -> dict:
     # warns the operator a declared cert was NOT stored (re-run; do not trust the empty success).
     return {
         "loot": len(session.loot), "hashes": len(payload.get("hashes", [])),
+        "tickets": sum(1 for r in session.loot if r.kind == "ticket"),
         "certs": sum(1 for r in session.loot if r.kind == "cert"),
         "changes": [c.kind for c in session.changes],
         "cert_uncollected": cert_uncollected,
@@ -490,7 +557,7 @@ def _ingest(engine, session: RelaySession, payload: dict) -> dict:
 
 # What the runner's status answer may tell a session: flags and AD-write metadata, never a secret.
 _LIVE_KEYS = ("status", "note", "sam_done", "lsa_done", "exec_done", "cert_minted", "computer_added",
-              "landed", "adcs_services", "started", "responder")
+              "landed", "adcs_services", "started", "responder", "tickets")
 
 
 async def refresh(engine, relay_store, session: RelaySession) -> dict:

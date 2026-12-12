@@ -134,6 +134,8 @@ class Runner(Protocol):
 
     async def relay_start(self, request: RelayStartSpec) -> dict: ...
 
+    async def relay_start_krbrelayx(self, request) -> dict: ...
+
     async def relay_status(self, session_id: str) -> dict: ...
 
     async def relay_coerce(self, session_id: str, request: CoerceRequest) -> dict: ...
@@ -828,6 +830,18 @@ class HttpRunner:
                 created = await client.post("/relay/start", json=request.model_dump(mode="json"))
                 if created.status_code != 200:
                     raise RunnerError(f"runner refused relay: {created.status_code} {created.text}")
+                return created.json()
+        except httpx.HTTPError as exc:
+            raise RunnerError(f"runner unreachable: {exc}") from exc
+
+    async def relay_start_krbrelayx(self, request) -> dict:
+        """Bring up krbrelayx in export mode. The delegating account's key crosses once, in this
+        request; the answer is the session id and listener info, never the key."""
+        try:
+            async with self._client() as client:
+                created = await client.post("/relay/krbrelayx", json=request.model_dump(mode="json"))
+                if created.status_code != 200:
+                    raise RunnerError(f"runner refused krbrelayx: {created.status_code} {created.text}")
                 return created.json()
         except httpx.HTTPError as exc:
             raise RunnerError(f"runner unreachable: {exc}") from exc

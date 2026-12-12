@@ -81,6 +81,9 @@ export interface RelayStartSpec {
   shadow_target: string | null;
   command: string | null;
   query: string | null;
+  account: string | null;
+  salt: string | null;
+  timeout_s: number;
   remove_mic: boolean;
 }
 
@@ -88,7 +91,7 @@ export type RelayStatus = "pending_approval" | "listening" | "stopped" | "blocke
 
 export type RetestVerdict = "reproduced" | "fixed" | "inconclusive";
 
-export type Scenario = "smb_dump" | "smb_exec" | "ldap_rbcd" | "ldap_shadowcred" | "ldap_dump" | "adcs_esc8" | "mssql_query" | "sccm_policies" | "sccm_dp" | "responder_listen" | "responder_capture" | "responder_poison";
+export type Scenario = "smb_dump" | "smb_exec" | "ldap_rbcd" | "ldap_shadowcred" | "ldap_dump" | "adcs_esc8" | "mssql_query" | "sccm_policies" | "sccm_dp" | "krbrelayx" | "responder_listen" | "responder_capture" | "responder_poison";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
@@ -273,6 +276,7 @@ export interface RelaySession {
   targets: string[];
   scope: Partition[];
   decided_by: string | null;
+  credential_id: string;
   created: string;
   approved_by: string | null;
   live: Record<string, unknown>;

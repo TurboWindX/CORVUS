@@ -15,6 +15,7 @@ function makeSession(overrides: Partial<RelaySession> = {}): RelaySession {
     targets: ["10.0.0.20/32"],
     scope: [],
     decided_by: "operator",
+    credential_id: "",
     approved_by: "operator",
     requested_by: "brain",
     created: "2026-12-10T10:00:00Z",

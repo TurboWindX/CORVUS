@@ -344,3 +344,60 @@ def test_a_relayed_query_and_a_distribution_point_dump_bring_their_output_back(s
     evidence = (c.harness.dir / "evidence.jsonl").read_text(encoding="utf-8")
     assert '"files": 1' in evidence and '"files_skipped": 2' in evidence and SCRIPT not in evidence
     assert SCRIPT not in (c.harness.dir / "state.json").read_text(encoding="utf-8")
+
+
+# -- krbrelayx: unconstrained-delegation TGT capture --------------------------------------------
+
+KRB_NT = "ab12ab12ab12ab12ab12ab12ab12ab12"
+
+
+def _krb_key(c) -> str:
+    return c.post("/api/loot", json={"kind": "hash", "value": KRB_NT, "hash_type": "nt",
+                                     "account": "DC01$", "realm": "corp.local"},
+                  headers=_h(c)).json()["id"]
+
+
+def test_krbrelayx_listener_captures_a_tgt_into_the_depot_and_leaks_no_key(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    key = _krb_key(c)
+    session = _start(c, "krbrelayx", account="DC01$", credential_id=key, timeout_s=120)
+    assert session["status"] == "pending_approval" and session["playbook"] == "relay:krbrelayx"
+    assert session["credential_id"] == key
+    assert session["start_spec"]["account"] == "DC01$" and session["start_spec"]["timeout_s"] == 120
+    assert runner.krb_starts == []                       # nothing is revealed before approval
+
+    sid = session["id"]
+    assert c.post(f"/api/relay/{sid}/approve", headers=_h(c)).status_code == 200
+    got = c.get(f"/api/relay/{sid}").json()
+    assert got["status"] == "listening" and got["runner_sid"]
+    assert runner.krb_starts and runner.krb_starts[-1].nt_hash == KRB_NT
+    assert runner.krb_starts[-1].spec.account == "DC01$"
+    assert got["live"]["tickets"][0]["account"] == "DC01$"   # metadata from a poll, no bytes
+
+    stopped = c.post(f"/api/relay/{sid}/stop", headers=_h(c)).json()
+    assert stopped["status"] == "stopped"
+    tickets = [i for i in c.harness.loot.items.values() if i.kind.value == "ticket"]
+    assert len(tickets) == 1 and tickets[0].account == "DC01$"
+    assert c.harness.loot.reveal([tickets[0].id], "test")[0]["value"] == FakeRunner.FAKE_TGT_B64
+    # KEY MATERIAL: neither the TGT bytes nor the delegating account's key reach evidence or state
+    everywhere = ((c.harness.dir / "evidence.jsonl").read_text(encoding="utf-8")
+                  + (c.harness.dir / "state.json").read_text(encoding="utf-8"))
+    for secret in (FakeRunner.FAKE_TGT_B64, KRB_NT):
+        assert secret not in everywhere
+
+
+def test_krbrelayx_needs_the_delegating_accounts_key_and_a_salt_for_a_password(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    password = _login(c, "Mach-Pw-77")
+    body = {"relay_target": "10.213.77.10", "scenario": "krbrelayx", "listener_ip": "10.213.77.2",
+            "account": "DC01$", "credential_id": password}
+    refused = c.post("/api/relay", json=body, headers=_h(c))
+    assert refused.status_code == 422 and "salt" in refused.text
+    ok = c.post("/api/relay", json={**body, "salt": "CORP.LOCALhostdc01.corp.local"}, headers=_h(c))
+    assert ok.status_code == 200, ok.text
+    missing = c.post("/api/relay", json={**body, "salt": "x", "credential_id": None}, headers=_h(c))
+    assert missing.status_code == 422 and "credential_id" in missing.text

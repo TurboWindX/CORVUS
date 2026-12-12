@@ -96,6 +96,36 @@ def _delegation_ingest(engine, plan, step, raw) -> IngestResult:
         }
         return IngestResult(evidence=dict(body), result=dict(body), coverage_ports="delegation:rbcd")
 
+    if op in ("addspn", "dnstool"):
+        change = raw.get("change") or {}
+        reverted = bool(raw.get("reverted"))
+        revert_failed = bool(raw.get("revert_failed"))
+        kept = bool(raw.get("left_open"))
+        manual = raw.get("manual_revert") or change.get("revert_hint") or ""
+        (raw_dir / f"{step.id}.txt").write_text(
+            f"{op} write\n"
+            f"{change.get('kind', op)} on {change.get('object', '')}: {change.get('value', '')}\n"
+            f"applied: {'yes' if raw.get('applied') else 'NO'}\n"
+            f"reverted: {'yes' if reverted else 'NO -- STILL OPEN'}\n"
+            + (f"left open on purpose (keep): close it with {manual}\n" if kept else "")
+            + (f"MANUAL REVERT REQUIRED: {manual}\n" if revert_failed else ""),
+            encoding="utf-8")
+        if revert_failed:
+            warn = (f"WARNING: the {change.get('kind', op)} write was NOT reverted automatically -- "
+                    f"{change.get('object', '')} still carries {change.get('value', '')}. "
+                    f"Close it by hand: {manual}")
+            plan.note = (getattr(plan, "note", "") + " | " + warn).strip(" |")
+        elif kept:
+            plan.note = ((getattr(plan, "note", "") + " | ").strip(" |") +
+                         f"{change.get('kind', op)} left open on purpose: {change.get('object', '')} "
+                         f"carries {change.get('value', '')} until it is reverted by hand.")
+        body = {"operation": op, "applied": bool(raw.get("applied")),
+                "change_kind": change.get("kind", ""), "change_object": change.get("object", ""),
+                "change_value": change.get("value", ""), "reverted": reverted or kept,
+                "revert_failed": revert_failed, "left_open": kept,
+                "manual_revert": manual if (revert_failed or kept) else "", "error": raw.get("error")}
+        return IngestResult(evidence=dict(body), result=dict(body), coverage_ports=f"delegation:{op}")
+
     # getST: constrained / s4u2self -- a service ticket
     success = bool(raw.get("success"))
     impersonated = raw.get("impersonated") or ""
@@ -160,6 +190,8 @@ def create_delegation(
     delegate_to: str | None = None,
     impersonate: str | None = None,
     spn: str | None = None,
+    record_fqdn: str | None = None,
+    record_ip: str | None = None,
     altservice: str | None = None,
     additional_ticket: str | None = None,
     force_forwardable: bool = False,
@@ -182,6 +214,7 @@ def create_delegation(
             credential_id=credential_id, use_ccache=use_ccache, target_user=target_user,
             include_disabled=include_disabled, delegate_from=delegate_from, delegate_to=delegate_to,
             keep=keep, impersonate=impersonate, spn=spn, altservice=altservice,
+            record_fqdn=record_fqdn, record_ip=record_ip,
             additional_ticket=additional_ticket, force_forwardable=force_forwardable,
         )
     except ValueError as exc:
@@ -233,6 +266,7 @@ def create_delegation(
             "domain": spec.domain, "username": spec.username, "credential_id": credential_id,
             "operation": spec.operation.value, "delegate_from": spec.delegate_from,
             "delegate_to": spec.delegate_to, "impersonate": spec.impersonate, "spn": spec.spn,
+            "record_fqdn": spec.record_fqdn, "record_ip": spec.record_ip,
             "action_class": action_class.value, "status": status.value,
             "scope": [part.model_dump(mode="json")],
         },

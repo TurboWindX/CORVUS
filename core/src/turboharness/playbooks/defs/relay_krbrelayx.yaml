@@ -1,0 +1,36 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:krbrelayx" is a LOADABLE playbook that an autonomy
+# mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:krbrelayx"
+title: "Unconstrained delegation: capture delegated TGTs (krbrelayx)"
+description: >
+  Run krbrelayx in export mode with the Kerberos key of an account trusted for unconstrained
+  delegation, coerce the delegating host to authenticate to the listener, and store the TGTs it
+  decrypts in the depot as ticket items.
+action_class: intrusive
+tradecraft:
+  when: >
+    When enumeration shows a computer (or user) trusted for unconstrained delegation and its
+    Kerberos key can be held: a machine account whose password or hashes were dumped, or an
+    account whose AES key is known. Coerce that host to authenticate to the listener; because it
+    delegates unconstrained, the AP-REQ carries its TGT, krbrelayx decrypts it with the held key,
+    and the ticket is stored. The TGT is usable as that host, and as any user it impersonates
+    later through that delegation.
+  prerequisites:
+    - "The delegating account's key as a depot item: password, NT hash or AES key (loot_list). `account` names it. A password needs `salt` (the account's Kerberos salt, case-sensitive: for a computer, usually REALMhostfqdn)."
+    - "`relay_target` is the domain controller's address (krbrelayx -dc-ip), in scope; `listener_ip` is the runner address the coerced host can reach. Both are gated at relay_start."
+    - "A victim host (the delegating host, or a host coerced while the delegating host is the target) that can reach the listener, plus a held login for `relay_coerce` to reach the victim's RPC."
+    - "A listener port the target holds: krbrelayx binds SMB/HTTP like an NTLM relay; stop any other listener first."
+  selection:
+    - "`scenario` is `krbrelayx`; `account` and `credential_id` are required; `salt` for a password; `timeout_s` (default 600) bounds the listener's life."
+    - "The listener saves ccache files only (no relay target, no AD write). It is intrusive: the coercions are separate gated acts."
+    - "A coercion must make the delegating host use Kerberos against a name the KDC will issue a ticket for. If it falls back to NTLM nothing is captured; addspn/dnstool setup is the operator's manual step in this build."
+  chain:
+    - "`relay_stop` collects each captured .ccache into the depot as a ticket item; the session's tickets metadata names the principal and service."
+    - "Use the ticket with remote_exec or secretsdump by ticket_id (with the DC's address and the host's name), or as credential_id for delegation/request."
+  cautions:
+    - "The TGT is a credential that outlives the password: say which account's key captured it and which tickets are in the depot."
+    - "A captured ticket is only a TGT for the delegating host. Domain admin needs that host to hold privileged logons, or a later S4U through its delegation."
+    - "The listener is a live foothold and the runner bounds it by timeout_s (SIGINT), but a normal stop is still relay_stop. Kill switch tears down every live listener and ingests what it captured."
+    - "Nothing here has been run against a real domain controller: the argv is verified from krbrelayx's help and the TGT lines from its source. An empty stem after a coercion is not proof the host is safe; read the listener's error line."
+steps: []

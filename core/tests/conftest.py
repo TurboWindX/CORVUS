@@ -102,6 +102,7 @@ class FakeRunner:
         # Responder sessions: what the fake runner says a poll sees, and what a stop hands back
         self.responder_payloads: dict[str, dict] = {}
         self.responder_live: dict[str, dict] = {}
+        self.krb_starts: list = []               # krbrelayx listener requests (the key request model)
         self.cert_auths: list = []
         self.mssqls: list = []
         self.gettgts: list = []
@@ -368,6 +369,19 @@ class FakeRunner:
             return {"operation": op, "delegations": [
                 {"account": "WS01$", "account_type": "Computer", "delegation_type": "Constrained",
                  "rights_to": "cifs/dc01.corp.example", "spn_exists": "True"}]}
+        if op in ("addspn", "dnstool"):
+            kind = "spn" if op == "addspn" else "dns"
+            obj = request.delegate_to if op == "addspn" else request.record_fqdn
+            value = request.spn if op == "addspn" else request.record_ip
+            hint = {"kind": kind, "object": obj, "value": value,
+                    "revert_hint": f"{'addspn.py -r' if op == 'addspn' else 'dnstool.py -a ldapdelete'} (masked)"}
+            if request.keep:
+                return {"operation": op, "applied": True, "left_open": True,
+                        "change": {**hint, "reverted": False}}
+            ok = getattr(self, "_deleg_revert_ok", True)
+            return {"operation": op, "applied": True, "reverted": ok, "revert_failed": not ok,
+                    "manual_revert": None if ok else hint["revert_hint"],
+                    "change": {**hint, "reverted": ok}}
         if op == "rbcd_remove":
             return {"operation": op, "removed": True, "error": None,
                     "delegate_from": request.delegate_from, "delegate_to": request.delegate_to}
@@ -664,6 +678,17 @@ Stopped: Wed Dec  9 00:37:10 2026
         return {"id": sid, "status": "listening", "scenario": request.scenario.value,
                 "listener_ip": request.listener_ip}
 
+    FAKE_TGT_B64 = "RkFLRS1UR1QtQ0FDSEUtZG8tbm90LWxvZw=="   # base64("FAKE-TGT-CCACHE-do-not-log")
+    FAKE_TGT_ACCOUNT = "DC01$"
+    FAKE_TGT_REALM = "CORP.LOCAL"
+
+    async def relay_start_krbrelayx(self, request) -> dict:
+        sid = f"relay-krb{len(self.relay_specs)}"
+        self.relay_specs[sid] = request.spec
+        self.krb_starts.append(request)
+        return {"id": sid, "status": "listening", "scenario": "krbrelayx",
+                "listener_ip": request.spec.listener_ip, "timeout_s": request.spec.timeout_s}
+
     async def relay_status(self, session_id: str) -> dict:
         spec = self.relay_specs.get(session_id)
         live = {"id": session_id, "status": "listening",
@@ -672,6 +697,10 @@ Stopped: Wed Dec  9 00:37:10 2026
                 "cert_minted": False, "computer_added": False, "started": "", "note": ""}
         if session_id in self.responder_live:        # a Responder session: what a poll may see (counts)
             live["responder"] = self.responder_live[session_id]
+        if spec is not None and spec.scenario.value == "krbrelayx":
+            live["tickets"] = [{"account": self.FAKE_TGT_ACCOUNT, "realm": self.FAKE_TGT_REALM,
+                                "service": f"krbtgt/{self.FAKE_TGT_REALM}"}]
+            live["landed"] = True
         return live
 
     async def relay_coerce(self, session_id: str, request) -> dict:
@@ -687,6 +716,15 @@ Stopped: Wed Dec  9 00:37:10 2026
             # a Responder session: the runner hands back what the tool's database held (requests,
             # and captures -- the second list holds secrets, for the core's ingest and nothing else)
             return {"responder": self.responder_payloads.get(session_id, {"requests": [], "captures": []})}
+        if spec is not None and spec.scenario.value == "krbrelayx":
+            # a captured delegated TGT: bytes for the depot, metadata for the session
+            return {"tickets": [{"name": f"{self.FAKE_TGT_ACCOUNT}@{self.FAKE_TGT_REALM}_krbtgt@"
+                                         f"{self.FAKE_TGT_REALM}.ccache",
+                                 "b64": self.FAKE_TGT_B64, "account": self.FAKE_TGT_ACCOUNT,
+                                 "realm": self.FAKE_TGT_REALM, "service": f"krbtgt/{self.FAKE_TGT_REALM}"}],
+                    "outcome": {"tickets": [{"account": self.FAKE_TGT_ACCOUNT,
+                                             "realm": self.FAKE_TGT_REALM,
+                                             "service": f"krbtgt/{self.FAKE_TGT_REALM}"}], "error": None}}
         if spec is None:
             return {"hashes": [], "pfx": {}, "outcome": empty}
         s = spec.scenario.value

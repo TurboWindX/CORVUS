@@ -138,6 +138,9 @@ class RelaySession(BaseModel):
     targets: list[str] = Field(default_factory=list)   # the allowed relay-target net(s)
     scope: list[Partition] = Field(default_factory=list)
     decided_by: str | None = None       # "mandate:<name>" | operator | None (listener tracking)
+    # krbrelayx: the depot item holding the delegating account's Kerberos key, revealed at bring-up
+    # and never stored. Empty for every other scenario (they use no credential of ours).
+    credential_id: str = ""
 
     created: datetime = Field(default_factory=_now)
     approved_by: str | None = None

@@ -410,7 +410,7 @@ class RemoteExecBody(BaseModel):
 
 
 class DelegationBody(BaseModel):
-    operation: str      # enum | unconstrained | rbcd | rbcd_remove | constrained | s4u2self
+    operation: str      # enum | unconstrained | rbcd | rbcd_remove | addspn | dnstool | constrained | s4u2self
     dc_ip: str          # the DC/KDC: the policy target
     domain: str
     username: str
@@ -418,10 +418,12 @@ class DelegationBody(BaseModel):
     target_user: str | None = None       # enum: restrict to one account
     include_disabled: bool = False
     delegate_from: str | None = None      # rbcd: the attacker account
-    delegate_to: str | None = None        # rbcd: the victim object
-    keep: bool = False                    # rbcd: leave the write in place (rbcd_remove closes it)
+    delegate_to: str | None = None        # rbcd: the victim object; addspn: the account
+    keep: bool = False                    # writes: leave it in place (reverted by hand/operation)
     impersonate: str | None = None        # getST: the victim to mint a ticket as
-    spn: str | None = None                # getST: target service
+    spn: str | None = None                # getST: target service; addspn: the SPN to add
+    record_fqdn: str | None = None        # dnstool: the A record's owner
+    record_ip: str | None = None          # dnstool: the address it points at
     altservice: str | None = None
     additional_ticket: str | None = None
     force_forwardable: bool = False
@@ -778,6 +780,12 @@ class RelayStartBody(BaseModel):
     shadow_target: str | None = None
     command: str | None = None
     query: str | None = None
+    # krbrelayx (unconstrained-delegation TGT capture): the delegating account, its depot key and
+    # (for a password) its salt; timeout_s bounds the listener's life.
+    account: str | None = None
+    credential_id: str | None = None
+    salt: str | None = None
+    timeout_s: int | None = None
 
 
 class CoerceBody(BaseModel):
@@ -1334,6 +1342,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 username=body.username, credential_id=body.credential_id, target_user=body.target_user,
                 include_disabled=body.include_disabled, delegate_from=body.delegate_from,
                 delegate_to=body.delegate_to, impersonate=body.impersonate, spn=body.spn,
+                record_fqdn=body.record_fqdn, record_ip=body.record_ip,
                 altservice=body.altservice, additional_ticket=body.additional_ticket,
                 force_forwardable=body.force_forwardable, use_ccache=body.use_ccache,
                 keep=body.keep, requested_by=who,
@@ -1833,7 +1842,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         try:
             created = await relay_session.start_relay(
                 harness.playbooks, harness.relays, relay_target=body.relay_target,
-                scenario=body.scenario, listener_ip=body.listener_ip, requested_by=who, **options,
+                scenario=body.scenario, listener_ip=body.listener_ip, requested_by=who,
+                credential_id=body.credential_id, account=body.account, salt=body.salt,
+                timeout_s=body.timeout_s, **options,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

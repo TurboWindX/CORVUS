@@ -41,7 +41,7 @@ CERTIPY_SUBCOMMANDS = ["find", "req", "auth", "account", "ca", "template", "forg
 # What the harness starts. The exit status reflects these only: of the seventy impacket examples,
 # a few nobody uses do not answer --help (kintercept.py, ping.py, sniff.py, ...), and they are
 # recorded as unreadable without failing the run.
-REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "ticketer.py", "raiseChild.py",
+REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "krbrelayx.py", "ticketer.py", "raiseChild.py",
             "findDelegation.py", "rbcd.py", "getST.py", "getTGT.py", "dacledit.py", "owneredit.py",
             "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py",
             "Responder.py", "shareclass.py", "pullfile.py"]
@@ -129,7 +129,12 @@ def main() -> int:
                        # python, the package's source where the runner stage keeps it
                        ("shareclass.py", ["/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py", "--help"]),
                        # and CORVUS's own pull of named files off a share, what the pullfile plan runs
-                       ("pullfile.py", ["/opt/impacket/bin/python", "/app/src/turboharness/pullfile.py", "--help"])):
+                       ("pullfile.py", ["/opt/impacket/bin/python", "/app/src/turboharness/pullfile.py", "--help"]),
+                       # krbrelayx in export mode, what the relay:krbrelayx listener runs
+                       ("krbrelayx.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/krbrelayx.py", "--help"]),
+                       # krbrelayx's SPN and AD-DNS writers, the delegation addspn/dnstool operations
+                       ("addspn.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/addspn.py", "--help"]),
+                       ("dnstool.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/dnstool.py", "--help"])):
         # hashcat ends its --help with the status -1, like everything it does; the help is on the
         # standard output either way.
         code, text = run(argv)

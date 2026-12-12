@@ -145,3 +145,45 @@ def test_delegation_leaks_no_ticket_or_login(settings, runner):
         assert secret not in evidence and secret not in state
     art = list(Path(c.harness.dir).rglob("delegation.txt"))
     assert art and FakeRunner.FAKE_CCACHE_B64 not in art[0].read_text(encoding="utf-8")
+
+
+# -- addspn / dnstool: writes with left-open tracking ------------------------------------------
+
+def test_addspn_writes_then_reverts_and_records_what_it_touched(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    done = _run(c, operation="addspn", delegate_to="WS01$", spn="http/web01.corp.example")
+    assert done["status"] == "done", done.get("note") or done["steps"][0].get("error")
+    res = done["steps"][0]["result"]
+    assert res["operation"] == "addspn" and res["applied"]
+    assert res["reverted"] and not res["revert_failed"]
+    assert res["change_kind"] == "spn" and res["change_object"] == "WS01$"
+    assert res["change_value"] == "http/web01.corp.example"
+    art = list(Path(c.harness.dir).rglob("delegation.txt"))
+    assert art and "reverted: yes" in art[0].read_text(encoding="utf-8")
+
+
+def test_a_kept_dns_record_is_reported_open_with_its_revert(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    done = _run(c, operation="dnstool", record_fqdn="web01.corp.example",
+                record_ip="10.213.77.11", keep=True)
+    assert done["status"] == "done", done.get("note") or done["steps"][0].get("error")
+    res = done["steps"][0]["result"]
+    assert res["left_open"] and res["reverted"] and not res["revert_failed"]
+    assert res["change_kind"] == "dns" and "ldapdelete" in res["manual_revert"]
+    assert "left open on purpose" in (done.get("note") or "")
+
+
+def test_a_failed_dns_revert_is_surfaced_loudly(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    c.harness.loot.unlock(PASSPHRASE)
+    runner._set_deleg_revert(False)
+    done = _run(c, operation="dnstool", record_fqdn="web01.corp.example", record_ip="10.213.77.11")
+    assert done["status"] == "done"
+    res = done["steps"][0]["result"]
+    assert res["revert_failed"] and not res["reverted"] and res["manual_revert"]
+    assert "WARNING" in (done.get("note") or "")

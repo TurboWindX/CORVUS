@@ -91,9 +91,9 @@ def test_tools_are_started_in_four_places_and_the_three_tool_paths_apply_the_pol
     tree = ast.parse(RUNNER_SOURCE)
     spawns = _calls(tree, "create_subprocess_exec")
     assert sorted(_enclosing_function(tree, call) for call in spawns) == [
-        "_capture", "_exec", "relay_start", "run"]
+        "_capture", "_exec", "relay_start", "relay_start_krbrelayx", "run"]
     for call in spawns:  # _capture runs `ip`, which needs nothing; the nmap scan keeps its own reader
-        if _enclosing_function(tree, call) in ("_exec", "relay_start"):
+        if _enclosing_function(tree, call) in ("_exec", "relay_start", "relay_start_krbrelayx"):
             applied = [kw.value for kw in call.keywords if kw.arg == "env"]
             assert len(applied) == 1 and "tool_env(" in ast.unparse(applied[0])
 

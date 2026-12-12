@@ -753,23 +753,24 @@ def build_mcp(
                          target_user: str | None = None, delegate_from: str | None = None,
                          delegate_to: str | None = None, impersonate: str | None = None,
                          spn: str | None = None, altservice: str | None = None,
+                         record_fqdn: str | None = None, record_ip: str | None = None,
                          additional_ticket: str | None = None, force_forwardable: bool = False,
                          include_disabled: bool = False, use_ccache: bool = False,
                          keep: bool = False) -> dict:
-        """Kerberos delegation abuse (MITRE T1558, T1134).
+        """Kerberos delegation abuse (T1558, T1134).
 
-        operation: enum (read) | unconstrained (read) | rbcd (write; reverts unless keep=true) |
-        rbcd_remove | constrained | s4u2self | request (a service ticket for the login itself).
-        Order: playbook("delegation").
+        operation: enum | unconstrained (reads) | rbcd (write; reverts unless keep=true) |
+        rbcd_remove | addspn (AD write: delegate_to + spn) | dnstool (AD write: record_fqdn +
+        record_ip) | constrained | s4u2self | request. See playbook("delegation").
 
-        dc_ip: the DC (policy target). credential_id: a depot login or a ticket item. Tickets land
-        in the depot (loot_list). A kept write stays open until rbcd_remove runs. Approve, then
-        check plan_status."""
+        dc_ip: the DC. credential_id: a depot login or ticket; tickets land in the depot. A kept
+        write stays open until reverted by hand. Approve; then status."""
         try:
             plan = create_delegation(harness.playbooks, operation=operation, dc_ip=dc_ip, domain=domain,
                                      username=username, credential_id=credential_id, target_user=target_user,
                                      include_disabled=include_disabled, delegate_from=delegate_from,
                                      delegate_to=delegate_to, impersonate=impersonate, spn=spn,
+                                     record_fqdn=record_fqdn, record_ip=record_ip,
                                      altservice=altservice, additional_ticket=additional_ticket,
                                      force_forwardable=force_forwardable, use_ccache=use_ccache,
                                      keep=keep, requested_by="brain")
@@ -1385,30 +1386,25 @@ def build_mcp(
                           add_computer: str | None = None,
                           shadow_target: str | None = None, command: str | None = None,
                           query: str | None = None, targets: list[str] | None = None,
-                          names: list[str] | None = None, wpad: bool = False) -> dict:
-        """Start an NTLM relay listener: capture a victim's coerced authentication and replay it to a
-        target to act AS the victim (MITRE ATT&CK T1557 / T1187). INTRUSIVE, and PERSISTENT: it stays
-        up until relay_stop. It uses NO credential of ours. Bringing it up is one gated act (on the
-        relay target); each coercion is a separate gated act on its victim (relay_coerce).
+                          names: list[str] | None = None, wpad: bool = False,
+                          account: str | None = None, credential_id: str | None = None,
+                          salt: str | None = None, timeout_s: int | None = None) -> dict:
+        """Start an NTLM relay listener: capture a coerced auth and replay it to act AS the victim
+        (T1557/T1187). INTRUSIVE, PERSISTENT until relay_stop. Listener start and each coercion are
+        separate gated acts; except krbrelayx (the delegating account's key), no credential of ours.
 
-        scenario (what to do with a caught auth): smb_dump, smb_exec (run `command`), ldap_rbcd
-        (AD WRITE: add_computer NAME$ or escalate_user), ldap_shadowcred (AD WRITE:
-        shadow_target), ldap_dump (LAPS/gMSA/ADCS), adcs_esc8 (mint a cert; template optional),
-        mssql_query (run `query`), sccm_policies (NAA creds), sccm_dp (pull packages).
+        scenario: smb_dump, smb_exec (command), ldap_rbcd (AD WRITE: add_computer NAME$ or
+        escalate_user), ldap_shadowcred (AD WRITE: shadow_target), ldap_dump (LAPS/gMSA/ADCS),
+        adcs_esc8 (template optional), mssql_query (query), sccm_policies, sccm_dp. krbrelayx
+        captures delegated TGTs: relay_target is the DC; give account and credential_id (the
+        delegating account's key), salt for a password, timeout_s.
 
-        Responder scenarios take `targets` (addresses/ranges) instead of relay_target:
-        responder_listen (PASSIVE: watches name requests, answers nothing), responder_capture
-        (capture servers for coerced hosts), responder_poison (answers name requests from the
-        targets only). When and how: playbook("responder:listen" | "responder:capture" |
-        "responder:poison").
+        Responder scenarios take targets, not relay_target: responder_listen (PASSIVE),
+        responder_capture, responder_poison.
 
-        relay_target: the host to relay TO (IP or hostname), the plan's policy target.
-        listener_ip: the local interface the listener binds / the victim is coerced toward (an IP).
-
-        AD-WRITE scenarios leave a change recorded with a revert hint. Nothing comes up until the
-        operator approves, unless an intrusive-class mandate covers it. Then relay_coerce at a
-        victim, relay_status, and relay_stop to collect loot and tear it down. An idle listener is
-        a live foothold: stop it when done.
+        relay_target: the relay TO host; listener_ip: the local bind/victim target.
+        AD-WRITE scenarios record a revertible change. Approve (or mandate), then relay_coerce,
+        relay_status, relay_stop. Stop an idle listener.
         """
         options: dict = {}
         for name, value in (("template", template), ("escalate_user", escalate_user),
@@ -1425,7 +1421,8 @@ def build_mcp(
         try:
             session = await relay_session.start_relay(
                 harness.playbooks, harness.relays, relay_target=relay_target, scenario=scenario,
-                listener_ip=listener_ip, requested_by="brain", **options)
+                listener_ip=listener_ip, requested_by="brain", credential_id=credential_id,
+                account=account, salt=salt, timeout_s=timeout_s, **options)
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _relay_view(session, gui_url)
