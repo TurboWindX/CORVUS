@@ -226,11 +226,11 @@ flowchart LR
     FACT -.->|"hashed entry"| EVID
 ```
 
-### Brain and crows
+### Raven and crows
 
-The assistant can run as two roles, each on any provider and model: a **brain** that plans, and a **murder of crows** — short-lived parallel workers on a cheaper model, each handed one narrow task. The roles are separate processes, so a brain on one provider can direct workers on another.
+The assistant can run as two roles, each on any provider and model: a **raven** that plans, and a **murder of crows** — short-lived parallel workers on a cheaper model, each handed one narrow task. The roles are separate processes, so a raven on one provider can direct crows on another.
 
-Workers do not get a looser set of rules. Each one runs under the brain's own restrictions (MCP tools only, no shell, no approval rights) plus a per-worker bearer lease that `core` binds to its slice of addresses and its subset of tools. Hard caps on tool calls, tokens, and wall-clock seconds are counted by the harness, which ends the process when one is reached. Every plan a worker proposes lands in the same approval queue, or under the same signed mandate, as the brain's. A worker's report is model text: it is bounded, shown, and never taken as evidence.
+Workers do not get a looser set of rules. Each one runs under the raven's own restrictions (MCP tools only, no shell, no approval rights) plus a per-worker bearer lease that `core` binds to its slice of addresses and its subset of tools. Hard caps on tool calls, tokens, and wall-clock seconds are counted by the harness, which ends the process when one is reached. A worker is told those caps in its task and sees the calls and seconds it has left in every tool answer, so that it can report before it is cut off. Every plan a worker proposes lands in the same approval queue, or under the same signed mandate, as the raven's. A worker's report is model text: it is bounded, shown, and never taken as evidence.
 
 This is the newest part of CORVUS; treat it as experimental.
 

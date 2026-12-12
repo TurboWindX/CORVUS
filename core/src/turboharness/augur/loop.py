@@ -15,6 +15,13 @@ Security invariants:
     still counted against `limits.calls`, emitted as `local_reject` events, and forwarded via
     `on_local_reject` so `core` records them in `evidence.jsonl`.
   - Never reads Claude Code's OAuth credentials.
+
+The closing step (`wrap_up`, a worker's turn only): a turn that is ended by a cap used to end with
+whatever the model had last said, which is seldom a report. With `wrap_up` set, the model is told
+which limit it reached and gets ONE more request to write its report. Nothing it asks for in that
+request is run. The caps stay what they were: the request is made inside the time that is left,
+and room is kept for it (a share of the time, and the tokens of one more step) so that it does
+not go past them. The result is still `capped`, with the reason.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ from .types import (
     SchemaConversionError,
     TurnLimits,
     TurnUsage,
+    WireResponse,
 )
 from .wire_anthropic import AnthropicWire
 from .wire_openai import OpenAIWire
@@ -42,6 +50,14 @@ from .wire_openai import OpenAIWire
 logger = logging.getLogger(__name__)
 
 LocalRejectHook = Callable[[str, str], Awaitable[None] | None]
+
+# The time kept back for the closing step: a fifth of the turn, and never more than this.
+WRAP_UP_SECONDS = 90.0
+
+
+def wrap_up_reserve(seconds: float) -> float:
+    """How much of a turn's time is kept for the closing step."""
+    return min(WRAP_UP_SECONDS, max(0.0, seconds) / 5)
 
 
 def _clip_name(name: str, limit: int = 80) -> str:
@@ -89,8 +105,12 @@ async def run_turn(
     compact_threshold_bytes: int = 120_000,
     compact_max_bytes: int = 200_000,
     clock: Callable[[], float] = time.monotonic,
+    wrap_up: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Run one bounded, MCP-only multi-step agent turn and yield normalized stream events."""
+    """Run one bounded, MCP-only multi-step agent turn and yield normalized stream events.
+
+    `wrap_up`: the harness's words for the closing step (see the module's text), with `{reason}`
+    where the limit is named. Without it a capped turn ends at once, as it always did."""
     if provider.wire not in ("openai", "anthropic"):
         raise AugurError(f"AUGUR supports wire='openai' or 'anthropic', got {provider.wire!r}")
 
@@ -144,24 +164,88 @@ async def run_turn(
     cost_known: bool = True if provider.local else False
     calls_used = 0
     last_text = ""
+    last_step_tokens = 0
+    time_reason = f"time cap ({int(lim.seconds)}s)"
+    token_reason = f"token cap ({lim.tokens})"
+    call_reason = f"tool-call cap ({lim.calls})"
+
+    def _account(reply: WireResponse) -> None:
+        nonlocal total_cost, cost_known
+        total_usage.add(reply.usage)
+        if reply.cost_known and reply.cost_usd is not None:
+            total_cost = round((total_cost or 0.0) + reply.cost_usd, 6)
+            cost_known = True
+        elif not provider.local:
+            cost_known = False
+            total_cost = None
+
+    def _capped(reason: str) -> dict[str, Any]:
+        return {
+            "type": "result",
+            "subtype": "capped",
+            "is_error": True,
+            "result": last_text,
+            "reason": reason,
+            "total_cost_usd": total_cost,
+            "cost_known": cost_known,
+            "usage": total_usage.as_dict(),
+            "usage_estimated": total_usage.estimated,
+            "history": convo,
+        }
+
+    async def _close(reason: str) -> AsyncIterator[dict[str, Any]]:
+        """End a turn at a cap. With `wrap_up`, the model first gets one request to write its
+        report, inside the time that is left."""
+        nonlocal last_text
+        remaining = lim.seconds - (clock() - started)
+        if wrap_up and remaining > 0:
+            convo.append({"role": "user", "content": wrap_up.replace("{reason}", reason)})
+            reply = None
+            try:
+                # The tools are still declared: a history that holds tool calls is refused by
+                # some endpoints without them. A call asked for here is not run.
+                reply = await driver.complete(
+                    provider,
+                    _wire_messages(),
+                    openai_tools,
+                    timeout_s=max(5.0, min(lim.idle_seconds, remaining)),
+                    on_text_delta=on_text_delta,
+                )
+            except Exception as exc:  # a closing step that fails must not cost the turn its record
+                logger.warning("AUGUR closing step failed: %s", exc)
+            if reply is not None:
+                _account(reply)
+                blocks: list[dict[str, Any]] = []
+                if reply.text:
+                    last_text = reply.text
+                    convo.append({"role": "assistant", "content": reply.text})
+                    blocks.append({"type": "text", "text": reply.text})
+                yield {
+                    "type": "assistant",
+                    "message": {"content": blocks, "usage": reply.usage.as_dict()},
+                    "usage_estimated": reply.usage.estimated,
+                }
+        yield _capped(reason)
+
+    reserve = wrap_up_reserve(lim.seconds) if wrap_up else 0.0
 
     for _step in range(max(1, lim.max_steps)):
         elapsed = clock() - started
         remaining = lim.seconds - elapsed
         if remaining <= 0:
-            yield {
-                "type": "result",
-                "subtype": "capped",
-                "is_error": True,
-                "result": last_text,
-                "reason": f"time cap ({int(lim.seconds)}s)",
-                "total_cost_usd": total_cost,
-                "cost_known": cost_known,
-                "usage": total_usage.as_dict(),
-                "usage_estimated": total_usage.estimated,
-                "history": convo,
-            }
+            yield _capped(time_reason)
             return
+        if wrap_up and _step > 0:
+            # Keep room for the closing step: once another step of work would leave none, the
+            # next request is the report.
+            if remaining <= reserve:
+                async for event in _close(time_reason):
+                    yield event
+                return
+            if last_step_tokens and total_usage.total_tokens + 2 * last_step_tokens > lim.tokens:
+                async for event in _close(token_reason):
+                    yield event
+                return
 
         req_timeout = max(5.0, min(lim.idle_seconds, remaining))
         reply = await driver.complete(
@@ -172,15 +256,8 @@ async def run_turn(
             on_text_delta=on_text_delta,
         )
 
-        total_usage.add(reply.usage)
-        if reply.cost_known and reply.cost_usd is not None:
-            if total_cost is None:
-                total_cost = 0.0
-            total_cost = round(total_cost + reply.cost_usd, 6)
-            cost_known = True
-        elif not provider.local:
-            cost_known = False
-            total_cost = None
+        _account(reply)
+        last_step_tokens = reply.usage.total_tokens
 
         if reply.text:
             last_text = reply.text
@@ -228,19 +305,9 @@ async def run_turn(
         }
 
         if total_usage.total_tokens > lim.tokens:
+            # past the cap already: no closing step, which would only go further past it
             convo.append(openai_assistant_msg)
-            yield {
-                "type": "result",
-                "subtype": "capped",
-                "is_error": True,
-                "result": last_text,
-                "reason": f"token cap ({lim.tokens})",
-                "total_cost_usd": total_cost,
-                "cost_known": cost_known,
-                "usage": total_usage.as_dict(),
-                "usage_estimated": total_usage.estimated,
-                "history": convo,
-            }
+            yield _capped(token_reason)
             return
 
         # No tool calls -> the model finished its turn cleanly.
@@ -260,18 +327,11 @@ async def run_turn(
             return
 
         if not executable_calls and hit_call_cap:
-            yield {
-                "type": "result",
-                "subtype": "capped",
-                "is_error": True,
-                "result": last_text,
-                "reason": f"tool-call cap ({lim.calls})",
-                "total_cost_usd": total_cost,
-                "cost_known": cost_known,
-                "usage": total_usage.as_dict(),
-                "usage_estimated": total_usage.estimated,
-                "history": convo,
-            }
+            if wrap_up and reply.text:
+                # what it said stays in front of it for the closing step; the calls it asked for do not
+                convo.append({"role": "assistant", "content": reply.text})
+            async for event in _close(call_reason):
+                yield event
             return
 
         convo.append(openai_assistant_msg)
@@ -325,29 +385,9 @@ async def run_turn(
         yield {"type": "user", "message": {"content": user_result_blocks}}
 
         if hit_call_cap:
-            yield {
-                "type": "result",
-                "subtype": "capped",
-                "is_error": True,
-                "result": last_text,
-                "reason": f"tool-call cap ({lim.calls})",
-                "total_cost_usd": total_cost,
-                "cost_known": cost_known,
-                "usage": total_usage.as_dict(),
-                "usage_estimated": total_usage.estimated,
-                "history": convo,
-            }
+            async for event in _close(call_reason):
+                yield event
             return
 
-    yield {
-        "type": "result",
-        "subtype": "capped",
-        "is_error": True,
-        "result": last_text,
-        "reason": f"max steps ({lim.max_steps})",
-        "total_cost_usd": total_cost,
-        "cost_known": cost_known,
-        "usage": total_usage.as_dict(),
-        "usage_estimated": total_usage.estimated,
-        "history": convo,
-    }
+    async for event in _close(f"max steps ({lim.max_steps})"):
+        yield event

@@ -19,6 +19,11 @@ WHY IT IS BUILT THIS WAY (the constraints, read off the code and the containers 
     and a dollar cap means nothing on a provider billed by subscription: the cap on a crow (tool
     calls, tokens, seconds) is counted here from the run's own event stream, and the process is
     ended when it is reached.
+  * A cap the crow cannot see is a cap it cannot plan for: it was cut in the middle of its work
+    and left the last lines of its text as its report. So the task names the limits (prompt()),
+    core counts down the calls and the seconds in every tool answer (`crow_budget`, murder.py),
+    and a crow on AUGUR gets one closing request to write its report when a cap ends it
+    (CROW_WRAP_UP). The caps themselves are unchanged, and still counted and enforced here.
   * The worker's rules go in through `--append-system-prompt` (the default system prompt stays:
     it carries Claude Code's own guidance on tools), the task itself on stdin, as for the brain.
   * `--disable-slash-commands` and CAVEMAN_DEFAULT_MODE=off: a crow's text is read by the harness
@@ -193,6 +198,12 @@ Rules:
   If that tool is refused to you, your model is not one the text may leave to: say so in your report
   and triage from `loot_list`'s metadata instead. Do not look for another way to read the text.
 - Say only what the tools returned. No results from memory, no guessed hosts, ports or versions.
+- Your run has limits, named under LIMITS in your task: tool calls, tokens and seconds. The harness
+  counts them and ends the run the moment one is passed, and what you had not written by then is
+  lost. Every tool answer carries `crow_budget`: the tool calls and the seconds you have left, as
+  the harness counts them. Fit the task to them. When either runs low, stop calling tools and write
+  your report from what you have: a report that says what is left is worth more than a run that
+  was cut.
 - When the task is done, or when you cannot finish it, stop and write your report.
 
 End with a report in exactly this shape (full, plain sentences: the harness and the orchestrator
@@ -204,6 +215,14 @@ PLANS: the plan ids you proposed, comma-separated, or none
 FOUND: what the tools showed, in a few sentences
 NOT DONE: what is left and why, or nothing
 """
+
+# What a crow on AUGUR is told when a cap ends its run: one request, in which nothing it asks for
+# is run. The words are the harness's own; `{reason}` is the cap, as the harness names it.
+CROW_WRAP_UP = (
+    "[From the harness, not typed by the operator.] This run is at its {reason}: no further tool "
+    "call will be run. Write your report now, in the shape your rules give, from what the tools "
+    "already returned, and say in NOT DONE what is left."
+)
 
 _QUEUED_NOTE = " (the crow waits until a running one ends)"
 
@@ -466,13 +485,17 @@ class Murder:
         return argv
 
     def prompt(self, run: CrowRun) -> str:
-        """The task, on the crow's stdin."""
-        t = run.task
+        """The task, on the crow's stdin, with the limits its run is held to."""
+        t, lim = run.task, self.limits
         lines = [
             "TASK", f"NAME: {t.name}", f"MURDER: {run.murder_id}", "",
             "BRIEF", t.brief.strip(), "",
             "ADDRESSES this task is about (no others):", *(t.addresses or ["none named"]), "",
             "TOOLS this task was given:", *t.tools, "",
+            "LIMITS of this run (the harness ends it the moment one is passed):",
+            f"tool calls: {lim.calls}",
+            f"tokens: {lim.tokens} (everything read and written, added up over every step)",
+            f"seconds: {lim.seconds}", "",
         ]
         return "\n".join(lines)
 
@@ -593,6 +616,7 @@ class Murder:
                 wire=wire,
                 on_local_reject=_report_local_reject,
                 clock=self._clock,
+                wrap_up=CROW_WRAP_UP,
             ):
                 yield event
 

@@ -844,6 +844,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             )
             lease = harness.crows.lookup(supplied) if supplied else None
             if lease is not None:
+                harness.crows.seen(lease.crow_id)   # its seconds are counted from its first request
                 tok = bind_crow(lease)
                 try:
                     return await call_next(request)
@@ -2486,6 +2487,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         if reason not in ("unknown_tool", "invalid_json"):
             raise HTTPException(422, "reason must be unknown_tool or invalid_json")
         tool_clipped = (body.tool or "").strip()[:80]
+        # a call AUGUR turned down itself never reached the tools, but it counts against the
+        # crow's tool calls there: count it here too, so that `crow_budget` says the same
+        harness.crows.count_call(lease.crow_id)
         harness.evidence.append(
             "crow_local_reject",
             {

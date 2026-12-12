@@ -6,7 +6,10 @@ The assistant service runs the short-lived `claude -p` worker processes (`worker
   - binding each incoming `/mcp` request to its `CrowLease` via a ContextVar,
   - filtering `tools/list` and refusing disallowed tools or out-of-slice targets,
   - rolling finished crow spend/usage into the engagement budget (once per crow) and
-    persisting murder records into `corvus.db`.
+    persisting murder records into `corvus.db`,
+  - telling a crow, in every tool answer, how many tool calls and seconds its run has left
+    (`crow_budget`). The limits are the assistant service's, and it is the one that enforces
+    them; core is only where every tool answer is written, so it is where the count is shown.
 """
 
 from __future__ import annotations
@@ -16,7 +19,9 @@ import ipaddress
 import re
 import secrets
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import ClassVar
@@ -51,6 +56,14 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _limit(limits: dict[str, Any] | None, key: str) -> int:
+    """One limit out of what the assistant service reported: a positive whole number, or 0."""
+    value = (limits or {}).get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
 def _parse_network(raw: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
     text = (raw or "").strip()
     if not text:
@@ -76,6 +89,10 @@ class CrowLease:
     # this crow read the text of a share (snaffle_triage_read): on any other model that text
     # would leave the engagement, so the crow works from metadata alone.
     local_verified: bool = False
+    # The limits of this crow's run, as the assistant service holds them (0: not known here, and
+    # then no count is shown). Shown to the crow, never enforced from here.
+    max_calls: int = 0
+    max_seconds: int = 0
 
     # Tools no crow is ever given, whatever a task says, with the reason: {name: reason}. Filled
     # in by the module that keeps the list (workers.CROW_NEVER), so that this door knows it too.
@@ -145,11 +162,14 @@ def unbind_crow(tok: Token[CrowLease | None]) -> None:
 class CrowTokenRegistry:
     """Thread-safe ephemeral bearer token store for active and queued crows."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._lock = threading.RLock()
         self._by_token: dict[str, CrowLease] = {}
         self._token_by_crow: dict[str, str] = {}
         self._accounted_crows: set[str] = set()
+        self._clock = clock
+        self._calls: dict[str, int] = {}          # tool calls seen, per crow
+        self._first_seen: dict[str, float] = {}   # when a crow first reached core, per crow
 
     def mint_murder(
         self,
@@ -159,8 +179,12 @@ class CrowTokenRegistry:
         murder_id: str = "",
         local_verified: bool = False,
         never: dict[str, str] | None = None,
+        limits: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, str], dict[str, str], list[CrowLease]]:
         """Validate tasks and mint (murder_id, crow_ids, tokens, leases) before dispatching.
+
+        limits: the worker role's limits as the assistant service reports them (`calls`,
+        `seconds`), written on every lease so that a crow's tool answers can count them down.
 
         never: the tools no crow is ever given ({name: reason}, workers.CROW_NEVER). A task that
         names one is refused here, before any token exists: the assistant service refuses it too,
@@ -169,6 +193,7 @@ class CrowTokenRegistry:
             raise MurderError("tasks must contain between 1 and 32 crow tasks")
         mid = (murder_id or "").strip() or f"murder-{uuid.uuid4().hex[:8]}"
         now = _now_iso()
+        max_calls, max_seconds = _limit(limits, "calls"), _limit(limits, "seconds")
         seen_names: set[str] = set()
         crow_ids: dict[str, str] = {}
         tokens: dict[str, str] = {}
@@ -224,6 +249,8 @@ class CrowTokenRegistry:
                 tools=frozenset(norm_tools),
                 created_at=now,
                 local_verified=bool(local_verified),
+                max_calls=max_calls,
+                max_seconds=max_seconds,
             )
             crow_ids[name] = cid
             tokens[name] = tok
@@ -245,8 +272,43 @@ class CrowTokenRegistry:
                     return lease
         return None
 
+    def seen(self, crow_id: str) -> None:
+        """A crow reached core. Its first request (its MCP session opening, before its model has
+        said a word) is where its seconds are counted from: core does not start the process, and
+        a crow that waited in the queue has not used any of its time."""
+        with self._lock:
+            self._first_seen.setdefault(crow_id, self._clock())
+
+    def count_call(self, crow_id: str) -> None:
+        """One tool call of a crow, refused or not: the assistant service counts those too."""
+        with self._lock:
+            self._first_seen.setdefault(crow_id, self._clock())
+            self._calls[crow_id] = self._calls.get(crow_id, 0) + 1
+
+    def budget(self, lease: CrowLease) -> dict[str, int] | None:
+        """What a crow's run has left, for its tool answers: None when its limits are not known
+        here. The assistant service's own count is the one that ends the run; this one starts a
+        moment later (at the crow's first request, not at its start), so it is a little generous."""
+        if lease.max_calls <= 0 and lease.max_seconds <= 0:
+            return None
+        with self._lock:
+            used = self._calls.get(lease.crow_id, 0)
+            first = self._first_seen.get(lease.crow_id)
+        left: dict[str, int] = {}
+        if lease.max_calls > 0:
+            left["tool_calls_left"] = max(0, lease.max_calls - used)
+        if lease.max_seconds > 0:
+            elapsed = 0.0 if first is None else self._clock() - first
+            left["seconds_left"] = max(0, int(lease.max_seconds - elapsed))
+        return left
+
+    def _forget(self, crow_id: str) -> None:
+        self._calls.pop(crow_id, None)
+        self._first_seen.pop(crow_id, None)
+
     def revoke_crow(self, crow_id: str) -> bool:
         with self._lock:
+            self._forget(crow_id)
             tok = self._token_by_crow.pop(crow_id, None)
             if tok is not None:
                 self._by_token.pop(tok, None)
@@ -257,6 +319,7 @@ class CrowTokenRegistry:
         with self._lock:
             cids = [cid for cid, tok in self._token_by_crow.items() if self._by_token.get(tok) and self._by_token[tok].murder_id == murder_id]
             for cid in cids:
+                self._forget(cid)
                 tok = self._token_by_crow.pop(cid, None)
                 if tok:
                     self._by_token.pop(tok, None)
@@ -267,6 +330,8 @@ class CrowTokenRegistry:
             n = len(self._token_by_crow)
             self._by_token.clear()
             self._token_by_crow.clear()
+            self._calls.clear()
+            self._first_seen.clear()
             return n
 
     def active_leases(self) -> list[CrowLease]:

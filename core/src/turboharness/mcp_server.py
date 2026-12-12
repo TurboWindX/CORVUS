@@ -6,6 +6,7 @@ Those belong to the operator and exist only in the GUI API.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import secrets
@@ -329,6 +330,8 @@ def build_mcp(
             if lease is not None:
                 record["crow"] = lease.crow_id
                 record["murder"] = lease.murder_id
+                with contextlib.suppress(Exception):  # the count must never cost the answer itself
+                    harness.crows.count_call(lease.crow_id)
             try:
                 if lease is not None:
                     if not lease.allows_tool(tool_name):
@@ -377,6 +380,15 @@ def build_mcp(
                 line = harness.status_line()
             except Exception as exc:  # the status line must never cost the answer itself
                 line = f"status unavailable: {exc}"
+            # A crow is also told what its run has left (tool calls, seconds): its limits end the
+            # run without warning, and a worker that cannot see them cannot plan for them.
+            lease = current_crow()
+            budget = None
+            if lease is not None:
+                with contextlib.suppress(Exception):
+                    budget = harness.crows.budget(lease)
+            if budget:
+                return {"harness_status": line, "crow_budget": budget, **result}
             return {"harness_status": line, **result}
 
         return mcp.tool()(logged)
@@ -1103,19 +1115,6 @@ def build_mcp(
         return _plan_view(plan, gui_url)
 
     @tool
-    async def resolve_hosts(domain_controller_ip: str, refresh: bool = False) -> dict:
-        """Ask a domain controller's DNS for the name of every computer the directory holds (MITRE
-        T1018), so that what was collected is compared with what was scanned. The DC is the plan's
-        policy target and the only thing asked. refresh: ask again for every computer.
-        directory_summary.computers then lists the ones never scanned and the ones out of scope.
-        The when and the what-next: playbook('resolve')."""
-        try:
-            plan = create_resolve(harness.playbooks, domain_controller_ip, refresh=refresh, requested_by="brain")
-        except (PlaybookError, ValueError) as exc:
-            return {"error": str(exc)}
-        return _plan_view(plan, gui_url)
-
-    @tool
     async def pull_files(hosts: list[str], files: list[str], username: str | None = None,
                          credential_id: str | None = None, ticket_id: str | None = None, domain: str | None = None,
                          protocol: str = "smb", nfs_uid: int = 0, nfs_gid: int = 0, nfs_gids: list[int] | None = None,
@@ -1139,6 +1138,19 @@ def build_mcp(
                                    protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids,
                                    nfs_privport=nfs_privport, domain_controller=domain_controller, hostnames=hostnames,
                                    timeout_s=timeout_s, requested_by="brain")
+        except (PlaybookError, ValueError) as exc:
+            return {"error": str(exc)}
+        return _plan_view(plan, gui_url)
+
+    @tool
+    async def resolve_hosts(domain_controller_ip: str, refresh: bool = False) -> dict:
+        """Ask a domain controller's DNS for the name of every computer the directory holds (MITRE
+        T1018), so that what was collected is compared with what was scanned. The DC is the plan's
+        policy target and the only thing asked. refresh: ask again for every computer.
+        directory_summary.computers then lists the ones never scanned and the ones out of scope.
+        The when and the what-next: playbook('resolve')."""
+        try:
+            plan = create_resolve(harness.playbooks, domain_controller_ip, refresh=refresh, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)
@@ -2046,6 +2058,9 @@ def build_mcp(
 
         Every crow receives its own ephemeral MCP lease enforced on tools/list and tools/call.
         Poll progress and collect reports with `murder_results(murder_id)`.
+
+        A crow is ended at the worker limits (`crow_limits` in the answer): size each task to
+        fit, or split it.
         """
         if assistant_call is None:
             return {"error": "murder dispatch requires the assistant service"}
@@ -2064,6 +2079,11 @@ def build_mcp(
         except Exception:
             role = None
         local_verified = bool(isinstance(role, dict) and role.get("local_verified"))
+        # ... and the limits a crow's run is held to, which the assistant service counts and
+        # enforces: written on each lease so that the crow's tool answers can count them down.
+        crow_limits = role.get("limits") if isinstance(role, dict) else None
+        if not isinstance(crow_limits, dict):
+            crow_limits = None
         # If a USD cap is active, refuse remote AUGUR workers whose wire cannot measure USD spend
         # instead of silently counting $0.00 (local models have real marginal cost $0.00 -> cost_known=True).
         if harness.store.budget.get("max_cost_usd") is not None:
@@ -2079,7 +2099,8 @@ def build_mcp(
 
         try:
             mid, crow_ids, tokens, leases = harness.crows.mint_murder(
-                tasks, registered_tools, murder_id=murder_id, local_verified=local_verified, never=CROW_NEVER
+                tasks, registered_tools, murder_id=murder_id, local_verified=local_verified, never=CROW_NEVER,
+                limits=crow_limits,
             )
         except MurderError as exc:
             return {"error": str(exc)}
@@ -2147,10 +2168,15 @@ def build_mcp(
             operator="brain",
         )
         harness.record_murder_views(res)
-        return {
+        out = {
             "murder_id": res.get("murder_id") or mid,
             "crows": res.get("crows") or [],
         }
+        if crow_limits:
+            out["crow_limits"] = {
+                key: crow_limits[key] for key in ("calls", "tokens", "seconds", "parallel") if key in crow_limits
+            }
+        return out
 
     @tool
     async def murder_results(murder_id: str = "") -> dict:
