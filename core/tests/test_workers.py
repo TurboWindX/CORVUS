@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -22,7 +24,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from turboharness import assistant, workers
-from turboharness.assistant import Brain, ModelError
+from turboharness.assistant import LINE_LIMIT, Brain, ModelError
+from turboharness.codex_cli import CODEX_BEARER_ENV
 from turboharness.workers import CAPPED, DONE, FAILED, QUEUED, RUNNING, STOPPED, CrowLimits, CrowTask, Murder
 
 FAKE = str(Path(__file__).with_name("fake_claude.py"))
@@ -592,3 +595,405 @@ def test_per_role_effort_persists_and_wires_to_cli_codex_and_local_augur(tmp_pat
     reloaded_murder = Murder(reloaded_brain)
     assert reloaded_murder.effort == "low"
     assert reloaded_murder.thinking is False
+
+
+# -- the process itself: started, read and ended by the shared CLI code ----------------------------
+# Nothing below starts a process, waits on a clock or reads a credential: asyncio's spawn and the
+# group signal are replaced, the pipes are asyncio's own readers fed by the test, and the only
+# timers are the limits under test, set to a hundredth of a second.
+
+class Child:
+    """A CLI as asyncio hands it over: real pipe readers, a process id, and a record of how it was
+    ended. A `stubborn` one has a child of its own: its leader exits on SIGTERM, and the group --
+    and with it the pipes -- lasts until SIGKILL."""
+
+    def __init__(self, pid: int, limit: int, stubborn: bool = False) -> None:
+        self.pid, self.stubborn = pid, stubborn
+        self.returncode: int | None = None
+        self.stdin = Stdin()
+        self.stdout, self.stderr = asyncio.StreamReader(limit=limit), asyncio.StreamReader(limit=limit)
+        self.exited = asyncio.Event()
+        self.alive = True            # whether anything of its process group is left
+        self.signals: list = []
+
+    def say(self, data: bytes, pieces: int = 0) -> None:
+        """Write to its output: at once, or `pieces` bytes at a time over as many turns of the loop."""
+        if not pieces:
+            return self.stdout.feed_data(data)
+        loop = asyncio.get_running_loop()
+        for at in range(0, len(data), pieces):
+            loop.call_soon(self.stdout.feed_data, data[at:at + pieces])
+
+    def _gone(self) -> None:
+        self.alive = False
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+
+    def exit(self, code: int = 0) -> None:
+        self.returncode = code
+        self.exited.set()
+        self._gone()
+
+    async def wait(self) -> int:
+        await self.exited.wait()
+        return self.returncode
+
+    def signalled(self, sig: int) -> None:
+        if not self.alive:
+            raise ProcessLookupError
+        if sig == 0:
+            return
+        self.signals.append(sig)
+        if self.returncode is None:
+            self.returncode = -sig
+            self.exited.set()
+        if not self.stubborn or sig == signal.SIGKILL:
+            self._gone()
+
+    def terminate(self) -> None:     # where there are no process groups
+        self.signals.append("terminate")
+        self.exit(-15)
+
+    def kill(self) -> None:
+        self.signals.append("kill")
+        self.exit(-9)
+
+
+class Cli:
+    """Every process asked for is a Child, and a signal to a group reaches the Child with that id."""
+
+    def __init__(self, monkeypatch, script=None, *, groups: bool = True, stubborn: bool = False,
+                 hold: bool = False) -> None:
+        self.script, self.stubborn = script, stubborn
+        self.children: list[Child] = []
+        self.calls: list[dict] = []
+        self.hold = hold
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", self.spawn)
+        monkeypatch.setattr("turboharness.codex_cli._POSIX_GROUPS", groups)
+        monkeypatch.setattr("turboharness.codex_cli.CLI_STOP_GRACE", 0.01)
+        monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setattr(os, "killpg", self.killpg, raising=False)
+
+    async def spawn(self, *argv, **kwargs):
+        self.calls.append({"argv": list(argv), **kwargs})
+        if self.hold:
+            self.spawning, self.release = getattr(self, "spawning", asyncio.Event()), getattr(self, "release", asyncio.Event())
+            self.spawning.set()
+            await self.release.wait()
+        child = Child(4100 + len(self.children), kwargs["limit"], self.stubborn)
+        self.children.append(child)
+        if self.script:
+            self.script(child)
+        return child
+
+    def killpg(self, pid: int, sig: int) -> None:
+        next(c for c in self.children if c.pid == pid).signalled(sig)
+
+
+def flock(tmp_path, **kw) -> Murder:
+    """A murder whose crows are started by the shared CLI code (no spawner handed in)."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / ".mcp.json").write_text(json.dumps({"mcpServers": {"turboharness": {
+        "type": "http", "url": "http://127.0.0.1:8787/mcp"}}}), encoding="utf-8")
+    limits, clock = kw.pop("limits", None), kw.pop("clock", None)
+    murder = Murder(Brain(workspace=workspace, state_dir=tmp_path / "state", claude="claude", **kw), clock=clock)
+    if limits is not None:
+        murder.limits = limits
+    return murder
+
+
+def play(scenario):
+    """Run a scenario to its end, or fail: a crow that is never reaped must not hang the suite."""
+    async def bounded():
+        result = await asyncio.wait_for(scenario(), 10)
+        left = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+        assert left == [], f"tasks still running after the crows ended: {left}"
+        return result
+    return asyncio.run(bounded())
+
+
+async def until(holds) -> None:
+    for _ in range(2000):
+        if holds():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the condition never held")
+
+
+def at_the_end(murder: Murder, cli: Cli) -> list[bool]:
+    """Whether anything was left of a crow's process group at the moment that crow was reported
+    finished: one entry per crow that had a process."""
+    seen: list[bool] = []
+    real = murder._emit
+
+    def emit(run, event, **extra):
+        if event == "finished" and run.proc is not None:
+            seen.append(run.proc.alive)
+        real(run, event, **extra)
+
+    murder._emit = emit
+    return seen
+
+
+def ndjson(*events) -> bytes:
+    return b"".join(json.dumps(e, ensure_ascii=False).encode("utf-8") + b"\n" for e in events)
+
+
+def test_a_crows_output_is_read_whole_however_it_is_cut_and_junk_is_skipped(tmp_path, monkeypatch):
+    written = (
+        ndjson(call(1))
+        + b"this line is not JSON\n" + b"[1, 2, 3]\n" + b'{"type": "assistant", "message": \n' + b"\n" + b"\xff\xfe\n"
+        + ndjson(answer("plan-crow7"))
+        # the last record has no line end, and a character of two bytes in it
+        + json.dumps(report("REPORT\nDONE: yes\nFOUND: caf\u00e9 share"), ensure_ascii=False).encode("utf-8")
+    )
+
+    def script(child: Child) -> None:
+        child.say(written, pieces=7)          # no read ends where a record does
+        asyncio.get_running_loop().call_soon(child.exit, 0)
+
+    cli = Cli(monkeypatch, script)
+    murder = flock(tmp_path)
+    alive = at_the_end(murder, cli)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()], tokens={"triage": "crow-token"})
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert (run.status, run.reason, run.calls, run.plans) == (DONE, "", 1, ["plan-crow7"])
+    assert run.report == "REPORT\nDONE: yes\nFOUND: caf\u00e9 share"
+    (child,), (started,) = cli.children, cli.calls
+    # its own process group, a line as long as a tool answer can be, and the task on its input
+    assert started["start_new_session"] is True and started["limit"] == LINE_LIMIT
+    assert started["cwd"] == murder.brain.workspace and started["argv"][:2] == ["claude", "-p"]
+    assert child.stdin.written.decode() == murder.prompt(run) and child.stdin.closed
+    assert child.signals == [] and alive == [False]   # it ended by itself, and was gone when reported
+
+
+def test_a_codex_crow_is_read_the_same_way(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    records = [
+        {"type": "thread.started", "thread_id": "thr-1"},
+        {"type": "item.started", "item": {"id": "c1", "type": "mcp_tool_call", "server": "turboharness",
+                                          "tool": "host_details", "arguments": {"address": ADDRESS}}},
+        {"type": "item.completed", "item": {"id": "c1", "type": "mcp_tool_call",
+                                            "result": {"content": [{"type": "text", "text": json.dumps({"plan_id": "plan-crow9"})}]}}},
+        {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "REPORT\nDONE: yes"}},
+        {"type": "turn.completed", "usage": {"input_tokens": 50, "cached_input_tokens": 10, "output_tokens": 20}},
+    ]
+
+    def script(child: Child) -> None:
+        child.say(ndjson(records[0]) + b"not a record\n" + ndjson(*records[1:]), pieces=11)
+        asyncio.get_running_loop().call_soon(child.exit, 0)
+
+    cli = Cli(monkeypatch, script)
+    murder = flock(tmp_path, allow_third_party=True)
+    murder.set_role("codex", "gpt-5.4")
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()], tokens={"triage": "crow-lease"})
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert (run.status, run.calls, run.plans, run.runtime) == (DONE, 1, ["plan-crow9"], "codex_cli")
+    (child,), (started,) = cli.children, cli.calls
+    assert "--ephemeral" in started["argv"] and started["env"][CODEX_BEARER_ENV] == "crow-lease"
+    assert started["start_new_session"] is True and started["limit"] == LINE_LIMIT
+    assert child.stdin.written.decode() == f"{workers.CROW_RULES.strip()}\n\n{murder.prompt(run)}"
+    assert not child.alive and child.signals == []
+
+
+def test_a_record_longer_than_a_line_may_be_fails_the_crow_and_ends_its_process(tmp_path, monkeypatch):
+    monkeypatch.setattr(workers, "LINE_LIMIT", 4096)
+    cli = Cli(monkeypatch, lambda child: child.say(ndjson(call(1)) + b'{"type": "user", "pad": "' + b"x" * 20000))
+    murder = flock(tmp_path)
+    alive = at_the_end(murder, cli)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()])
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert run.status == FAILED and run.reason == "ValueError: CLI JSON record exceeds the stream size limit"
+    assert run.calls == 1 and cli.children[0].signals == [signal.SIGTERM] and alive == [False]
+
+
+def test_what_a_cli_says_on_its_error_output_is_read_and_its_end_kept(tmp_path, monkeypatch):
+    def script(child: Child) -> None:
+        # more than any pipe holds: unread, a real CLI would stop here with its pipe full
+        child.stderr.feed_data(b"debug: retrying\n" * 40000 + b"\x1b[31merror:\x1b[0m not signed in\n")
+        asyncio.get_running_loop().call_soon(child.exit, 3)
+
+    cli = Cli(monkeypatch, script)
+    murder = flock(tmp_path)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()])
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert run.status == FAILED and run.reason.startswith("the run ended with code 3: ")
+    assert run.reason.endswith("debug: retrying error: not signed in") and "\x1b" not in run.reason
+    assert len(run.reason) <= len("the run ended with code 3: ") + 200
+    assert not cli.children[0].alive
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+@pytest.mark.parametrize("cap", ["calls", "tokens", "seconds", "refused"])
+def test_a_cap_ends_the_whole_process_group_before_the_crow_is_reported(tmp_path, monkeypatch, cap, stubborn):
+    said = {
+        "calls": ndjson(call(1, tokens=10), answer(), call(2, tokens=10)),
+        "tokens": ndjson(call(1, tokens=6000, spent=500)),
+        "seconds": ndjson(call(1, tokens=10)),
+        "refused": ndjson(call(1, tokens=10), refused(json.dumps(
+            {"error": "crow crow-1 (triage) refused: 10.9.9.9 is outside the addresses this task was given"}))),
+    }[cap]
+    cli = Cli(monkeypatch, lambda child: child.say(said), stubborn=stubborn)   # it says that, and stays
+    limits = {"calls": CrowLimits(calls=1), "tokens": CrowLimits(tokens=1000), "seconds": CrowLimits(seconds=10),
+              "refused": CrowLimits()}[cap]
+    # for the time cap: the clock jumps once the process is there, past the limit
+    murder = flock(tmp_path, limits=limits,
+                   clock=(lambda: 50.0 if cli.children else 0.0) if cap == "seconds" else None)
+    alive = at_the_end(murder, cli)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()])
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    expected = {"calls": (CAPPED, "tool-call cap (1)"), "tokens": (CAPPED, "token cap (1000)"),
+                "seconds": (CAPPED, "time cap (10s)")}.get(cap)
+    if expected:
+        assert (run.status, run.reason) == expected
+    else:
+        assert run.status == STOPPED and "refused" in run.reason
+    (child,) = cli.children
+    assert child.signals == ([signal.SIGTERM, signal.SIGKILL] if stubborn else [signal.SIGTERM])
+    assert alive == [False] and child.exited.is_set() and murder.status()["active"] == 0
+
+
+def test_a_silent_crow_is_ended_with_its_process_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(workers, "IDLE_SECONDS", 0.01)
+    cli = Cli(monkeypatch, lambda child: child.say(ndjson(call(1))), stubborn=True)   # one call, then nothing
+    murder = flock(tmp_path)
+    alive = at_the_end(murder, cli)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()])
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert (run.status, run.reason, run.calls) == (CAPPED, "no output for 0.01s", 1)
+    assert cli.children[0].signals == [signal.SIGTERM, signal.SIGKILL] and alive == [False]
+
+
+def test_a_cli_that_closes_its_output_and_stays_is_still_ended(tmp_path, monkeypatch):
+    monkeypatch.setattr(workers, "EXIT_SECONDS", 0.01)
+
+    def script(child: Child) -> None:
+        child.say(ndjson(call(1), answer(), report()))
+        child.stdout.feed_eof()                # the answer is whole; the process does not go
+
+    cli = Cli(monkeypatch, script)
+    murder = flock(tmp_path)
+    alive = at_the_end(murder, cli)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()])
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert (run.status, run.report) == (DONE, REPORT)
+    assert cli.children[0].signals == [signal.SIGTERM] and alive == [False]
+
+
+def test_where_there_are_no_process_groups_the_process_is_terminated(tmp_path, monkeypatch):
+    cli = Cli(monkeypatch, lambda child: child.say(ndjson(call(1), answer(), call(2))), groups=False)
+    murder = flock(tmp_path, limits=CrowLimits(calls=1))
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task()])
+        await settled(murder)
+        return runs
+
+    (run,) = play(scenario)
+    assert (run.status, run.reason) == (CAPPED, "tool-call cap (1)")
+    assert cli.calls[0]["start_new_session"] is False and cli.children[0].signals == ["terminate"]
+
+
+def test_stopping_many_crows_at_once_ends_every_process_and_starts_none(tmp_path, monkeypatch):
+    cli = Cli(monkeypatch, lambda child: child.say(ndjson(call(1))))
+    murder = flock(tmp_path, limits=CrowLimits(parallel=3))
+    alive = at_the_end(murder, cli)
+
+    async def scenario():
+        runs = murder.dispatch("m-1", [task(name) for name in ("a", "b", "c", "d", "e")])
+        other, = murder.dispatch("m-2", [task("f")])
+        await until(lambda: [r.calls for r in runs[:3]] == [1, 1, 1])
+        assert [r.status for r in runs] == [RUNNING] * 3 + [QUEUED] * 2 and len(cli.children) == 3
+        assert await murder.stop("m-1") == 5
+        assert [(r.status, r.reason) for r in runs] == [(STOPPED, "stopped")] * 5
+        assert [c.signals for c in cli.children[:3]] == [[signal.SIGTERM]] * 3
+        # the two that waited were never started; the other murder's crow took a freed place
+        await until(lambda: other.calls == 1)
+        assert len(cli.children) == 4 and other.status == RUNNING
+        assert await murder.stop() == 1 and await murder.stop() == 0
+        return runs + [other]
+
+    runs = play(scenario)
+    assert all(not child.alive for child in cli.children) and murder.status()["active"] == 0
+    assert alive == [False] * 4              # each was gone when its crow was reported stopped
+    assert [r.status for r in runs] == [STOPPED] * 6
+
+
+def test_a_stop_that_arrives_while_the_process_is_being_started_still_ends_it(tmp_path, monkeypatch):
+    cli = Cli(monkeypatch, hold=True)
+    murder = flock(tmp_path)
+
+    async def scenario():
+        (run,) = murder.dispatch("m-1", [task()])
+        await until(lambda: getattr(cli, "spawning", None) is not None and cli.spawning.is_set())
+        assert cli.children == [] and run.proc is None      # asked for, not yet handed over
+        stopping = asyncio.create_task(murder.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not stopping.done()                           # the stop waits for what it must end
+        cli.release.set()
+        assert await stopping == 1
+        return run
+
+    run = play(scenario)
+    assert (run.status, run.reason) == (STOPPED, "stopped")
+    assert cli.children[0].signals == [signal.SIGTERM] and not cli.children[0].alive
+
+
+def test_a_crow_stopped_before_its_first_step_is_recorded_and_frees_its_place(tmp_path, monkeypatch):
+    def script(child: Child) -> None:
+        child.say(ndjson(call(1), answer(), report()))
+        asyncio.get_running_loop().call_soon(child.exit, 0)
+
+    cli = Cli(monkeypatch, script)
+    murder = flock(tmp_path, limits=CrowLimits(parallel=1))
+
+    async def scenario():
+        (first,) = murder.dispatch("m-1", [task("a")])
+        assert await murder.stop() == 1                      # in the same turn of the loop: it never ran
+        assert (first.status, first.reason, bool(first.finished)) == (STOPPED, "stopped", True)
+        assert cli.children == [] and murder.status()["active"] == 0
+        (second,) = murder.dispatch("m-2", [task("b")])      # the one place under the cap is free
+        await settled(murder)
+        return first, second
+
+    first, second = play(scenario)
+    assert second.status == DONE and len(cli.children) == 1
+    finished = [e for e in murder.brain.events if e.get("kind") == "crow" and e["event"] == "finished"]
+    assert [(e["crow"], e["status"]) for e in finished] == [(first.id, STOPPED), (second.id, DONE)]

@@ -36,6 +36,15 @@ WHAT IS READ FROM THE RUN (Claude Code's stream-json, one JSON object per line):
   {"type": "result", "subtype": ..., "is_error": ..., "result": <str>, "usage": {...}}
 A line of any other shape is skipped, never fatal.
 
+THE PROCESS: a crow on Claude Code or on the Codex CLI is a child process, and it is owned the way
+the brain's is, by the same code (codex_cli.py): `cli_process` starts it as the leader of its own
+process group and, however the run ends -- its own exit, a cap, silence, a stop, a stop that
+arrives while it is still being started -- ends the whole group (SIGTERM, then SIGKILL) and reads
+its pipes to their end, so that no child of the CLI is left running and no pipe is left open.
+`cli_records` reads its output a line at a time whatever the size of the reads, and skips what is
+not a JSON object; `stream_tail` keeps reading its error output, which nothing read before (a CLI
+that wrote enough of it stopped, its pipe full), and keeps the end of it for the record.
+
 HYGIENE: a crow's report and everything it wrote is the text of a MODEL that read the target's
 text: it is kept bounded, shown, and never taken as evidence. The plans a crow made are not read
 off its prose but off the tool results that created them (a `plan_id` in a tool result), and
@@ -61,15 +70,17 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .assistant import EFFORT_LEVELS, MCP_SERVER, PROVIDERS, Brain, ModelError, normalize_effort
+from .assistant import EFFORT_LEVELS, LINE_LIMIT, MCP_SERVER, PROVIDERS, Brain, ModelError, normalize_effort
 from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
-from .codex_cli import normalize_codex_event
+from .codex_cli import cli_process, cli_records, normalize_codex_event, stream_tail, strip_ansi
 from .crowfence import REFUSED_BY_CORE
 
 MAX_TEXT = 20000     # characters of a crow's text kept for the console
 MAX_REPORT = 6000    # characters of its final report kept and handed to the brain
 MAX_TOOL_NAMES = 200
 IDLE_SECONDS = 300   # a crow silent this long is ended (recorded as such: not a failure of the model)
+EXIT_SECONDS = 10    # after its output ends, how long a crow's process is given to exit by itself
+STDERR_TAIL = 1500   # bytes kept of what the process wrote to its error output
 
 RUNNING = "running"
 QUEUED = "queued"
@@ -346,7 +357,9 @@ class Murder:
         self._role_file = brain.state_dir / "crow.json"
         self.crows: dict[str, CrowRun] = {}
         self.order: list[str] = []           # crow ids, oldest first; what is still open is kept
-        self._spawn = spawn or asyncio.create_subprocess_exec
+        # None: the process is cli_process's (its own group, reaped whole). A function given here
+        # is called in its place, as asyncio.create_subprocess_exec would be: a seam for tests.
+        self._spawn = spawn
         self._clock = clock or time.monotonic
         self._augur_source_override = augur_source
         self.provider, self.model, self.limits, self.thinking, self.effort = self._load_role()
@@ -581,42 +594,87 @@ class Murder:
         parts.append(CROW_RULES.strip())
         return "\n\n".join(p for p in parts if p)
 
-    async def _cli_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
-        """Subprocess event source for `claude -p` (preserves self._spawn and test_workers.py untouched)."""
+    @contextlib.asynccontextmanager
+    async def _process(self, argv: list[str], env: dict[str, str]) -> AsyncIterator[Any]:
+        """A crow's process, owned from the moment it is asked for to the moment it is gone."""
+        if self._spawn is None:
+            async with cli_process(argv, cwd=self.brain.workspace, env=env, limit=LINE_LIMIT) as proc:
+                yield proc
+            return
+        # A spawner that was handed in made no promise of a process group, so there is none to
+        # signal: its one process is killed and waited for.
         proc = await self._spawn(
-            *self.command(run),
-            cwd=self.brain.workspace,
-            env=self.env(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            *argv, cwd=self.brain.workspace, env=env, limit=LINE_LIMIT,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
-        run.proc = proc
-        assert proc.stdin and proc.stdout and proc.stderr
         try:
-            proc.stdin.write(self.prompt(run).encode("utf-8"))
-            await proc.stdin.drain()
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    break
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(event, dict):
-                    yield event
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=10)
-            yield {"type": "_exit", "returncode": proc.returncode}
+            yield proc
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(Exception):
                     proc.kill()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=5)
+
+    async def _process_source(
+        self,
+        run: CrowRun,
+        argv: list[str],
+        env: dict[str, str],
+        prompt: str,
+        events: Callable[[dict[str, Any]], list[dict[str, Any]]],
+    ) -> AsyncIterator[dict[str, Any]]:
+        """The events of one CLI run: `events` turns each record the process writes into the
+        events _run reads. Ends with an `_exit` event when the process closed its output.
+
+        Leaving this generator at any point -- it is closed after a cap, or the wait for its next
+        event is cancelled by a time limit or a stop -- leaves `_process`, which ends the process.
+        The prompt is written while the output is read: a CLI that answers before it has read all
+        of its input does not stop both sides. One generator and not two nested ones: closing an
+        outer generator does not close the one it reads from until the collector gets to it."""
+        async with self._process(argv, env) as proc:
+            run.proc = proc
+
+            async def send_prompt() -> None:
+                try:
+                    proc.stdin.write(prompt.encode("utf-8"))
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # it exited early; what it said on its error output is the record
+                finally:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+
+            async def error_output() -> bytes:
+                try:
+                    return await stream_tail(proc.stderr, STDERR_TAIL)
+                except Exception:  # noqa: BLE001 -- it is for the record: not reading it fails no crow
+                    return b""
+
+            writer = asyncio.create_task(send_prompt())
+            errors = asyncio.create_task(error_output())
+            try:
+                async with contextlib.aclosing(cli_records(proc.stdout)) as records:
+                    async for record in records:
+                        for event in events(record):
+                            yield event
+                code, said = None, b""
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(EXIT_SECONDS):
+                        code = await proc.wait()
+                        said = await errors
+                        await writer
+                yield {"type": "_exit", "returncode": code,
+                       "stderr": strip_ansi(said.decode("utf-8", "replace")).strip()}
+            finally:
+                # both are done with the pipes before _process reads them to their end
+                for task in (writer, errors):
+                    task.cancel()
+                await asyncio.gather(writer, errors, return_exceptions=True)
+
+    def _cli_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        """Event source for `claude -p`: its stream-json records are the events."""
+        return self._process_source(run, self.command(run), self.env(), self.prompt(run), lambda record: [record])
 
     def _augur_extra_body(self) -> dict[str, Any]:
         """Request-body extras for local AUGUR crows (never populated for hosted providers)."""
@@ -670,8 +728,9 @@ class Murder:
             ):
                 yield event
 
-    async def _codex_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
-        """Subprocess event source for OpenAI Codex CLI (`codex exec --ephemeral --json`)."""
+    def _codex_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        """Event source for OpenAI Codex CLI (`codex exec --ephemeral --json`): each record is
+        turned into the events Claude Code would have written."""
         argv = self.brain.codex_command(
             model=self.model,
             session_id=None,
@@ -680,44 +739,8 @@ class Murder:
             effort=self.effort,
         )
         env = self.brain.codex_env(bearer_token=run.token or "")
-        proc = await self._spawn(
-            *argv,
-            cwd=self.brain.workspace,
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        run.proc = proc
-        assert proc.stdin and proc.stdout and proc.stderr
-        try:
-            full_prompt = f"{CROW_RULES.strip()}\n\n{self.prompt(run)}"
-            proc.stdin.write(full_prompt.encode("utf-8"))
-            await proc.stdin.drain()
-            with contextlib.suppress(Exception):
-                proc.stdin.close()
-            while True:
-                line = await proc.stdout.readline()
-                if not line:
-                    break
-                try:
-                    raw = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(raw, dict):
-                    continue
-                _, _, claude_lines = normalize_codex_event(raw)
-                for ev in claude_lines:
-                    yield ev
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=10)
-            yield {"type": "_exit", "returncode": proc.returncode}
-        finally:
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), timeout=5)
+        prompt = f"{CROW_RULES.strip()}\n\n{self.prompt(run)}"
+        return self._process_source(run, argv, env, prompt, lambda record: normalize_codex_event(record)[2])
 
     def _event_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         if run.runtime == "augur_openai":
@@ -732,16 +755,21 @@ class Murder:
         started = self._clock()
         refused = ""
         exit_code: int | None = 0
+        said = ""
         source = self._event_source(run)
         try:
             text: list[str] = []
             while True:
                 # two clocks bound a wait for the next event: the crow's time cap, and an idle
-                # limit (a model turn can be slow; it is not a failure until it is silent)
-                elapsed = self._clock() - started
-                wait = max(1.0, min(IDLE_SECONDS, limits.seconds - elapsed))
+                # limit (a model turn can be slow; it is not a failure until it is silent).
+                # The wait is cancelled when either runs out, and the cancellation is what ends
+                # the process: it is not over until the source has let go of it.
+                left = limits.seconds - (self._clock() - started)
+                if left <= 0:
+                    reason = f"time cap ({limits.seconds}s)"
+                    break
                 try:
-                    event = await asyncio.wait_for(anext(source), timeout=wait)
+                    event = await asyncio.wait_for(anext(source), timeout=min(IDLE_SECONDS, left))
                 except StopAsyncIteration:
                     break
                 except asyncio.TimeoutError:
@@ -753,6 +781,7 @@ class Murder:
                 kind = event.get("type")
                 if kind == "_exit":
                     exit_code = event.get("returncode")
+                    said = str(event.get("stderr") or "")
                     continue
                 if kind == "local_reject":
                     self._emit(
@@ -811,6 +840,7 @@ class Murder:
                     reason = f"time cap ({limits.seconds}s)"
                 if reason:
                     break
+            # a cap ends here: closing the source ends the process and waits until it is gone
             with contextlib.suppress(Exception):
                 await source.aclose()
             run.text = _clip("\n".join(text), MAX_TEXT)
@@ -825,6 +855,9 @@ class Murder:
                 run.status, run.reason = CAPPED, reason
             elif getattr(run, "is_error", False) or exit_code not in (0, None):
                 run.status, run.reason = FAILED, f"the run ended with code {exit_code}"
+                if said and exit_code not in (0, None):
+                    # the last of what the CLI itself said, on one line: why it gave up
+                    run.reason += ": " + " ".join(said.split())[-200:]
             else:
                 run.status = DONE
         except asyncio.CancelledError:
@@ -917,6 +950,13 @@ class Murder:
         if targets:
             await asyncio.gather(*(c.task_handle for c in targets if c.task_handle is not None),
                                  return_exceptions=True)
+        for run in targets:
+            if run.status in OPEN:
+                # Stopped in the same turn of the loop that scheduled it: a task cancelled before
+                # its first step never enters _run, so nothing there recorded the stop, and the
+                # crow would count as running (and hold its place under the cap) for ever.
+                run.status, run.reason, run.finished = STOPPED, "stopped", _now()
+                self._emit(run, "finished", cost_known=run.cost_known, usage_estimated=run.usage_estimated)
         self._pump()
         return len(targets)
 
