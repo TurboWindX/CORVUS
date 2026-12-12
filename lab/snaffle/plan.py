@@ -27,7 +27,7 @@ from turboharness.runner import create_runner_app
 from turboharness.settings import Settings
 from turboharness.tools import snaffle
 
-SHARES = "scripts,Users,SYSVOL,public,ADMIN$,print$"
+SHARES = "scripts,Users,SYSVOL,public,ADMIN$,print$,SCCMContentLib$"
 
 
 def engagement(work: Path, prefix: str) -> Settings:
@@ -91,18 +91,20 @@ def main() -> int:
         # the plan as it is: the host's own share list, or the well-known names if it refuses
         first = run(settings, network, interface, host, password)
         found = said(first, "== the plan as it is")
-        # SYSVOL's unattend.xml, the ADMIN$ share line and admin.kdbx
+        # the plan keeps what is at or above its lowest triage (yellow), so the Green line every
+        # share gets is counted and not kept: 25 of the golden file's 31 lines when the host lists
+        # its shares, and three of its five under SYSVOL and ADMIN$ when it refuses to
         reached = {("Red", "KeepPassOrKeyInCode", "unattend.xml"), ("Black", "KeepDollarShares", ""),
                    ("Black", "KeepPassMgrsByExtension", "admin.kdbx")}
-        listed = len(found) == 8 and first["status"] == "done"
+        listed = len(found) == 25 and first["status"] == "done"
         refused = set(found) == reached and first["status"] == "done"
         print("   so the host %s" % ("LISTED its shares" if listed else
                                      "REFUSED to list its shares, and the well-known names were asked for" if refused else
-                                     "did neither: neither the eight lines nor the three"))
-        # the plan with every share the server has named on it: the eight lines of golden.tsv
+                                     "did neither: neither the 25 lines nor the three"))
+        # the plan with every share the server has named on it: the golden file's 25, either way
         second = run(settings, network, interface, host, password, shares=SHARES.split(","))
         same = said(second, "== the plan with the shares named on it")
-        return 0 if (listed or refused) and second["status"] == "done" and len(same) == 8 and "Password=Sql-Pass-9" in str(
+        return 0 if (listed or refused) and second["status"] == "done" and len(same) == 25 and "Password=Sql-Pass-9" in str(
             (second.get("snaffle") or {}).get("records")) else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)

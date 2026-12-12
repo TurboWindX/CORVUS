@@ -12,23 +12,23 @@
 #
 # Run 1 is the plan's own command line, with no share named, and two cases of host are checked,
 # each against its own part of the golden file:
-#   the host lists its shares -- all eight lines. The lab's Samba serves its share list through a
-#   worker it starts on demand, and on a single request that worker fails to bind the pipe's
-#   socket (samba.sh says what is known); wake-list.py sends twelve requests at once, and once in
-#   a while one worker in the burst binds it and serves until it idles out. The check wakes it
-#   and runs the case when it takes; when it does not, the check ends with exit 2 and says so.
-#   This is the case that matters: it is where the lab found the classifier walking nothing on a
-#   server that listed its shares with a terminator on each name (2026-12-12, EXPECTED.md).
+#   the host lists its shares -- every share walked, the golden file whole. The lab's Samba serves
+#   its share list through a worker it starts on demand, and on a single request that worker fails
+#   to bind the pipe's socket (samba.sh says what is known); wake-list.py sends twelve requests at
+#   once, and once in a while one worker in the burst binds it and serves until it idles out. The
+#   check wakes it and runs the case when it takes; when it does not, the check ends with exit 2
+#   and says so. This is the case that matters: it is where the lab found the classifier walking
+#   nothing on a server that listed its shares with a terminator on each name (2026-12-12,
+#   EXPECTED.md).
 #   the host refuses to list -- the classifier asks for the well-known names, SYSVOL and ADMIN$
-#   answer, and the lines are the golden file's three under those two shares. Seen when the
-#   server is not awake (the first run of this check usually) and always on one started with
-#   `samba.sh nolist`.
+#   answer, and the lines are the golden file's under those two shares. Seen when the server is
+#   not awake (the first run of this check usually) and always on one started with `samba.sh nolist`.
 # Run 2 names every share on the command line (--shares): the golden file, all of it. Run 3 names
-# a share that is not there.
+# SYSVOL and a share that is not there.
 TARGET="${TARGET:-127.0.0.1}"
 PASSWORD="${PASSWORD:-P@ss-w0rd-7}"
 SECRET="$(/opt/impacket/bin/python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PASSWORD")"
-LIST="scripts,Users,SYSVOL,public,ADMIN\$,print\$"
+LIST="scripts,Users,SYSVOL,public,ADMIN\$,print\$,SCCMContentLib\$"
 FLAGS="--no-progress -e -w 16 --dl-total 4 --dl-per-machine 2 --maxfile 10485760 --chars-before-match 160 --chars-after-match 160"
 URL="smb2+ntlm-password://jdoe:${SECRET}@${TARGET}"
 # the classifier as the runner image carries it (the path tools/snaffle.py names), or -- before the
@@ -40,8 +40,8 @@ count() { cat "$1"/Snaffler_2*[0-9].tsv 2>/dev/null | wc -l | tr -d ' '; }   # (
 rm -rf /ws; mkdir -p /ws/list /ws/named /ws/one /ws/listed; cd /ws
 
 judge() {
-  # judge <directory> <label>: is this the eight lines of a host that listed, or the three of a
-  # host that refused? Compared with the golden file's part either way; prints which.
+  # judge <golden file part> <directory>: are the directory's result lines exactly that part of
+  # the golden file (compare.py, quietly)?
   python /repo/lab/snaffle/compare.py "$1" "$2"/Snaffler_2*[0-9].tsv >/dev/null 2>&1 && return 0
   return 1
 }
@@ -53,7 +53,7 @@ echo "-- the error file:"; errors /ws/list
 first=0
 unshown=0
 if judge /repo/lab/snaffle/golden.tsv /ws/list; then
-  echo "-- the host LISTED its shares: the golden file, all eight lines"
+  echo "-- the host LISTED its shares: every one walked, the golden file whole ($(count /ws/list) lines)"
   echo "cases shown: listed"
 else
   awk -F'\t' '$4 ~ /SYSVOL|ADMIN/ {print}' /repo/lab/snaffle/golden.tsv > /ws/known.tsv
@@ -67,13 +67,13 @@ else
   timeout 120 $OURS $FLAGS -b /ws/dl -o /ws/listed "$URL" "$TARGET"; echo "exit $?"
   echo "-- result lines:"; show /ws/listed
   echo "-- the error file:"; errors /ws/listed
-  if [ "$(count /ws/listed)" = "8" ]; then
-    echo "-- the host LISTED its shares: all of them walked. Against the golden file:"
-    python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/listed/Snaffler_2*[0-9].tsv || first=1
+  if judge /repo/lab/snaffle/golden.tsv /ws/listed; then
+    echo "-- the host LISTED its shares: every one walked, the golden file whole ($(count /ws/listed) lines)"
     echo "cases shown: refused (1a), listed (1b)"
   else
-    echo "-- still REFUSED: not the eight lines, so the case of a host that LISTS its shares is NOT SHOWN in this run"
+    echo "-- still not the golden file whole ($(count /ws/listed) lines), so the case of a host that LISTS its shares is NOT SHOWN in this run"
     unshown=1
+    python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/listed/Snaffler_2*[0-9].tsv | grep -E "MISSING|EXTRA|DIFFERS" | head -5
   fi
 fi
 echo "exit $first"
@@ -89,12 +89,12 @@ python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/named/Snaff
 code=$?
 echo "compare exit $code"
 
-echo "== 3. a share named that is not there"
+echo "== 3. SYSVOL named, and with it a share that is not there"
 timeout 120 $OURS $FLAGS -b /ws/dl -o /ws/one --shares "SYSVOL,no-such-share" "$URL" "$TARGET"; echo "exit $?"
 echo "-- result lines:"; show /ws/one
 echo "-- the error file:"; errors /ws/one
 one=0
-[ "$(count /ws/one)" = "1" ] || { echo "   one line was expected: SYSVOL's"; one=1; }
+[ "$(count /ws/one)" = "2" ] || { echo "   two lines were expected: SYSVOL's own and unattend.xml"; one=1; }
 awk -F'\t' '$4 ~ /SYSVOL/ {print}' /repo/lab/snaffle/golden.tsv > /ws/sysvol.tsv
 python /repo/lab/snaffle/compare.py /ws/sysvol.tsv /ws/one/Snaffler_2*[0-9].tsv || one=1
 [ "$(sed 's/\t/<TAB>/g' /ws/one/Snaffler_error_*.tsv | tr -d '\r')" = "ERROR<TAB>${TARGET}<TAB>no-such-share: no such share" ] || { echo "   the error file was expected to hold only: no-such-share: no such share"; one=1; }

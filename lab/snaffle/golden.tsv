@@ -8,11 +8,34 @@
 # pySnaffler, whose embedded rule set was an older Snaffler's; the two lines it did not write say
 # why. That tool is no longer in the runner image.
 # triage	rule	kind	path	text around the match	written by
-Black	KeepDollarShares	[Share]	\\172.30.0.2\ADMIN$		both
-Black	KeepPassMgrsByExtension	[File]	\\172.30.0.2\ADMIN$\admin.kdbx		both
-Red	KeepVMDisksByExtension	[File]	\\172.30.0.2\public\big.vmdk	Skipped due to file size constraints	CORVUS only: a rule Snaffler added since the old tool's rule set was frozen
-Red	KeepCmdCredentials	[File]	\\172.30.0.2\scripts\crlf.ps1	$password = "Crlf-Pass-5"\\r\n$path = "C:\\temp"\\r\n	both
-Red	KeepPassOrKeyInCode	[File]	\\172.30.0.2\scripts\crlf.ps1	$password = "Crlf-Pass-5"\\r\n$path = "C:\\temp"\\r\n	both
-Yellow	KeepDbConnStringPw	[File]	\\172.30.0.2\scripts\web.config	connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"\n	both
-Red	KeepPassOrKeyInCode	[File]	\\172.30.0.2\SYSVOL\unattend.xml	<?xml version="1.0"?>\n<unattend><Password><Value>Xml-Pass-1</Value></Password></unattend>\n	CORVUS only: Snaffler gave this rule a pattern for a password inside an XML element since then; the embedded copy does not have it
-Black	KeepPassMgrsByExtension	[File]	\\172.30.0.2\Users\admin\vault.kdbx		both
+Green	ReadableShare	[Share]	\<host>\scripts		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Yellow	KeepDbConnStringPw	[File]	\<host>\scripts\web.config	connectionString="Server=dc01;User Id=sa;Password=Sql-Pass-9;"\n	both
+Red	KeepCmdCredentials	[File]	\<host>\scripts\crlf.ps1	$password = "Crlf-Pass-5"\\r\n$path = "C:\\temp"\\r\n	both
+Red	KeepPassOrKeyInCode	[File]	\<host>\scripts\crlf.ps1	$password = "Crlf-Pass-5"\\r\n$path = "C:\\temp"\\r\n	both
+Green	ReadableShare	[Share]	\<host>\Users		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Black	KeepPassMgrsByExtension	[File]	\<host>\Users\admin\vault.kdbx		both
+Red	KeepCmdCredentials	[File]	\<host>\Users\admin\utf16.ps1	$password = "U16-Pass-6"	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepPassOrKeyInCode	[File]	\<host>\Users\admin\utf16.ps1	$password = "U16-Pass-6"	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Green	ReadableShare	[Share]	\<host>\SYSVOL		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepPassOrKeyInCode	[File]	\<host>\SYSVOL\unattend.xml	<?xml version="1.0"?>\n<unattend><Password><Value>Xml-Pass-1</Value></Password></unattend>\n	CORVUS only: Snaffler gave this rule a pattern for a password inside an XML element since then; the embedded copy does not have it
+Green	ReadableShare	[Share]	\<host>\public		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Black	KeepPassMgrsByExtension	[File]	\<host>\public\empty.kdbx		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepVMDisksByExtension	[File]	\<host>\public\big.vmdk		CORVUS only: a rule Snaffler added since the old tool's rule set was frozen; its text changed 2026-12-12: Snaffler reports a file its rules name without reading it, and no content rule names this one
+Red	KeepCmdCredentials	[File]	\<host>\public\utf8bom.ps1	$password = "U8-Pass-8"\n	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepPassOrKeyInCode	[File]	\<host>\public\utf8bom.ps1	$password = "U8-Pass-8"\n	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepCmdCredentials	[File]	\<host>\public\utf16be.ps1	$password = "U16BE-Pass-11"	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepPassOrKeyInCode	[File]	\<host>\public\utf16be.ps1	$password = "U16BE-Pass-11"	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepCmdCredentials	[File]	\<host>\public\utf32.ps1	$password = "U32-Pass-12"	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepPassOrKeyInCode	[File]	\<host>\public\utf32.ps1	$password = "U32-Pass-12"	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	RelayCertByExtension	[File]	\<host>\public\certs\lab-ca.p12	PasswordCracked: mimikatz,HasPrivateKey,Subject:CN=lab-ca,IsCACert,CrlSign, KeyCertSign, DigitalSignature,Expiry:2040-01-01 00:00:00,Issuer:CN=lab-ca	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	RelayCertByExtension	[File]	\<host>\public\certs\lab-locked.pfx	HasPassword,LookNearbyFor.txtFiles	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	RelayCertByExtension	[File]	\<host>\public\certs\lab-nocert.der		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	RelayCertByExtension	[File]	\<host>\public\certs\lab-onlykey.pem	HasPrivateKey,NoPasswordRequired	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	RelayCertByExtension	[File]	\<host>\public\certs\lab-open.pem	HasPrivateKey,NoPasswordRequired,Subject:CN=lab-open,KeyEncipherment, DigitalSignature,Server Authentication|Client Authentication,DNS Name=lab-open.lab,Expiry:2040-01-01 00:00:00,Issuer:CN=lab-open	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Black	KeepDollarShares	[Share]	\<host>\ADMIN$		both
+Green	ReadableShare	[Share]	\<host>\ADMIN$		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Black	KeepPassMgrsByExtension	[File]	\<host>\ADMIN$\admin.kdbx		both
+Yellow	KeepSCCMShares	[Share]	\<host>\SCCMContentLib$		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Green	ReadableShare	[Share]	\<host>\SCCMContentLib$		Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepCmdCredentials	[File]	\<host>\SCCMContentLib$\FileLib\ABCD\ABCDEF0123456789ABCDEF0123456789ABCDEF01#_as_#\<host>\SCCMContentLib$\DataLib\LabApp\Deploy.ps1	$password = "Sccm-Pass-13"\n	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh
+Red	KeepPassOrKeyInCode	[File]	\<host>\SCCMContentLib$\FileLib\ABCD\ABCDEF0123456789ABCDEF0123456789ABCDEF01#_as_#\<host>\SCCMContentLib$\DataLib\LabApp\Deploy.ps1	$password = "Sccm-Pass-13"\n	Snaffler's behaviour, built 2026-12-12; seen on the lab server by check.sh

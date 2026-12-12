@@ -9,9 +9,11 @@ containers at once got one worker that bound it (1 of 12), and that worker then 
 list until it idled out, about seven minutes later. So this asks for the share list from twelve
 processes at a time, up to `rounds` rounds, and exits 0 as soon as one answer came.
 
-It is a coin flip with long odds, not a switch: on seventeen later rounds of twelve (threads or
-processes, with and without CPU load in the server's container) nothing was served. When it does
-not take, the check says the listing case is not shown and ends with exit 2.
+It is a coin flip with long odds, and it has only ever taken from SEPARATE containers: twice in
+eight bursts of twelve `docker run` at once (1 of 12 each time; lab/snaffle/wake.sh does that).
+From inside one container it never took, in seventeen rounds of twelve -- threads or processes,
+with and without CPU load in the server's container. When it does not take, the check says the
+listing case is not shown and ends with exit 2.
 
     python wake-list.py 172.30.0.2 P@ss-w0rd-7 4
 """

@@ -1,9 +1,14 @@
 # What the lab's share server gives
 
 Every file `samba.sh` serves, and what CORVUS's share classifier writes about it. The rule set is
-Snaffler's at commit `50ed783` (the 85 rules the classifier applies), so this table is derived from
-those rule files, checked by `tests/test_shareclass.py` on the same files held in memory, and seen
-on the real server by `check.sh`, against `golden.tsv`.
+Snaffler's at commit `50ed783`, all 88 rules, so this table is derived from those rule files and
+from what Snaffler does over them, checked by `tests/test_shareclass.py` on the same files held in
+memory, and seen on the real server by `check.sh`, against `golden.tsv` (31 lines).
+
+Every share the login can list gives a Green line first, rule `ReadableShare`, the share's comment
+as its text (empty on this server): `scripts`, `Users`, `SYSVOL`, `public`, `ADMIN$` and
+`SCCMContentLib$`. `ADMIN$` also gives Black `KeepDollarShares` and `SCCMContentLib$` Yellow
+`KeepSCCMShares`. `print$` is discarded by a share rule: nothing.
 
 The six files `samba.sh` served first:
 
@@ -11,7 +16,7 @@ The six files `samba.sh` served first:
 |---|---|---|
 | `scripts\web.config` | relayed by its extension | Yellow `KeepDbConnStringPw`, the connection string as the text |
 | `SYSVOL\unattend.xml` | relayed by its name and extension | Red `KeepPassOrKeyInCode` (the password inside an XML element) |
-| `Users\admin\vault.kdbx` | `KeepPassMgrsByExtension` | Black, no text |
+| `Users\admin\vault.kdbx` | `KeepPassMgrsByExtension` | Black, no text; opened and not read |
 | `scripts\reset.ps1` | `RelayPsByExtension` | nothing: the rule wants "password", and the script says `$pass` |
 | `Users\admin\vnc.ini` | relayed by its extension | nothing: no rule has `password = ` in an ini |
 | `public\readme.txt` | relayed by its extension | nothing |
@@ -21,17 +26,43 @@ The edge files added with the classifier:
 | File | What it shows | Lines |
 |---|---|---|
 | `scripts\crlf.ps1` | CRLF line ends and a backslash in the text, written out on one line | Red `KeepCmdCredentials`, Red `KeepPassOrKeyInCode`; the text ends `\r\n` and holds `C:\\temp` |
-| `public\empty.kdbx` | 0 bytes | nothing at all |
-| `public\big.vmdk` | one byte over 10 MB | Red `KeepVMDisksByExtension`, "Skipped due to file size constraints"; not read |
-| `Users\admin\utf16.ps1` | UTF-16 text | nothing: its letters are spaced with NULs and no ASCII rule sees them |
+| `public\empty.kdbx` | 0 bytes | Black `KeepPassMgrsByExtension`, no text: its name is a hit, whatever its size |
+| `public\big.vmdk` | one byte over 10 MB | Red `KeepVMDisksByExtension`, no text: reported without being read, and no content rule names it |
 | `public\Windows\System32\x.kdbx` | under a discarded path | nothing: the directory is not entered |
 | `public\locked\locked.kdbx` | a directory the login cannot list | one error line with `-e`; the walk goes on |
 | share `ADMIN$` with `admin.kdbx` | a dollar share | Black `KeepDollarShares` for the share, Black `KeepPassMgrsByExtension` for the file |
 | share `print$` with `driver.kdbx` | a share the rules discard | nothing |
 
-What the run reads: every file a rule names or relays (`reset.ps1`, `web.config`, `crlf.ps1`,
-`unattend.xml`, `vault.kdbx`, `vnc.ini`, `utf16.ps1`, `readme.txt`, `admin.kdbx`), nine, 705 bytes
-in all; one is too large; nothing is written under `-b`.
+The files of what Snaffler.exe does, added on 2026-12-12:
+
+| File | What it shows | Lines |
+|---|---|---|
+| `Users\admin\utf16.ps1` | UTF-16, with its mark (`FF FE`) | Red `KeepCmdCredentials`, Red `KeepPassOrKeyInCode`, the `$password = ` line as the text |
+| `public\utf8bom.ps1` | UTF-8 with its mark (`EF BB BF`) | the same two, Red |
+| `public\utf16be.ps1` | UTF-16 the other way round (`FE FF`) | the same two, Red |
+| `public\utf32.ps1` | UTF-32, with its mark (`FF FE 00 00`) | the same two, Red |
+| `public\utf16nobom.ps1` | UTF-16 with no mark | nothing: Snaffler reads a file by the mark at its front, and without one this is not text |
+| `public\sdk\credentialprovider.idl` | a name a rule wants and a PostMatch rule drops | nothing |
+| `public\big.ps1` | too large, and only a relay names it | nothing: a relay rule is never a line, and its content rules did not run |
+| `public\certs\lab-open.pem` | a certificate with its key, no password | Red `RelayCertByExtension`: `HasPrivateKey,NoPasswordRequired,Subject:CN=lab-open,KeyEncipherment, DigitalSignature,Server Authentication\|Client Authentication,DNS Name=lab-open.lab,Expiry:2040-01-01 00:00:00,Issuer:CN=lab-open` |
+| `public\certs\lab-ca.p12` | a CA's, with a password that is one of Snaffler's guesses | Red: `PasswordCracked: mimikatz,HasPrivateKey,Subject:CN=lab-ca,IsCACert,CrlSign, KeyCertSign, DigitalSignature,Expiry:2040-01-01 00:00:00,Issuer:CN=lab-ca` |
+| `public\certs\lab-locked.pfx` | with a password that is none of the guesses | Red: `HasPassword,LookNearbyFor.txtFiles` |
+| `public\certs\lab-nocert.der` | a certificate, and no key | Red, no text (as in Snaffler: reported, and nothing to say) |
+| `public\certs\lab-onlykey.pem` | a key and no certificate | Red: `HasPrivateKey,NoPasswordRequired` (Snaffler says nothing of this one) |
+| share `SCCMContentLib$` | a content library | Yellow `KeepSCCMShares` for the share; for the stored file `FileLib\ABCD\ABCDEF…`, read under the name of its pointer: Red `KeepCmdCredentials`, Red `KeepPassOrKeyInCode`, the `$password = ` line as the text |
+| `…\DataLib\LabApp\Deploy.ps1.INI` | the pointer that led to it | its name, without `.INI`, is on the two lines above after `#_as_#` |
+| `…\DataLib\LabApp\Gone.ps1.INI` | a pointer to a file the server has pruned | nothing, and no error line |
+| `…\DataLib\LabApp\notes.txt` | in DataLib, and not a pointer | nothing |
+| `…\FileLib\ZZZZ\unpointed.kdbx` | in the file library, pointed at by nothing | nothing: the file library is not walked |
+
+The certificate files are made for the lab (self-signed, invented names, valid 2026 to 2040) and
+kept in `lab/snaffle/certs/`; the two passwords are `mimikatz` and `Zq8-lab-locked-pw-77`. They
+are throwaways and seal nothing.
+
+What the run reads: 19 files, 11.0 KiB in all -- every file a rule relays to content rules, the
+five certificate files, and the two pointers; three files a rule names without a relay
+(`vault.kdbx`, `admin.kdbx`, `empty.kdbx`) are opened and not read; two are too large; nothing is
+written under `-b`.
 
 ## How it is checked
 
@@ -44,13 +75,13 @@ on these files held in memory.
 1. **The plan's own command line**, no share named, on the server as it is (1a). Two cases of
    host, and the lines are the golden file's for each:
    * *the host refuses to list* -- the classifier asks for the well-known names instead (SYSVOL,
-     NETLOGON, ADMIN$, C$ to Z$), SYSVOL and ADMIN$ answer here, and the lines are three;
-   * *the host lists its shares* -- all of them walked, and the lines are all eight.
+     NETLOGON, ADMIN$, C$ to Z$), SYSVOL and ADMIN$ answer here, and the lines are five;
+   * *the host lists its shares* -- all of them walked, and the lines are all 31.
 
    | Host's answer | Lines |
    |---|---|
-   | lists its shares | all eight |
-   | refuses to list | `ADMIN$` (Black `KeepDollarShares`), `ADMIN$\admin.kdbx`, `SYSVOL\unattend.xml`; error line "the share list was refused: tried 27 well-known names; can be read: SYSVOL, ADMIN$; there but not listable: none; no answer: none" |
+   | lists its shares | the golden file, all 31 |
+   | refuses to list | Green `ReadableShare` for `SYSVOL` and for `ADMIN$`; `SYSVOL\unattend.xml`; `ADMIN$` (Black `KeepDollarShares`); `ADMIN$\admin.kdbx`; error line "the share list was refused: tried 27 well-known names; can be read: SYSVOL, ADMIN$; there but not listable: none; no answer: none" |
 
    On the lab's Samba the second case is nearly never served (its RPC worker fails to bind the
    pipe's socket; `samba.sh` says what is known), so 1a shows the first. The check then tries to
@@ -59,31 +90,43 @@ on these files held in memory.
    ends with **exit 2**: right, but the listing case is not shown in that run. **Exit 0** is every
    case shown and every line right; **exit 1** is a line that differs, is missing or is extra, or
    a job that did not end as it should.
-2. **Every share named on the command line** (`--shares scripts,Users,SYSVOL,public,ADMIN$,print$`):
-   the golden file, all eight, whichever host it is.
-3. **A share named that is not there** (`--shares SYSVOL,no-such-share`): SYSVOL's one line, and an
-   error file holding only "no-such-share: no such share".
+2. **Every share named on the command line** (`--shares scripts,Users,SYSVOL,public,ADMIN$,print$,SCCMContentLib$`):
+   the golden file, all 31, whichever host it is.
+3. **SYSVOL named, and with it a share that is not there** (`--shares SYSVOL,no-such-share`):
+   SYSVOL's two lines (its own and `unattend.xml`), and an error file holding only
+   "no-such-share: no such share".
 
 `check.sh` then runs the plan's own path (`plan.py`): the runner's job, the tool as the image
 carries it, the result files, and the splitting of the result the plan stores -- through the runner
 app with its gate and route table faked, since there is no gate container in this lab. First as the
-plan is (the job ends `done` with eight lines or with the three, and `plan.py` says which), then
-with the shares named on the plan, which gives the eight.
+plan is (the job ends `done` with 25 hits or with 3, and `plan.py` says which: the plan keeps what
+is at or above its lowest triage, yellow, so the six Green share lines are counted and not kept),
+then with the shares named on the plan, which gives the 25.
 
 Seen on the real server (2026-12-12), and what it showed:
-* the listing case, once, when the share list was served for about seven minutes: `check.sh` exit
-  0 with the host LISTING its shares -- all eight lines equal to the golden file through the
-  plan's own command line, and `plan.py`'s first job `done` with the eight;
-* the refusal case, every other run (three rounds on each of two servers): the three lines, and
-  the plan's first job `done` with them.
+* the listing case, twice, each time when the share list had been served by a burst of twelve
+  requests from twelve containers: `check.sh` exit 0 with the host LISTING its shares -- every
+  line equal to the golden file through the plan's own command line (eight lines the first time,
+  31 the second, with the engine bundle), and `plan.py`'s first job `done`;
+* the refusal case, every other run: the lines under SYSVOL and ADMIN$ (three before the engine
+  bundle, five with it), and the plan's first job `done` with three hits;
+* run 2, every run: the golden file whole, 31 lines on the real server.
 
-Both were wrong in the classifier as it was committed before that day, and the tests had passed:
-Samba sends every share name of its list with a NUL at its end, and a share asked for by such a
-name is "not found", so the walk of every listed share failed and nothing was found; and the
-error class impacket's `SMBConnection` raises carries its status under another name than the one
-the by-name probe read, so "no such share" came out as "cannot be listed" (a share that is not
-there answers `STATUS_BAD_NETWORK_NAME` here). Both are held down by the tests now, with
-stand-ins shaped as impacket's classes are.
+What the real server showed to be wrong in the classifier, and the tests had passed on:
+* (before the engine bundle) Samba sends every share name of its list with a NUL at its end, and a
+  share asked for by such a name is "not found", so the walk of every listed share failed and
+  nothing was found; and the error class impacket's `SMBConnection` raises carries its status
+  under another name than the one the by-name probe read, so "no such share" came out as "cannot
+  be listed" (a share that is not there answers `STATUS_BAD_NETWORK_NAME` here);
+* (the engine bundle's first run) a file was opened with the share's name where impacket wants the
+  share's tree id, and under a keyword of the walk's own: three lines were lost and three error
+  lines written; a pointer to a pruned file was written as an error, where the server's answer is
+  the ordinary one in an old content library; and this server's script had written the twelve
+  characters `\\xff\\xfe` in front of the UTF-16 file instead of the two bytes (dash's printf
+  does not read `\\x`), so that file had never been UTF-16 with a mark.
+
+In each case the walk's own stand-in in the tests had answered to the wrong call. The stand-ins
+now carry impacket's signatures where impacket is called, and the lab is what decides.
 
 Where `golden.tsv` came from: the first run, with the classifier and pySnaffler (the tool the
 plan ran before) side by side on the same server. That tool wrote 6 lines, CORVUS's 8, and the 6

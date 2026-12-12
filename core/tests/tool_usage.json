@@ -2378,6 +2378,7 @@
   },
   "shareclass.py": {
    "flags": [
+    "--add-rules",
     "--base-path",
     "--chars-after-match",
     "--chars-before-match",
@@ -2389,6 +2390,7 @@
     "--no-known-shares",
     "--no-progress",
     "--out-file",
+    "--rules",
     "--shares",
     "--worker-count",
     "-b",

@@ -312,9 +312,12 @@ RUN pip install --no-cache-dir .
 # standard library and impacket, reading Snaffler's default rule set from the package
 # (core/src/turboharness/rules/snaffler: GPL-3.0 data, with its licence and a NOTICE). The
 # build-time checks load the rule set through the installed package, on each of the two pythons
-# it runs under, and print the help from another directory: nothing is run against anything.
+# it runs under (all 88 rules, the two PostMatch and the certificate rule included), see that
+# impacket's python has the library the certificate rule reads with, and print the help from
+# another directory: nothing is run against anything.
 RUN cd /tmp \
-    && python -c "from turboharness.shareclass import RuleSet; print(len(RuleSet.load().all))" | grep -qx 85 \
+    && python -c "from turboharness.shareclass import RuleSet; print(len(RuleSet.load().all))" | grep -qx 88 \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import cert_reasons; assert cert_reasons(b'not a certificate', 'x.pfx') == ['HasPassword', 'LookNearbyFor.txtFiles']" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help >/dev/null \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py smb2+kerberos+password://a:b@h 2>&1 \
        | grep -q "NTLM only"

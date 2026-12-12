@@ -19,9 +19,15 @@ THE RULES (SnaffCon/Snaffler, commit 50ed783; every file is read as data):
   * a ShareEnumeration or DirectoryEnumeration rule with MatchAction Discard stops the walk there;
     a FileEnumeration rule with Discard drops the file;
   * a FileEnumeration rule with MatchAction Relay names, in RelayTargets, the ContentsEnumeration
-    rules to run on the file's text once its name or extension matched.
-  Not applied in this version, on purpose: the two PostMatch rules and the one CheckForKeys rule
-  (a certificate check). That is 85 of the 88 rules.
+    rules to run on the file's text once its name or extension matched; the relay rule itself is
+    never a line;
+  * the two PostMatch rules (DiscardPostMatchByName, DiscardPostMatchByPath) run after a file rule
+    has matched a file and before anything is written: a file they name is dropped;
+  * the one CheckForKeys rule (RelayCertByExtension) reports every file of the extensions it names,
+    with what the file is (below, "CERTIFICATES").
+  All 88 rules are applied. Snaffler walks its rules one after another and stops at the first
+  Discard; here a Discard rule that matches drops the file whatever its place, which comes to the
+  same lines.
 
 WHAT IS WRITTEN (what the plan reads: tools/snaffle.py):
   <utc time>\\t[File|Dir|Share]\\t<Triage>\\t<RuleName>\\tR\\t<size>\\t<size human>\\t<last write>\\t
@@ -30,14 +36,34 @@ WHAT IS WRITTEN (what the plan reads: tools/snaffle.py):
   ERROR\\t<host>\\t<what> in <out>/Snaffler_error_<time>.tsv. The exit status is 0 whenever the
   tool ran, as it was for the tool it replaces: what went wrong is in the error file, where the
   plan looks for it.
+  Every share this login can list gets a line of its own, Green, with the rule name ReadableShare
+  and the share's comment as its text: Snaffler writes one for each share (its ShareResult), and
+  the tools this one stands beside wrote none. A share rule that matches adds its line beside it.
 
-SIZES AND TEXT. A file larger than --maxfile is not read, and every rule it matched gives a line
-whose text is "Skipped due to file size constraints". A file of 0 bytes gives no line. Anything
-else is read into memory -- never written to disk -- as latin-1, whole; the text shown is N
-characters before and after each match, written on one line: a tab and a line feed as \t and \n, a
-backslash as \\, and a carriage return as \\r (two backslashes: it is written out first, and every
-backslash in the text is then doubled). That is how the tool this one replaces wrote them, as seen
-on a real share (lab/snaffle/check.sh and golden.tsv), and the plan reads them that way.
+SIZES AND TEXT, as Snaffler has it (FileClassifier and FileResult, commit 50ed783):
+  * a file that a rule names -- by name, extension or path -- is reported WITHOUT being read,
+    whatever its size. It is opened, though: Snaffler reports a file only if it can open it, and
+    one it cannot is no hit (here: one error line, with -e). A file of 0 bytes is a hit too;
+  * a file larger than --maxfile is not read. Its named rules still give their lines, and when a
+    content rule would have looked inside it those lines say "Skipped due to file size
+    constraints"; a relay rule on its own gives no line at all;
+  * a file small enough is read into memory -- never written to disk -- as File.ReadAllText reads
+    it: by the mark at its front, UTF-8, UTF-16 or UTF-32 in either byte order, and UTF-8 without
+    one (a byte that is not UTF-8 is read as U+FFFD). The text shown is N characters before and
+    after each match, written on one line: a tab and a line feed as \t and \n, a backslash as
+    \\, and a carriage return as \\r (two backslashes: it is written out first, and every
+    backslash in the text is then doubled). That is how the tool this one replaces wrote them, as
+    seen on a real share (lab/snaffle/check.sh and golden.tsv), and the plan reads them that way.
+
+CERTIFICATES. A .pem, .der, .pfx, .pk12, .p12 or .pkcs12 file is parsed and reported Red under
+  RelayCertByExtension whatever it turns out to be, in Snaffler's words, comma-joined: a file
+  that wants a password is opened with each of Snaffler's guesses and then its own name
+  (PasswordBlank, PasswordCracked: <the guess>), or left closed (HasPassword,
+  LookNearbyFor.txtFiles); a key inside it is HasPrivateKey, and NoPasswordRequired when none was
+  asked for; then, with a certificate beside the key, Subject:, IsCACert, the key usages, the
+  enhanced key usages, the subject alternative names, Expiry: and Issuer:. A file of one of those
+  extensions that is no certificate at all is reported as one that wants a password: Snaffler's
+  reading of the same error. The parsing is impacket's python's cryptography library (BSD-3).
 
 THE COMMAND LINE, as tools/snaffle.py passes it:
   --no-progress              accepted: this tool prints no progress
@@ -54,6 +80,11 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
   --shares A,B,...           walk these share names instead of asking the host for its list
   --no-known-shares          when the host will not list its shares, do not ask for the
                              well-known names (it is done by default)
+  --rules DIR                Snaffler rule files (.toml) that REPLACE the default rule set
+                             (what Snaffler's -p does); the plan passes nothing here yet
+  --add-rules DIR            rule files laid OVER the default set: one with a default rule's
+                             name takes its place, any other is added in front; the plan passes
+                             nothing here yet
   <url> <host>...            the login, then the hosts; the URL's own host is not a target
 The login is NTLM only, as the plan allows: smb2+ntlm-password://DOMAIN\\user:password@host or
 smb2+ntlm-nt://DOMAIN\\user:<NT hash>@host, the secret percent-encoded; without a domain the
@@ -71,17 +102,29 @@ ones that are there and refused are named in the error file, which is worth read
 that exists says the host is up and its SMB answers, whoever the login is. --no-known-shares
 turns that off.
 
-WHERE IT HAS RUN. Against Samba lab servers only (lab/snaffle), never against a Windows file
-server. Three things that were wrong until a real server showed them, 2026-12-12: a share name
-that came back with its terminator was asked for that way and was "not found"; the error class
-SMBConnection raises does not have the method the first version read the status from, so a share
-that was not there read as "there, and cannot be listed"; and a stand-in in the tests that was
-written to the same wrong assumption passed on both.
+AN SCCM CONTENT LIBRARY. A share, or a directory, called SCCMContentLib or SCCMContentLib$ is
+walked as Snaffler walks it (TreeWalker.WalkSccmTree): not its own files but DataLib, a tree of
+small .INI pointers. A pointer that begins with "[File]" and gives Hash=<hex> names the stored
+file FileLib\\<first four of the hash>\\<hash>; that file is read and classified under the
+pointer's name without .INI (the package's real name), and its line gives the stored file's path
+and then #_as_# and the pointer's. Nothing else under the library is walked. A pointer to a file
+the server has pruned is passed over in silence, as Snaffler passes it. As in Snaffler's code, a
+pointer whose name ends in lower-case .ini is skipped.
 
-STILL NOT WHAT SNAFFLER.EXE DOES: it reports a name or extension match without opening the file,
-at any size; it decodes UTF-16 and UTF-32; it applies the two PostMatch rules and the certificate
-check; it logs in with Kerberos; it walks an SCCM content library; it can copy the matched files
-out and take a custom rule directory. Each is a group of work in its own right.
+WHERE IT HAS RUN. Against Samba lab servers only (lab/snaffle), never against a Windows file
+server. What the real server showed, 2026-12-12, each wrong until then and each held down by a
+test now: a share name came back with its terminator and was asked for that way ("not found");
+the error class SMBConnection raises has no method of the name the status was read through (a
+share that was not there read as "there, and cannot be listed"); a file was opened with the
+share's name where impacket wants the share's tree id (three lines were lost); and a mark left in
+front of a UTF-16 file's text rode into the line. In three of the four the walk's own stand-in
+had answered to the wrong call: the stand-ins now have impacket's signatures, and the lab is what
+decides.
+
+STILL NOT WHAT SNAFFLER.EXE DOES: it logs in with Kerberos, as the Windows user it runs under;
+it finds its targets in the directory and follows DFS; it can copy the matched files out (-m) and
+match domain user names (-u); it reads a config file (-z) and writes JSON (-t). Each of those is
+a group of work in its own right.
 """
 
 from __future__ import annotations
@@ -114,6 +157,8 @@ NO_SUCH_SHARE = {0xC00000CC, 0xC0000034}
 # asked for by name when a host will not list its shares: SYSVOL and NETLOGON (a domain
 # controller), ADMIN$ and the administrative share of every drive from C to Z
 WELL_KNOWN = ("SYSVOL", "NETLOGON", "ADMIN$") + tuple(chr(c) + "$" for c in range(ord("C"), ord("Z") + 1))
+# an SCCM content library, by the two names it has (a share's, or a directory inside one)
+SCCM = ("SCCMContentLib", "SCCMContentLib$")
 
 
 # -- the rules, as data -----------------------------------------------------------------------
@@ -166,19 +211,31 @@ class RuleSet:
         self.shares = [r for r in rules if r.scope == "ShareEnumeration"]
         self.dirs = [r for r in rules if r.scope == "DirectoryEnumeration"]
         self.files = [r for r in rules if r.scope == "FileEnumeration"]
+        # run after a file rule has matched and before anything is reported; only Discard exists
+        self.post = [r for r in rules if r.scope == "PostMatch"]
 
     @classmethod
-    def load(cls, directory: pathlib.Path = RULES_DIR) -> "RuleSet":
+    def read(cls, directory: pathlib.Path) -> list[Rule]:
+        """Every rule in every .toml under a directory, in path order, as Snaffler reads one."""
         if not directory.is_dir():
             raise FileNotFoundError(f"no rule directory at {directory}")
         rules = []
         for path in sorted(directory.rglob("*.toml")):
             with open(path, "rb") as handle:
                 for row in tomllib.load(handle).get("ClassifierRules", []):
-                    rule = Rule(row)
-                    if rule.scope == "PostMatch" or rule.action == "CheckForKeys":
-                        continue                  # not applied in this version (see the module's top)
-                    rules.append(rule)
+                    rules.append(Rule(row))
+        return rules
+
+    @classmethod
+    def load(cls, directory: pathlib.Path = RULES_DIR, *, instead: pathlib.Path | None = None,
+             extra: pathlib.Path | None = None) -> "RuleSet":
+        """Snaffler's default rule set; `instead` is a directory of rules that replaces it (what
+        Snaffler's -p does); `extra` is a directory of rules laid over it, where a rule with the
+        same name as a default one takes its place and any other is added, in front."""
+        rules = cls.read(instead) if instead is not None else cls.read(directory)
+        if extra is not None:
+            added = cls.read(extra)
+            rules = added + [rule for rule in rules if rule.name not in {r.name for r in added}]
         return cls(rules)
 
     @staticmethod
@@ -197,8 +254,9 @@ class RuleSet:
 
     @staticmethod
     def _extension(name: str) -> str:
-        """Snaffler's: a .bak is looked through (notes.txt.bak is .txt), and a bare x.bak is .bak."""
-        if name.lower().endswith(".bak"):
+        """Snaffler's: a .bak is looked through (notes.txt.bak is .txt), and a bare x.bak is .bak.
+        The test is on '.bak' as it is spelled: x.BAK is a .BAK file to Snaffler."""
+        if name.endswith(".bak"):
             inner = name[:-4]
             return "." + inner.rsplit(".", 1)[-1] if "." in inner else ".bak"
         return "." + name.rsplit(".", 1)[-1] if "." in name else ""
@@ -230,6 +288,36 @@ class RuleSet:
                          if rule.action == "Relay" else [rule]):
                 out.setdefault(item.name, item)
         return list(out.values())
+
+    def post_match(self, name: str, path: str) -> bool:
+        """Whether one of Snaffler's PostMatch rules names the file: such a file is dropped after
+        the rules matched it and before a line is written."""
+        for rule in self.post:
+            if rule.location == "FileName" and rule.matches(name):
+                return True
+            if rule.location == "FilePath" and rule.matches(path):
+                return True
+        return False
+
+
+# -- the text --------------------------------------------------------------------------------
+
+
+MARKS = ((b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"),
+         (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xef\xbb\xbf", "utf-8"))
+
+
+def decode(data: bytes) -> str:
+    """A file's text as Snaffler reads it (File.ReadAllText): by the mark at its front -- UTF-8,
+    UTF-16 or UTF-32, either byte order -- and UTF-8 without one, a byte that is not UTF-8 read
+    as U+FFFD. A file in some other 8-bit encoding keeps its ASCII, and only its other
+    characters are lost."""
+    for mark, codec in MARKS:
+        if data.startswith(mark):
+            # the mark says which encoding; it is not the first character (seen on the lab's
+            # utf16.ps1: left in place, it rode into the text of every line about the file)
+            return data[len(mark):].decode(codec, "replace")
+    return data.decode("utf-8", "replace")
 
 
 # -- the lines --------------------------------------------------------------------------------
@@ -304,6 +392,138 @@ def utcnow() -> str:
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat()
 
 
+# -- certificates: Snaffler's one CheckForKeys rule ---------------------------------------------------
+#
+# RelayCertByExtension names six extensions; a file of one of them is parsed as a certificate and
+# reported whatever it turns out to be, in Snaffler's words for what it found (FileClassifier.x509Match
+# at commit 50ed783): PasswordBlank, PasswordCracked: <the guess>, HasPassword, LookNearbyFor.txtFiles,
+# HasPrivateKey, NoPasswordRequired, IsCACert, the key usages, the enhanced key usages, Subject:, Issuer:,
+# Expiry:. The guesses are Snaffler's own list (Options.CertPasswords at that commit; GPL-3.0
+# data like its rule files, rules/snaffler/NOTICE.md) and then the file's name without its
+# extension.
+
+CERT_PASSWORDS = ("", "password", "mimikatz", "1234", "abcd", "secret", "MyPassword", "myPassword",
+                  "MyClearTextPassword", "ThePasswordToKeyonPFXFile", "P@ssw0rd", "testpassword",
+                  "@OurPassword1", "@de08nt2128", "changeme", "changeit", "SolarWinds.R0cks")
+PKCS12 = (".pfx", ".p12", ".pk12", ".pkcs12")
+# X509KeyUsageExtension.KeyUsages as .NET prints it: the flags in the order of their values
+KEY_USAGES = (("EncipherOnly", "encipher_only"), ("CrlSign", "crl_sign"), ("KeyCertSign", "key_cert_sign"),
+              ("KeyAgreement", "key_agreement"), ("DataEncipherment", "data_encipherment"),
+              ("KeyEncipherment", "key_encipherment"), ("NonRepudiation", "content_commitment"),
+              ("DigitalSignature", "digital_signature"), ("DecipherOnly", "decipher_only"))
+# the enhanced key usages .NET has a friendly name for
+EKU_NAMES = {
+    "1.3.6.1.5.5.7.3.1": "Server Authentication", "1.3.6.1.5.5.7.3.2": "Client Authentication",
+    "1.3.6.1.5.5.7.3.3": "Code Signing", "1.3.6.1.5.5.7.3.4": "Secure Email",
+    "1.3.6.1.5.5.7.3.5": "IP Security End System", "1.3.6.1.5.5.7.3.6": "IP Security Tunnel Termination",
+    "1.3.6.1.5.5.7.3.7": "IP Security User", "1.3.6.1.5.5.7.3.8": "Time Stamping",
+    "1.3.6.1.5.5.7.3.9": "OCSP Signing", "1.3.6.1.4.1.311.10.3.1": "Microsoft Trust List Signing",
+    "1.3.6.1.4.1.311.10.3.2": "Microsoft Time Stamping", "1.3.6.1.4.1.311.10.3.3": "Microsoft Server Gated Crypto",
+    "1.3.6.1.4.1.311.10.3.4": "Encrypting File System", "1.3.6.1.4.1.311.10.3.12": "Document Signing",
+    "1.3.6.1.4.1.311.10.3.13": "Microsoft Signature Verification",
+    "1.3.6.1.5.5.8.2.2": "iKE Intermediate", "2.16.840.1.113730.4.1": "Netscape Server Gated Crypto",
+}
+PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----", re.DOTALL)
+
+
+def cert_reasons(data: bytes, name: str, passwords: tuple = CERT_PASSWORDS) -> list[str]:
+    """What a certificate file is, in Snaffler's words; empty when it is nothing in particular
+    (and Snaffler reports such a file too, with nothing beside it)."""
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.serialization import pkcs12
+    except ImportError:
+        return ["NotInspected"]
+    reasons: list[str] = []
+    cert, key, bare = None, None, False
+    try:
+        if name.lower().endswith(PKCS12):
+            try:
+                key, cert, _ = pkcs12.load_key_and_certificates(data, None)
+                bare = True
+            except ValueError:              # it wants a password
+                for guess in (*passwords, name.rsplit(".", 1)[0]):
+                    try:
+                        key, cert, _ = pkcs12.load_key_and_certificates(data, guess.encode())
+                    except ValueError:
+                        continue
+                    reasons.append("PasswordBlank" if guess == "" else "PasswordCracked: " + guess)
+                    break
+                if not reasons:
+                    reasons += ["HasPassword", "LookNearbyFor.txtFiles"]
+        else:
+            for block in PEM_BLOCK.finditer(data):
+                kind = block.group(1).decode()
+                if kind == "CERTIFICATE" and cert is None:
+                    cert = x509.load_pem_x509_certificate(block.group(0))
+                elif kind.endswith("PRIVATE KEY") and key is None:
+                    try:
+                        key = serialization.load_pem_private_key(block.group(0), password=None)
+                        bare = True
+                    except (ValueError, TypeError):    # encrypted: this login has no password for it
+                        pass
+            if cert is None and key is None and PEM_BLOCK.search(data) is None:
+                cert = x509.load_der_x509_certificate(data)
+    except Exception:  # noqa: BLE001 -- not a certificate, or not one this library reads: nothing to say
+        pass
+    if key is not None:
+        reasons.append("HasPrivateKey")
+        if bare:
+            reasons.append("NoPasswordRequired")
+        if cert is not None:
+            reasons += _cert_facts(cert)
+    return reasons
+
+
+def _cert_facts(cert) -> list[str]:
+    from cryptography import x509
+
+    facts = ["Subject:" + _distinguished(cert.subject)]
+    for extension in cert.extensions:
+        value = extension.value
+        if isinstance(value, x509.BasicConstraints):
+            if value.ca:
+                facts.append("IsCACert")
+        elif isinstance(value, x509.KeyUsage):
+            facts.append(", ".join(shown for shown, flag in KEY_USAGES if _usage(value, flag)) or "None")
+        elif isinstance(value, x509.ExtendedKeyUsage):
+            facts.append("|".join(EKU_NAMES.get(oid.dotted_string, oid.dotted_string) for oid in value))
+        elif isinstance(value, x509.SubjectAlternativeName):
+            facts.append(", ".join(_san(part) for part in value))
+    facts.append("Expiry:" + cert.not_valid_after_utc.strftime("%Y-%m-%d %H:%M:%S"))
+    facts.append("Issuer:" + _distinguished(cert.issuer))
+    return facts
+
+
+def _usage(value, flag: str) -> bool:
+    try:
+        return bool(getattr(value, flag))
+    except ValueError:          # encipher-only and decipher-only exist only with key agreement
+        return False
+
+
+def _distinguished(name) -> str:
+    """A subject or an issuer as .NET writes it: CN=x, O=y, most specific first."""
+    try:
+        return ", ".join(re.split(r"(?<!\\),", name.rfc4514_string()))
+    except (ValueError, AttributeError):   # an attribute with no short name
+        return str(name)
+
+
+def _san(part) -> str:
+    """One subject alternative name as .NET prints it ('DNS Name=host.example.com')."""
+    kind = {"DNSName": "DNS Name", "RFC822Name": "Email Address",
+            "UniformResourceIdentifier": "URL"}.get(type(part).__name__, type(part).__name__)
+    value = getattr(part, "value", "")
+    return kind + "=" + (_distinguished(value) if hasattr(value, "rfc4514_string") else str(value))
+
+
+# the line every share this login can list gets, Green, with its comment: Snaffler writes one for
+# each (its ShareResult), and none of the tools this one stands beside did
+READABLE = Rule({"RuleName": "ReadableShare", "Triage": "Green"})
+
+
 # -- what a host looks like: three calls, so the walk runs without a server in the tests -------
 
 class Entry:
@@ -344,11 +564,40 @@ class ImpacketHost:
             pass
         self.conn = None
 
-    def list_shares(self) -> list[str]:
-        """The host's own list (NetShareEnum over srvsvc): the disk shares, hidden ones included.
-        Which of them are walked is the share rules' decision, not this one's."""
-        return [str(share["shi1_netname"]) for share in self.conn.listShares()
-                if int(share["shi1_type"]) & 0x0FFFFFFF == DISKTREE]
+    def list_shares(self) -> list[tuple[str, str]]:
+        """The host's own list (NetShareEnum over srvsvc): the disk shares, hidden ones included,
+        each as (name, comment). Which of them are walked is the share rules' decision, not this
+        one's."""
+        found = []
+        for share in self.conn.listShares():
+            if int(share["shi1_type"]) & 0x0FFFFFFF != DISKTREE:
+                continue
+            try:
+                remark = str(share["shi1_remark"])
+            except Exception:  # noqa: BLE001 -- an entry without a comment field has no comment
+                remark = ""
+            found.append((str(share["shi1_netname"]), remark))
+        return found
+
+    def can_read(self, share: str, path: str) -> None:
+        """Open a file for reading and close it again; raises when it cannot be opened. Snaffler
+        reports a file its rules name only if it can open it, whatever it then reads. impacket
+        opens by the share's tree id, as its own getFile does (the lab's first run of this passed
+        the share's name and a keyword of its own: both refused, and three lines were lost)."""
+        tree = self.conn.connectTree(share)
+        handle = self.conn.openFile(tree, path, desiredAccess=0x0001, shareMode=7)   # read data; shared
+        self.conn.closeFile(tree, handle)
+
+    def entry(self, share: str, path: str) -> Entry | None:
+        """One file's or directory's own listing, or None when the host has no such thing."""
+        for item in self.conn.listPath(share, path):
+            name = item.get_longname()
+            if name in (".", ".."):
+                continue
+            attributes = int(item.get_attributes())
+            return Entry(name, bool(attributes & DIRECTORY), int(item.get_filesize()),
+                         int(item.get_mtime()), attributes)
+        return None
 
     def share_exists(self, name: str) -> bool | str:
         """Whether a share can be listed: True when it can, False when the host says there is no
@@ -417,30 +666,38 @@ class Stats:
                 % (self.files, human(self.size), self.skipped))
 
 
+def _listed(names) -> list[tuple[str, str]]:
+    """The shares to walk as (name, comment), each cut at its terminator. A host, or a stand-in,
+    that gives names alone is read as names without comments."""
+    found = []
+    for item in names:
+        name, comment = item if isinstance(item, (tuple, list)) else (item, "")
+        found.append((clean(str(name)), clean(str(comment))))
+    return found
+
+
 def classify_host(session, host: str, rules: RuleSet, opt: Options, out: queue.Queue,
                   gate: threading.Semaphore | None = None, stats: Stats | None = None) -> None:
     """Walk one host's shares and queue ("hit", line) or ("error", line) for everything found."""
     stats = stats if stats is not None else Stats()
     if opt.shares:
-        names = []
+        found = []
         for share in opt.shares:
             answer = _ask(session, share)
             if answer is True:
-                names.append(share)
+                found.append(share)
             else:   # False (no such share) or why it cannot be listed: said once, and not walked
                 out.put(("error", error_line(host, "%s: %s" % (share, "no such share" if answer is False else answer))))
     else:
         try:
-            names = [clean(str(name)) for name in session.list_shares()]
+            found = session.list_shares()
         except Exception as exc:  # noqa: BLE001 -- a host that will not say is said of, not fatal
             out.put(("error", error_line(host, "could not list the shares: " + reason(exc))))
-            names = well_known(session, host, out) if opt.known_shares else []
-    for share in names:
+            found = well_known(session, host, out) if opt.known_shares else []
+    for share, comment in _listed(found):
         scan, share_rules = rules.decide_share(share)
         if scan:
-            for rule in share_rules:
-                out.put(("hit", line(utcnow(), "Share", rule, "\\\\" + host + "\\" + share)))
-            walk(session, host, share, "", rules, opt, out, gate, stats, 0)
+            walk(session, host, share, "", rules, opt, out, gate, stats, 0, share_rules, comment)
 
 
 def _ask(session, share: str) -> bool | str:
@@ -475,7 +732,10 @@ def well_known(session, host: str, out: queue.Queue) -> list[str]:
 
 
 def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options, out: queue.Queue,
-         gate, stats: Stats, depth: int) -> None:
+         gate, stats: Stats, depth: int, share_rules: tuple = (), comment: str = "") -> None:
+    """Walk a directory under a share. At the top (depth 0, the share's root) the share's own
+    lines come first, as Snaffler writes them: one for each share rule that matched, and one Green
+    line for the share itself with its comment, for every share this login can list."""
     if depth > MAX_DEPTH:
         out.put(("error", error_line(host, "stopped at %d levels deep: \\\\%s\\%s\\%s" % (MAX_DEPTH, host, share, path))))
         return
@@ -485,10 +745,20 @@ def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options
     except Exception as exc:  # noqa: BLE001 -- an unreadable directory is reported and stepped over
         out.put(("error", error_line(host, "could not list %s: %s" % (unc_dir, reason(exc)))))
         return
+    if depth == 0:
+        for rule in share_rules:
+            out.put(("hit", line(utcnow(), "Share", rule, unc_dir)))
+        out.put(("hit", line(utcnow(), "Share", READABLE, unc_dir, context=comment)))
+        if share in SCCM:       # the content library is walked by its pointers, not by its files
+            sccm(session, host, share, "", "", rules, opt, out, gate, stats, depth + 1)
+            return
     for entry in entries:
         rel = path + "\\" + entry.name if path else entry.name
         unc = unc_dir + "\\" + entry.name
         if entry.is_dir:
+            if entry.name in SCCM:
+                sccm(session, host, share, rel, "", rules, opt, out, gate, stats, depth + 1)
+                continue
             descend, dir_rules = rules.decide_dir(unc)
             if not descend:
                 continue
@@ -497,44 +767,158 @@ def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options
             if not entry.attributes & REPARSE_POINT:   # a link: entering it is how a walk circles
                 walk(session, host, share, rel, rules, opt, out, gate, stats, depth + 1)
             continue
-        matched = rules.decide_file(entry.name, unc)
-        if matched is None:
+        scan_file(session, host, share, rel, entry, rules, opt, out, gate, stats)
+
+
+def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSet, opt: Options,
+         out: queue.Queue, gate, stats: Stats, depth: int) -> None:
+    """An SCCM content library, as Snaffler walks it: not the library's own files but DataLib, a
+    tree of small .INI pointers, each naming a stored file by its hash. The stored file is read and
+    classified under the pointer's name -- the package's real name -- and its line gives the file's
+    path and then, after #_as#, the name it was classified as. Nothing else under the library is
+    walked; the directories' rules still apply inside DataLib.
+    `library` is the library's own path under the share ("" when the share is the library) and
+    `under` the directory being walked, below DataLib ("" at the top of it)."""
+    if depth > MAX_DEPTH:
+        out.put(("error", error_line(host, "stopped at %d levels deep: \\\\%s\\%s\\%s\\DataLib\\%s" % (MAX_DEPTH, host, share, library, under))))
+        return
+    root = library + "\\DataLib" if library else "DataLib"
+    where = root + "\\" + under if under else root
+    unc_dir = "\\\\" + host + "\\" + share + "\\" + where
+    try:
+        entries = session.list_dir(share, where)
+    except Exception as exc:  # noqa: BLE001 -- an unreadable directory is reported and stepped over
+        out.put(("error", error_line(host, "could not list %s: %s" % (unc_dir, reason(exc)))))
+        return
+    stored_in = library + "\\FileLib" if library else "FileLib"     # beside DataLib, under the library's root
+    folders = []
+    for entry in entries:
+        unc = unc_dir + "\\" + entry.name
+        if entry.is_dir:
+            descend, dir_rules = rules.decide_dir(unc)
+            if descend:
+                for rule in dir_rules:
+                    out.put(("hit", line(utcnow(), "Dir", rule, unc)))
+                if not entry.attributes & REPARSE_POINT:
+                    folders.append(entry.name)
             continue
-        if entry.size > opt.maxfile:
-            stats.skipped += 1
-            _skipped(matched, unc, entry, out)
-            continue
-        if entry.size == 0:
+        if not entry.name.endswith(".INI"):        # Snaffler's test, as it is written: lower case is skipped
             continue
         try:
+            pointer = _read(session, share, where + "\\" + entry.name, opt, gate, stats)
+        except Exception:  # noqa: BLE001 -- a pointer that cannot be read points at nothing for us
+            continue
+        if pointer is None or not pointer.startswith(b"[File]"):
+            continue
+        found = re.search(rb"Hash=([0-9A-Fa-f]+)", pointer)
+        if not found:
+            continue
+        rel = stored_in + "\\" + found.group(1)[:4].decode() + "\\" + found.group(1).decode()
+        try:
+            stored = session.entry(share, rel)
+        except Exception as exc:  # noqa: BLE001 -- a pointer to a file the server has pruned is
+            if status_of(exc) in NO_SUCH_SHARE:      # the usual thing in an old content library
+                continue
+            out.put(("error", error_line(host, "could not find %s: %s" % (
+                "\\\\" + host + "\\" + share + "\\" + rel, reason(exc)))))
+            continue
+        if stored is None or stored.is_dir:
+            continue
+        scan_file(session, host, share, rel, stored, rules, opt, out, gate, stats, alt=unc[:-4])
+    for name in folders:
+        sccm(session, host, share, library, under + "\\" + name if under else name, rules, opt, out, gate, stats, depth + 1)
+
+
+def scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
+              out: queue.Queue, gate, stats: Stats, alt: str = "") -> None:
+    """One file against the rules, as Snaffler's FileScanner does it, with `alt` the name it is
+    classified under instead of its own (an SCCM pointer's name: the line then carries both).
+    What comes of it, in Snaffler's order:
+      * a Discard rule, or a PostMatch rule, that names it: nothing;
+      * the rules that matched by name, extension or path are reported WITHOUT the file being
+        read, at any size; when content rules would have looked inside and the file is too large,
+        those lines say so (the text "Skipped due to file size constraints");
+      * a relay's content rules run when the file is small enough, and each that finds something
+        is a line; the relay rule itself is never one;
+      * the certificate rule reports every file of those extensions, with what the file is;
+      * a file that cannot be opened is reported nowhere as a hit (Snaffler's doing): with -e it
+        is one error line."""
+    unc = "\\\\" + host + "\\" + share + "\\" + rel
+    name, path, shown = entry.name, unc, unc
+    if alt:
+        name, path, shown = alt.rsplit("\\", 1)[-1], alt, unc + "#_as_#" + alt
+    matched = rules.decide_file(name, path)
+    if matched is None:
+        return
+    if rules.post_match(name, path):
+        return
+    keys = [rule for rule in matched if rule.action == "CheckForKeys"]
+    run = rules.to_run([rule for rule in matched if rule.action != "CheckForKeys"])
+    named = [rule for rule in run if rule.scope != "ContentsEnumeration"]
+    contents = [rule for rule in run if rule.scope == "ContentsEnumeration"]
+    when = filetime(entry.mtime)
+    if entry.size > opt.maxfile:
+        stats.skipped += 1
+        for rule in named + keys:       # the certificate rule looks inside every file of any size in Snaffler
+            out.put(("hit", line(utcnow(), "File", rule, shown, entry.size, when,
+                                 SIZE_SKIPPED if contents or rule in keys else "")))
+        return
+    if not contents and not keys:
+        try:
             if gate is None:
-                data = session.read(share, rel, opt.maxfile)
+                session.can_read(share, rel)
             else:
                 with gate:
-                    data = session.read(share, rel, opt.maxfile)
+                    session.can_read(share, rel)
+        except Exception as exc:  # noqa: BLE001 -- listed, and not this login's to open
+            out.put(("error", error_line(host, "could not open %s: %s" % (shown, reason(exc)))))
+            return
+        for rule in named:
+            out.put(("hit", line(utcnow(), "File", rule, shown, entry.size, when)))
+        return
+    data = b""
+    if entry.size:
+        try:
+            data = _read(session, share, rel, opt, gate, stats)
         except Exception as exc:  # noqa: BLE001 -- a locked or vanished file is said of and left
-            out.put(("error", error_line(host, "could not read %s: %s" % (unc, reason(exc)))))
-            continue
-        if data is None:
+            out.put(("error", error_line(host, "could not read %s: %s" % (shown, reason(exc)))))
+            return
+        if data is None:             # it grew between the listing and the read
             stats.skipped += 1
-            _skipped(matched, unc, entry, out)
-            continue
+            for rule in named:
+                out.put(("hit", line(utcnow(), "File", rule, shown, entry.size, when, SIZE_SKIPPED)))
+            return
+    else:
+        try:
+            session.can_read(share, rel)
+        except Exception as exc:  # noqa: BLE001 -- listed, and not this login's to open
+            out.put(("error", error_line(host, "could not open %s: %s" % (shown, reason(exc)))))
+            return
+    text = decode(data)
+    for rule in keys:
+        out.put(("hit", line(utcnow(), "File", rule, shown, entry.size, when, ",".join(cert_reasons(data, name)))))
+    for rule in named + contents:
+        if rule.scope != "ContentsEnumeration":
+            found = ""                   # the name or extension itself matched: no text to show
+        else:
+            found = rule.context(text, opt.before, opt.after)
+            if not found:
+                continue                 # a content rule that found nothing is no line
+        out.put(("hit", line(utcnow(), "File", rule, shown, entry.size, when, found)))
+
+
+def _read(session, share: str, rel: str, opt: Options, gate, stats: Stats):
+    """A file's bytes up to the limit (None when it is larger), one file at a time per gate, and
+    counted as read. Raises what the host answered when it could not be read."""
+    if gate is None:
+        data = session.read(share, rel, opt.maxfile)
+    else:
+        with gate:
+            data = session.read(share, rel, opt.maxfile)
+    if data is not None:
         stats.files += 1
-        stats.size += entry.size
-        text = data.decode("latin-1")
-        for rule in rules.to_run(matched):
-            if rule.scope == "ContentsEnumeration":
-                found = rule.context(text, opt.before, opt.after)
-                if not found:
-                    continue                 # a content rule that found nothing is no line
-            else:
-                found = ""                   # the name or extension itself matched: no text to show
-            out.put(("hit", line(utcnow(), "File", rule, unc, entry.size, filetime(entry.mtime), found)))
-
-
-def _skipped(matched: list[Rule], unc: str, entry: Entry, out: queue.Queue) -> None:
-    for rule in matched:
-        out.put(("hit", line(utcnow(), "File", rule, unc, entry.size, filetime(entry.mtime), SIZE_SKIPPED)))
+        stats.size += len(data)
+    return data
 
 
 # -- the command line -------------------------------------------------------------------------
@@ -568,6 +952,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shares", default="", help="share names to walk, comma-separated, instead of the host's list")
     parser.add_argument("--no-known-shares", action="store_true",
                         help="when the host will not list its shares, do not ask for the well-known names")
+    parser.add_argument("--rules", default="",
+                        help="a directory of Snaffler rule files (.toml) that replaces the default rule set")
+    parser.add_argument("--add-rules", default="",
+                        help="a directory of Snaffler rule files (.toml) laid over the default rule set: "
+                             "a rule with a default's name takes its place, any other is added")
     parser.add_argument("url", help="smb2+ntlm-password://DOMAIN\\user:password@host or smb2+ntlm-nt://DOMAIN\\user:hash@host")
     parser.add_argument("targets", nargs="*", help="the hosts to classify")
     return parser
@@ -581,8 +970,9 @@ def main(argv: list[str] | None = None) -> int:
         print("shareclass: %s" % exc, file=sys.stderr)
         return 2
     try:
-        rules = RuleSet.load()
-    except (OSError, tomllib.TOMLDecodeError, re.error) as exc:
+        rules = RuleSet.load(instead=pathlib.Path(args.rules) if args.rules else None,
+                             extra=pathlib.Path(args.add_rules) if args.add_rules else None)
+    except (OSError, tomllib.TOMLDecodeError, re.error, ValueError) as exc:
         print("shareclass: the rules could not be read: %s" % exc, file=sys.stderr)
         return 1
     hosts = list(dict.fromkeys(args.targets or [login["host"]]))

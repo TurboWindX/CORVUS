@@ -62,6 +62,9 @@ $NO_LIST
 [print$]
    path = /srv/print
    read only = no
+[SCCMContentLib$]
+   path = /srv/sccm
+   read only = no
 CONF
 id jdoe >/dev/null 2>&1 || useradd -M -s /bin/bash jdoe     # (so the script can be run again)
 printf '%s\n' 'P@ss-w0rd-7' 'P@ss-w0rd-7' | smbpasswd -a jdoe >/dev/null
@@ -74,14 +77,33 @@ printf '%s\n' '[connection]' 'password = Vnc-Pass-3' > /srv/users/admin/vnc.ini
 printf '%s\n' 'a readme with nothing in it' > /srv/public/readme.txt
 # The edge files lab/snaffle/EXPECTED.md names (added with CORVUS's own classifier):
 printf '%s\r\n' '$password = "Crlf-Pass-5"' '$path = "C:\temp"' > /srv/scripts/crlf.ps1     # CR LF and a backslash in the text
-: > /srv/public/empty.kdbx                                                              # 0 bytes: no line at all
+: > /srv/public/empty.kdbx                                                              # 0 bytes: its name is still a hit
 head -c 10485761 /dev/zero > /srv/public/big.vmdk                                       # one byte over the 10 MB limit
-printf '\xff\xfe' > /srv/users/admin/utf16.ps1                                          # UTF-16, with its mark
+# (a mark is written with octal escapes: this shell's printf does not read \x, and the first
+# version of these lines wrote the twelve characters '\xff\xfe' in front of every file)
+printf '\377\376' > /srv/users/admin/utf16.ps1                                      # UTF-16, with its mark
 printf '%s' '$password = "U16-Pass-6"' | iconv -f UTF-8 -t UTF-16LE >> /srv/users/admin/utf16.ps1
 printf 'k' > /srv/public/Windows/System32/x.kdbx                                       # under a discarded path
 printf 'k' > /srv/admin/admin.kdbx                                                      # the ADMIN$ share: Black by name
 printf 'k' > /srv/print/driver.kdbx                                                     # print$: discarded
 printf 'k' > /srv/public/locked/locked.kdbx                                             # a directory jdoe cannot list
+# The files of Snaffler's whole behaviour (added with the engine bundle, 2026-12-12; EXPECTED.md):
+mkdir -p /srv/public/sdk /srv/public/certs /srv/sccm/DataLib/LabApp /srv/sccm/FileLib/ABCD /srv/sccm/FileLib/ZZZZ
+printf '\357\273\277' > /srv/public/utf8bom.ps1                                        # UTF-8 with its mark
+printf '%s\n' '$password = "U8-Pass-8"' >> /srv/public/utf8bom.ps1
+printf '\376\377' > /srv/public/utf16be.ps1                                           # UTF-16, big endian, with its mark
+printf '%s' '$password = "U16BE-Pass-11"' | iconv -f UTF-8 -t UTF-16BE >> /srv/public/utf16be.ps1
+printf '\377\376\000\000' > /srv/public/utf32.ps1                                      # UTF-32, with its mark
+printf '%s' '$password = "U32-Pass-12"' | iconv -f UTF-8 -t UTF-32LE >> /srv/public/utf32.ps1
+printf '%s' '$password = "U16NoBom-Pass-14"' | iconv -f UTF-8 -t UTF-16LE > /srv/public/utf16nobom.ps1   # no mark: not read as text
+printf '%s\n' 'interface ICredentialProvider {}' > /srv/public/sdk/credentialprovider.idl   # a PostMatch rule drops it
+cp /repo/lab/snaffle/certs/* /srv/public/certs/                                          # the certificate rule (fixtures kept in the repository)
+head -c 10485761 /dev/zero > /srv/public/big.ps1                                         # too large, and only a relay names it: no line
+printf 'k' > /srv/sccm/FileLib/ZZZZ/unpointed.kdbx                                       # in the file library, pointed at by nothing: not walked
+printf '%s\n' '[File]' 'Hash=ABCDEF0123456789ABCDEF0123456789ABCDEF01' > /srv/sccm/DataLib/LabApp/Deploy.ps1.INI
+printf '%s\n' '$password = "Sccm-Pass-13"' > /srv/sccm/FileLib/ABCD/ABCDEF0123456789ABCDEF0123456789ABCDEF01
+printf '%s\n' 'not a pointer' > /srv/sccm/DataLib/LabApp/notes.txt                        # in DataLib, and not a pointer
+printf '%s\n' '[File]' 'Hash=0123456789ABCDEF0123456789ABCDEF01' > /srv/sccm/DataLib/LabApp/Gone.ps1.INI   # points at nothing there
 chown -R jdoe:root /srv
 chown -R root:root /srv/public/locked && chmod 700 /srv/public/locked
 pkill -x smbd 2>/dev/null || true

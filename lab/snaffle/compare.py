@@ -6,7 +6,8 @@
 A line is compared as (triage, rule, kind, path) and the text around the match. The time, the size
 and the last-write time are left out: the time is the moment the tool looked, and the others are
 the server's. The path is compared without its host part (the lab's address changes with the
-network the container is given).
+network the container is given); a line of the SCCM content library names the host twice, in the
+file's own path and in the name it was classified as, and both are left out.
 
 The golden file, lab/snaffle/golden.tsv, is what the lab server gave once, line by line: lines
 beginning with # say when and how. Its last column says who wrote each line on that day -- "both"
@@ -26,7 +27,7 @@ import datetime
 import re
 import sys
 
-HOST = re.compile(r"^\\\\[^\\]+\\")
+HOST = re.compile(r"\\\\[^\\]+\\")     # every "\\host\": a line of the SCCM walk carries two
 
 
 def key(parts: list[str]) -> tuple:

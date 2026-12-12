@@ -44,35 +44,53 @@ is the authority for what it does):
     literal `R`, before the size. An error line (-e): ERROR\t<host>\t<what went wrong>.
   * `--chars-before-match` and `--chars-after-match` are 0 by default: the last column is empty
     unless they are given.
-  * `--maxfile` bounds what is read from a file (10 MB by default); a larger one is reported with
-    "Skipped due to file size constraints" as its text.
+  * `--maxfile` bounds what is read from a file (10 MB by default). A larger one is still
+    reported when a rule names it (the file is not read for that); its line says "Skipped due to
+    file size constraints" when a content rule would have looked inside it.
   * `--shares A,B`: walk these shares, asked for by name, instead of the host's own list. A share
     that is not there, or that the login cannot list, is one error line and is not walked.
   * When a host will not list its shares, the classifier asks for the well-known names (SYSVOL,
     NETLOGON, ADMIN$, C$ to Z$) and walks the ones it can read; the error file says which were
     read, which exist and were refused, and which gave no answer. Neither Snaffler nor pySnaffler
     did this: on such a host they found nothing.
+  * Every share the login can list gives a Green line with the rule name ReadableShare and the
+    share's comment as its text. They are counted and, at the plan's default lowest triage
+    (yellow), not kept: `min_triage: green` keeps them, and then the comment is the depot item.
+  * A .pem, .der, .pfx, .p12, .pk12 or .pkcs12 file gives a Red line (RelayCertByExtension) whose
+    text is what the file is, in Snaffler's words: `HasPrivateKey`, `NoPasswordRequired`,
+    `PasswordCracked: <the guess>`, `HasPassword,LookNearbyFor.txtFiles`, Subject, Issuer, Expiry
+    and the key usages. That text names a password when one of Snaffler's guesses opened the file:
+    it is the client's, and it goes where every line's text goes, to the depot, sealed.
+  * A file of an SCCM content library is reported under the name of the pointer that led to it:
+    its path column is the stored file's path, then `#_as_#`, then the pointer's path without
+    `.INI` (so a hash-named file is read with the rules of a `Deploy.ps1`).
   * Kerberos is not offered: this tool logs in with NTLM (a password or an NT hash) and refuses
     anything else, rather than pass a login it has not seen work.
 VERIFIED in the runner image against a Samba file server. First side by side with pySnaffler, the
 tool this plan ran before (it is no longer in the image): six lines, the same from both, the text
 around each match included; two lines were CORVUS's alone, both the rule set's doing -- it reads
 Snaffler's rule files at commit 50ed783, and the copy the other tool carried inside its code was
-an older Snaffler's. Those eight lines are lab/snaffle/golden.tsv, and lab/snaffle/check.sh now
-runs this tool on the same server and fails on any line that differs (compare.py). The two lines
-pySnaffler really wrote on 2026-12-11 are still the fixtures REAL_LINES in tests/test_snaffle.py,
-reproduced by this tool field for field (tests/test_shareclass.py, which also replays the golden
-file on the same files held in memory). Also seen there (2026-12-11 and 2026-12-12; none of it
-has run on a Windows file server):
+an older Snaffler's. Those eight lines are still the first eight of lab/snaffle/golden.tsv (one
+with another text since), and lab/snaffle/check.sh runs this tool on the same server and fails on
+any line that differs (compare.py). The two lines pySnaffler really wrote on 2026-12-11 are still
+the fixtures REAL_LINES in tests/test_snaffle.py, reproduced by this tool field for field
+(tests/test_shareclass.py, which also replays the golden file on the same files held in memory).
+Since 2026-12-12 the classifier does what Snaffler.exe does over a share, and the golden file is
+31 lines: UTF-16, UTF-16 big endian and UTF-32 scripts are read by the mark at their front and
+their passwords found; a file a PostMatch rule names is dropped; the certificate files are
+reported with what they are; an SCCM content library is walked by its pointers; every share has
+its Green line; a 0-byte file is a hit by its name. Also seen there (none of it has run on a
+Windows file server):
   * the enumeration of a host's shares (NetShareEnum over the srvsvc pipe) is a coin flip on the
-    lab's Samba: on most starts its RPC worker cannot bind the pipe's socket and the host answers
-    STATUS_OBJECT_NAME_NOT_FOUND, and on one start in three containers it answered seven shares.
-    impacket's smbserver.py has no such pipe at all, and the servercontainers/samba images
-    answered NetExec the same way. lab/snaffle/samba.sh says what is known of it. When the host
-    does not list, the classifier asks for the well-known names by default (below), and on this
-    server SYSVOL and ADMIN$ answer: three of the eight lines, with an error line saying which
-    names were read. Without that fallback such a run wrote ONLY an error file, exited 0, and
-    printed "Total files downloaded: 0".
+    lab's Samba: on nearly every start its RPC worker cannot bind the pipe's socket and the host
+    answers STATUS_OBJECT_NAME_NOT_FOUND, and in a burst of twelve requests from twelve
+    containers one worker in the burst has bound it (twice in fourteen bursts), serving for some
+    seven minutes. impacket's smbserver.py has no such pipe at all, and the servercontainers/samba
+    images answered NetExec the same way. lab/snaffle/samba.sh says what is known of it. When the
+    host does not list, the classifier asks for the well-known names by default (above), and on
+    this server SYSVOL and ADMIN$ answer: five of the golden file's lines, with an error line
+    saying which names were read. Without that fallback such a run wrote ONLY an error file,
+    exited 0, and printed "Total files downloaded: 0".
   * when Samba did answer the enumeration, every name came back with a NUL at its end
     ('scripts\\0'), and a share asked for by such a name is "not found": the classifier cuts a
     name at its terminator, and a stand-in host in tests/test_shareclass.py sends them that way.
