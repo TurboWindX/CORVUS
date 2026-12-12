@@ -43,3 +43,6 @@ DISCUSSION_*.md
 ARTEX_LESSONS.md
 NEON_NOTES/
 TASKS_FOR_NEON*.md
+# ... except the share classifier's lab fixtures: certificate files made for the lab, with the
+# lab's own passwords, that the tests read (a *.pfx among them was left out of a commit once)
+!lab/snaffle/certs/*
