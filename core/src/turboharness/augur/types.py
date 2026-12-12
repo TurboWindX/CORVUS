@@ -38,6 +38,11 @@ class ProviderSpec:
     api_key: str = ""
     local: bool = False  # explicitly classified by provider registry, never inferred from URL
     extra_headers: dict[str, str] = field(default_factory=dict)
+    # Fields of the request body this endpoint takes and the wire does not know: sent as they are,
+    # on top of what the wire builds, and never allowed to replace the wire's own (model, messages,
+    # tools). For a local engine's thinking switch, for instance (reasoning_effort on the
+    # OpenAI-compatible route of an Ollama endpoint). Empty for every hosted provider.
+    extra_body: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

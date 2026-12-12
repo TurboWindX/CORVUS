@@ -258,3 +258,43 @@ def test_murder_dispatch_refuses_unknown_cost_under_usd_cap_and_local_reject_log
     assert recs[0]["payload"]["crow"] == crow_ids["w1"]
     assert recs[0]["payload"]["tool"] == "shell_exec"
     assert recs[0]["payload"]["reason"] == "unknown_tool"
+
+
+def test_a_providers_extra_body_fields_are_sent_and_cannot_replace_the_wires_own() -> None:
+    """A provider spec may carry fields of the request body the wire does not know (a local
+    engine's thinking switch). They are sent beside what the wire builds, on every attempt, and
+    never in place of the wire's own: a spec that names `model` or `tools` changes nothing."""
+    reset_wire_cache()
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen.append(payload)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=_sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}))
+
+    wire = OpenAIWire(
+        netguard_config=NetGuardConfig(allow_local=True),
+        resolver=lambda _h, p: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.168.65.254", p))],
+        transport=httpx.MockTransport(handler),
+    )
+
+    def provider(extra: dict) -> ProviderSpec:
+        return ProviderSpec(name="custom_openai", wire="openai", base_url="http://host.docker.internal:11434/v1",
+                            model="qwen3:4b", local=True, extra_body=extra)
+
+    async def run_once(spec: ProviderSpec) -> None:
+        async for _ in run_turn(provider=spec, mcp=FakeMcp(tools=[], answers={}), system_prompt="sys", user_prompt="hi",
+                                limits=TurnLimits(calls=2, tokens=10_000, seconds=30), wire=wire):
+            pass
+
+    asyncio.run(run_once(provider({"reasoning_effort": "none"})))
+    asyncio.run(run_once(provider({"reasoning_effort": "none", "model": "another-model", "tools": [], "messages": []})))
+    asyncio.run(run_once(provider({})))
+    assert len(seen) == 3
+    assert seen[0]["reasoning_effort"] == "none" and seen[0]["model"] == "qwen3:4b"
+    # the wire's own fields are not the spec's to replace, and its extra ones still ride along
+    assert seen[1]["reasoning_effort"] == "none" and seen[1]["model"] == "qwen3:4b" and seen[1]["tools"] == []
+    assert seen[1]["messages"] != [] and "stream" in seen[1]
+    assert "reasoning_effort" not in seen[2]  # nothing extra: the body is what it always was
+    assert seen[0].keys() - {"reasoning_effort"} == seen[2].keys()

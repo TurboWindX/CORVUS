@@ -227,6 +227,9 @@ class OpenAIWire:
                     payload["tool_choice"] = "auto"
                 if use_stream_options:
                     payload["stream_options"] = {"include_usage": True}
+                for key, value in (provider.extra_body or {}).items():
+                    if key not in payload:  # what the wire builds is not the endpoint's to replace
+                        payload[key] = value
 
                 body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 req = client.build_request(
