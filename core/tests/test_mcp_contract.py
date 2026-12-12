@@ -24,11 +24,15 @@ import asyncio
 import inspect
 import json
 
+from mcp.types import ListToolsResult
+
 from turboharness.mcp_server import build_mcp
 from turboharness.service import Harness
 
 SOFT_TARGET = 700
 HARD_MAX = 2000
+# Compact UTF-8 tools/list result, including names, descriptions and input/output schemas.
+CATALOG_BUDGET_BYTES = 83_500
 
 # Tools still carrying legacy tradecraft in their description, with a per-tool allowance (chars).
 # Shrink this dict as tradecraft moves into playbook defs; do not grow it.
@@ -104,6 +108,13 @@ def test_no_tool_description_is_a_tradecraft_dump(settings, runner):
         f"tool descriptions over the hard ceiling {HARD_MAX}; this is a contract, not an essay:\n  "
         + "\n  ".join(dumps)
     )
+
+
+def test_serialized_tool_catalog_stays_within_budget(settings, runner):
+    mcp = build_mcp(Harness(settings, runner=runner))
+    catalog = ListToolsResult(tools=asyncio.run(mcp.list_tools()))
+    size = len(catalog.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
+    assert size < CATALOG_BUDGET_BYTES, f"Serialized MCP catalog uses {size:,} bytes"
 
 
 def test_grandfather_list_has_no_stale_entries(settings, runner):
@@ -194,6 +205,8 @@ def test_plan_status_returns_wait_hint_and_throttles_busy_polling(settings, runn
     second = _call(mcp, "plan_status", plan_id=plan.id)
     assert second["throttled"] is True
     assert "STOP POLLING" in second["wait_hint"]
+    for view in (first, second):
+        assert len(view["wait_hint"].encode("utf-8")) <= 64
 
     # Once finished, reading status is never throttled and wait_hint disappears.
     plan.status = PlanStatus.done

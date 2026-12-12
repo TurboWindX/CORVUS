@@ -211,10 +211,7 @@ def _plan_view(plan: Plan, gui_url: str) -> dict:
         }.get(plan.status.value),
         **(
             {
-                "wait_hint": (
-                    "This plan is running asynchronously. End your turn now — do NOT poll "
-                    "plan_status in a loop; the harness automatically wakes you when it finishes."
-                )
+                "wait_hint": "End turn; do NOT poll. Harness notifies on completion."
             }
             if plan.status in (PlanStatus.approved, PlanStatus.running)
             else {}
@@ -406,13 +403,8 @@ def build_mcp(
 
     @tool
     async def scope_check(target: str, action: str = "active_safe") -> dict:
-        """Ask the scope policy whether an action class is allowed against a target.
-
-        target: IP address, CIDR or hostname.
-        action: passive | auth_traverse | active_safe | intrusive | destructive.
-        Returns the verdict (allow / ask / deny), the tier and the rule that fired.
-        For a CIDR, also returns how the range splits.
-        """
+        """Check an IP, CIDR or hostname. Returns allow/ask/deny, tier, rule and CIDR splits.
+        action: passive | auth_traverse | active_safe | intrusive | destructive."""
         try:
             action_class = ActionClass(action)
             engine = harness.scope()
@@ -1565,8 +1557,7 @@ def build_mcp(
 
     @tool
     async def plan_status(plan_id: str) -> dict:
-        """Current state of a plan and its steps. Never poll in a loop while status is running or
-        approved: end your turn and the harness notifies you when it finishes."""
+        """Plan and step status. If approved or running, end turn and await notification."""
         plan = harness.store.plans.get(plan_id)
         if plan is None:
             return {"error": f"unknown plan: {plan_id}"}
@@ -1579,10 +1570,7 @@ def build_mcp(
                     "title": plan.title,
                     "status": plan.status.value,
                     "throttled": True,
-                    "wait_hint": (
-                        "STOP POLLING: this plan is still running (already checked <15s ago). "
-                        "End your turn now; the harness automatically wakes you when it finishes."
-                    ),
+                    "wait_hint": "STOP POLLING. End turn; harness notifies on completion.",
                 }
             _plan_poll_at[plan_id] = now
         else:
@@ -1964,12 +1952,7 @@ def build_mcp(
 
     @tool
     async def autonomy_status() -> dict:
-        """How much may run without the operator, and the mandates in force.
-
-        Read-only. The level and the mandates are set by the operator in the GUI.
-        A plan outside every active mandate is not an error: it waits for the
-        operator. Keep working on what is covered and say what is waiting.
-        """
+        """Read operator-set autonomy level and active mandates. Plans outside mandates await approval."""
         status = harness.autonomy.status()
         return {
             "level": f"L{status['level']} {status['name']}",
@@ -2272,12 +2255,9 @@ def build_mcp(
         tool_name: str | None = None,
         plan_id: str | None = None,
     ) -> dict:
-        """Flag a harness defect, argument rejection, or unattended blocker for the operator.
-
-        Writes to `evidence.jsonl` and raises a badge in the GUI. Usable by Raven and Crows.
-        `kind`: one of `argument_defect`, `tool_error`, `missing_capability`,
-        `blocked_unattended`, `other`. `detail`: short plain description (max 600 chars).
-        """
+        """Raven or Crows: log an operator issue to evidence.jsonl and flag it in the GUI.
+        kind: argument_defect | tool_error | missing_capability | blocked_unattended | other.
+        detail: plain text, max 600 chars."""
         k = (kind or "").strip()
         if k not in _HARNESS_ISSUE_KINDS:
             return {
