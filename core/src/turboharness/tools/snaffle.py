@@ -46,6 +46,12 @@ is the authority for what it does):
     unless they are given.
   * `--maxfile` bounds what is read from a file (10 MB by default); a larger one is reported with
     "Skipped due to file size constraints" as its text.
+  * `--shares A,B`: walk these shares, asked for by name, instead of the host's own list. A share
+    that is not there, or that the login cannot list, is one error line and is not walked.
+  * When a host will not list its shares, the classifier asks for the well-known names (SYSVOL,
+    NETLOGON, ADMIN$, C$ to Z$) and walks the ones it can read; the error file says which were
+    read, which exist and were refused, and which gave no answer. Neither Snaffler nor pySnaffler
+    did this: on such a host they found nothing.
   * Kerberos is not offered: this tool logs in with NTLM (a password or an NT hash) and refuses
     anything else, rather than pass a login it has not seen work.
 VERIFIED in the runner image against a Samba file server. First side by side with pySnaffler, the
@@ -56,14 +62,20 @@ an older Snaffler's. Those eight lines are lab/snaffle/golden.tsv, and lab/snaff
 runs this tool on the same server and fails on any line that differs (compare.py). The two lines
 pySnaffler really wrote on 2026-12-11 are still the fixtures REAL_LINES in tests/test_snaffle.py,
 reproduced by this tool field for field (tests/test_shareclass.py, which also replays the golden
-file on the same files held in memory). Also seen there:
-  * the enumeration of a host's shares (NetShareEnum over the srvsvc pipe) was refused by every
-    lab server at hand: impacket's smbserver.py has no such pipe; a bare smbd from the
-    distribution does not serve it either (bookworm 4.17 and trixy 4.23: the RPC workers it
-    spawns cannot bind their sockets under Docker Desktop, with or without the seccomp filter);
-    and the servercontainers/samba images answer the same way to NetExec. The run then writes ONLY an error file, exits 0, and
-    prints "Total files downloaded: 0". Whether a Windows or a full Samba server enumerates is
-    for a lab that has one.
+file on the same files held in memory). Also seen there (2026-12-11 and 2026-12-12; none of it
+has run on a Windows file server):
+  * the enumeration of a host's shares (NetShareEnum over the srvsvc pipe) is a coin flip on the
+    lab's Samba: on most starts its RPC worker cannot bind the pipe's socket and the host answers
+    STATUS_OBJECT_NAME_NOT_FOUND, and on one start in three containers it answered seven shares.
+    impacket's smbserver.py has no such pipe at all, and the servercontainers/samba images
+    answered NetExec the same way. lab/snaffle/samba.sh says what is known of it. When the host
+    does not list, the classifier asks for the well-known names by default (below), and on this
+    server SYSVOL and ADMIN$ answer: three of the eight lines, with an error line saying which
+    names were read. Without that fallback such a run wrote ONLY an error file, exited 0, and
+    printed "Total files downloaded: 0".
+  * when Samba did answer the enumeration, every name came back with a NUL at its end
+    ('scripts\\0'), and a share asked for by such a name is "not found": the classifier cuts a
+    name at its terminator, and a stand-in host in tests/test_shareclass.py sends them that way.
   * the default rule set is narrow: of a script assigning `$pass = "..."`, an unattend.xml with
     a password value, a vnc.ini with `password = ...`, only a web.config connection string was
     reported (Yellow, KeepDbConnStringPw) and a .kdbx by its extension (Black). A credential the
@@ -113,6 +125,29 @@ def _check_hosts(value: list[str]) -> list[str]:
     return [_check_host(None, host) for host in value]
 
 
+MAX_SHARES = 32
+_SHARE_NAME = re.compile(r"^[^\\/,]{1,80}$")   # a share name: anything but a separator of the command line's
+
+
+def _check_shares(value: list[str] | None) -> list[str] | None:
+    """Share names to walk instead of the host's own list. The command line joins them with
+    commas, so a comma cannot be in one; a backslash, a slash or a control character cannot either.
+    Lower-cased for the host and the share rules, as Windows treats them; written as given."""
+    if value is None:
+        return None
+    if not value:
+        raise ValueError("shares: name at least one share, or leave it out for every share")
+    out: list[str] = []
+    for share in value:
+        share = share.strip()
+        if not _SHARE_NAME.match(share) or _CONTROL.search(share) or share.startswith("-"):
+            raise ValueError("shares: a share name has no backslash, slash, comma or control character (up to 80 characters)")
+        if share.lower() in {name.lower() for name in out}:
+            raise ValueError("each share once")
+        out.append(share)
+    return out
+
+
 # -- the request -------------------------------------------------------------------------------------------
 
 
@@ -127,8 +162,10 @@ class SnaffleSpec(BaseModel):
     credential_id: str
     domain: str | None = None      # omitted for a local account
     min_triage: str = "yellow"     # black | red | yellow | green: the lowest triage kept
+    shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)   # left out: every share the host lists
 
     _hosts = field_validator("hosts")(_check_hosts)
+    _shares = field_validator("shares")(_check_shares)
     _realm = field_validator("domain")(classmethod(_check_domain))
     _user = field_validator("username")(classmethod(_check_username))
 
@@ -160,13 +197,14 @@ class SnaffleSpec(BaseModel):
 
     def to_request(self, **secret) -> SnaffleRequest:
         return SnaffleRequest(
-            hosts=self.hosts, username=self.username, domain=self.domain, min_triage=self.min_triage, **secret,
+            hosts=self.hosts, username=self.username, domain=self.domain, min_triage=self.min_triage,
+            shares=self.shares, **secret,
         )
 
 
 class SnaffleRequest(BaseModel):
-    """A runnable run: the hosts, the login, the lowest triage kept. Nothing a share holds rides
-    this model."""
+    """A runnable run: the hosts, the login, the lowest triage kept, the shares to walk if not all
+    of them. Nothing a share holds rides this model."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -174,12 +212,14 @@ class SnaffleRequest(BaseModel):
     username: str
     domain: str | None = None
     min_triage: str = "yellow"
+    shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)
     max_hits: int = Field(default=MAX_HITS, ge=1, le=1000)
     # exactly one login
     password: str | None = None
     nt_hash: str | None = None
 
     _hosts = field_validator("hosts")(_check_hosts)
+    _shares = field_validator("shares")(_check_shares)
     _realm = field_validator("domain")(classmethod(_check_domain))
     _user = field_validator("username")(classmethod(_check_username))
     _pw = field_validator("password")(classmethod(_check_password))
@@ -220,21 +260,25 @@ class SnaffleRequest(BaseModel):
 
 def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = False) -> list[str]:
     """The share classifier's command line for the hosts. Results and errors go under `out_dir`, inside the
-    job's workspace; a file it reads to look inside is held in its memory and never written."""
+    job's workspace; a file it reads to look inside is held in its memory and never written. With
+    `shares`, only those are walked, asked for by name; without it the host's own list is."""
+    named = ",".join(req.shares) if req.shares else None
     argv = [
         VENV_PY, f"{VENV_BIN}/{TOOL}",
         "--no-progress", "-e",
         "-w", str(WORKERS), "--dl-total", str(DOWNLOADS_TOTAL), "--dl-per-machine", str(DOWNLOADS_PER_HOST),
         "--maxfile", str(MAX_FILE_BYTES),
         "--chars-before-match", str(CONTEXT_CHARS), "--chars-after-match", str(CONTEXT_CHARS),
+        *(["--shares", named] if named else []),
         "-b", base, "-o", out_dir,
         req.url(mask),
         *req.hosts,
     ]
     # The connection string carries the secret, and the runner-written path is the workspace's
     # (on Windows it would carry a colon and backslashes): both are exempt from the structural
-    # check; every other argument must be plain.
-    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base}
+    # check; the share names are checked where the request is made (a share may be named with
+    # spaces, a dollar or brackets). Every other argument must be plain.
+    exempt = {req.url(mask=True), req.url(mask=False), out_dir, base, named}
     for arg in argv:
         if arg in exempt:
             continue

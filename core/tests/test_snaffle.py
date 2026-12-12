@@ -30,6 +30,7 @@ from test_mission import settle
 
 HOSTS = ["10.213.77.10", "10.213.77.11"]
 PY_, TOOL = "/opt/impacket/bin/python", "/app/src/turboharness/shareclass.py"   # CORVUS's own classifier, on impacket's python
+NAMED = ["SYSVOL", "NETLOGON", "ADMIN$", "C$", "file server's share"]   # shares a plan names: a dollar and a space in them
 B = chr(92)  # a backslash, spelled once
 STAMP = "2026-01-06T11:42:59.123456"
 WHEN = "2025-01-01T00:00:00"
@@ -89,6 +90,28 @@ def test_one_run_for_all_the_hosts_with_results_and_downloads_in_the_workspace()
     assert shown.startswith(f"{PY_} {TOOL} --no-progress -e ") and shown.endswith(f"********@{HOSTS[0]} {HOSTS[0]} {HOSTS[1]}")
     assert "P@ss" not in shown
     assert snaffle.ACTION_CLASS is ActionClass.auth_traverse
+
+
+def test_the_shares_can_be_named_and_otherwise_the_hosts_own_lists_are_walked():
+    argv = snaffle.build_argv(_req(shares=NAMED), out_dir="/ws/out", base="/ws/dl")
+    # one argument, comma-separated as the classifier takes it, among the options and before the URL
+    assert argv[argv.index("--shares") + 1] == "SYSVOL,NETLOGON,ADMIN$,C$,file server's share"
+    assert argv.index("--shares") < argv.index("-b") < argv.index(_req(shares=NAMED).url())
+    assert "--shares" not in snaffle.build_argv(_req(), out_dir="/ws/out", base="/ws/dl")
+    spec = snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", shares=[" sysvol ", "C$"])
+    assert spec.shares == ["sysvol", "C$"] and spec.to_request(password="x").shares == ["sysvol", "C$"]
+    assert snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1").shares is None
+    # the command line joins the names with commas, and the shell-free argv still has them whole
+    shown = snaffle.render_command(_req(shares=NAMED))
+    assert "--shares SYSVOL,NETLOGON,ADMIN$,C$,file server's share -b " in shown
+    # what a share cannot be called here
+    too_many = ["s%d" % n for n in range(snaffle.MAX_SHARES + 1)]
+    for bad in ([], ["a,b"], ["a" + B], ["a/b"], ["a\tb"], ["a\nb"], ["-x"], ["SYSVOL", "sysvol"], ["x" * 81], too_many):
+        with pytest.raises(ValidationError) as refused:
+            snaffle.SnaffleSpec(hosts=HOSTS, username="jdoe", credential_id="loot-1", shares=bad)
+        assert ("shares",) in [tuple(err["loc"][:1]) for err in refused.value.errors()], bad
+    with pytest.raises(ValidationError):
+        snaffle.SnaffleRequest(hosts=HOSTS, username="jdoe", password="x", shares=["a" + B])
 
 
 def test_the_login_is_one_percent_encoded_field_that_asyauth_decodes_whole():
@@ -269,6 +292,16 @@ def test_the_job_hands_back_the_hits_and_the_text_around_each_match_and_nothing_
     assert not Path(spawn["cwd"]).exists()  # the workspace, with what the tool downloaded, is shredded
 
 
+def test_the_job_passes_the_named_shares_to_the_classifier_and_refuses_what_is_not_a_name(settings, monkeypatch):
+    c, spawns = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
+    _ran(c, _req(shares=["SYSVOL", "ADMIN$"]).model_dump(mode="json"))
+    (spawn,) = spawns
+    argv = spawn["argv"]
+    assert argv[argv.index("--shares") + 1] == "SYSVOL,ADMIN$" and argv[-len(HOSTS):] == HOSTS
+    _ran(c, _req().model_dump(mode="json") | {"shares": ["a,b"]}, status=422)   # refused by the runner app too
+    assert len(spawns) == 1
+
+
 def test_a_refused_login_fails_the_job_with_the_tools_reason_and_no_login(settings, monkeypatch):
     refused = "10.213.77.10\tSMBSessionError: STATUS_LOGON_FAILURE, for corp.example" + B + "jdoe:P@ss:w/d%41 x"
     c, _ = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n"), results="", errors=refused + "\r\n"))
@@ -357,6 +390,22 @@ def test_the_plan_keeps_the_hits_metadata_and_seals_the_text_in_the_depot(settin
     assert artifact["hits"] == 4 and "records" not in artifact and "Sn@ffled" not in json.dumps(artifact)
 
 
+def test_the_plan_can_name_the_shares_and_what_it_named_is_on_record(settings, runner):
+    c = client(settings, runner)
+    credential = _ready(c)
+    body = {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example", "credential_id": credential, "shares": NAMED}
+    plan = c.post("/api/snaffle", json=body, headers=_h(c)).json()
+    # the operator approves a command that says which shares will be walked
+    assert "--shares SYSVOL,NETLOGON,ADMIN$,C$,file server's share -b " in plan["steps"][0]["command"]
+    done = _run(c, **body)
+    assert done["status"] == "done", done["steps"][0].get("error")
+    assert runner.snaffles[-1].shares == NAMED
+    created = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert created["shares"] == NAMED
+    refused = c.post("/api/snaffle", json={**body, "shares": ["a,b"]}, headers=_h(c))
+    assert refused.status_code == 422 and "shares" in refused.json()["detail"]
+
+
 def test_the_plan_refuses_what_the_tool_cannot_log_in_with(settings, runner):
     c = client(settings, runner)
     credential = _ready(c)
@@ -378,6 +427,12 @@ def test_the_assistant_proposes_it_and_reads_the_playbook(settings, runner):
         asked = call(c, session, "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
                                              "credential_id": credential})
         assert asked["plan_id"] and asked["status"] == "pending_approval" and LOGIN not in str(asked)
+        named = call(c, session, "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                              "credential_id": credential, "shares": ["SYSVOL", "NETLOGON"]})
+        assert "--shares SYSVOL,NETLOGON " in c.harness.store.plans[named["plan_id"]].steps[0].command
+        bad = call(c, session, "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
+                                           "credential_id": credential, "shares": ["a" + B]})
+        assert "shares" in bad["error"] and "loot-" not in bad["error"].replace(credential, "")
         entry = call(c, session, "playbook", {"id": "snaffle"})
         assert "loot_list" in " ".join(entry["tradecraft"]["chain"]) and any("instructions" in line for line in entry["tradecraft"]["cautions"])
 

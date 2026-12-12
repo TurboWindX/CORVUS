@@ -43,15 +43,27 @@ class FakeHost:
 
     def __init__(self, shares: list[str], dirs: dict[str, list[sc.Entry]], files: dict[str, bytes], *,
                  unreadable: set[str] = frozenset(), locked: set[str] = frozenset(),
-                 no_share_list: bool = False) -> None:
+                 no_share_list: bool = False, refused: set[str] = frozenset()) -> None:
         self.shares, self.dirs, self.files = shares, dirs, files
         self.unreadable, self.locked, self.no_share_list = set(unreadable), set(locked), no_share_list
+        self.refused = set(refused)
+        self.asked: list[str] = []
         self.read_calls: list[tuple[str, str]] = []
 
     def list_shares(self) -> list[str]:
         if self.no_share_list:
             raise PermissionError("STATUS_ACCESS_DENIED")
         return list(self.shares)
+
+    def share_exists(self, name: str):
+        """What a host says of a share asked for by name: it can be listed, there is no such share,
+        or it is there and this login may not list it."""
+        self.asked.append(name)
+        if name.lower() not in {share.lower() for share in self.shares}:
+            return False
+        if name in self.refused:
+            return "cannot be listed: STATUS_ACCESS_DENIED"
+        return True
 
     def list_dir(self, share: str, path: str) -> list[sc.Entry]:
         where = share + "\\" + path if path else share
@@ -259,10 +271,157 @@ def test_shares_the_rules_discard_are_skipped_and_dollar_shares_are_reported():
     hits, _, _ = run(host)
     assert tripped(hits) == [("Black", "KeepDollarShares", "[Share]", unc("ADMIN$")), ("Black", "KeepDollarShares", "[Share]", unc("C$")),
                              ("Yellow", "KeepSCCMShares", "[Share]", unc("SCCMContentLib$"))]
-    # a host that will not say what it shares: one error line, and nothing crashes
+    # a host that will not say what it shares: the well-known names are asked for instead, and
+    # of them only ADMIN$ and C$ are there
     host.no_share_list = True
-    assert run(host)[0] == [] and run(host)[1] == ["ERROR\t%s\tcould not list the shares: STATUS_ACCESS_DENIED" % HOST]
-    assert run(host, shares=["public"])[1] == []
+    hits, errors, _ = run(host)
+    assert tripped(hits) == [("Black", "KeepDollarShares", "[Share]", unc("ADMIN$")),
+                             ("Black", "KeepDollarShares", "[Share]", unc("C$"))]
+    assert errors == ["ERROR\t%s\tcould not list the shares: STATUS_ACCESS_DENIED" % HOST,
+                      "ERROR\t%s\tthe share list was refused: tried 27 well-known names; can be read: ADMIN$, C$; "
+                      "there but not listable: none; no answer: none" % HOST]
+    assert run(host, shares=["public"])[1] == []      # a share named is asked for by name: no list is needed
+    quiet = run(host, known_shares=False)
+    assert quiet[0] == [] and len(quiet[1]) == 1      # and the fallback can be switched off
+
+
+def _throws(exc: Exception):
+    def call(*args, **kwargs):
+        raise exc
+    return call
+
+
+def test_the_well_known_names_are_asked_for_when_a_host_will_not_list_its_shares():
+    # SYSVOL and NETLOGON can be read; ADMIN$ and C$ are there and this login may not list them
+    host = FakeHost(["Users", "sysvol", "NETLOGON", "ADMIN$", "C$"],
+                    {"SYSVOL": [sc.Entry("unattend.xml", False)]},
+                    {"SYSVOL" + BS + "unattend.xml": LAB["SYSVOL" + BS + "unattend.xml"]},
+                    no_share_list=True, refused={"ADMIN$", "C$"})
+    hits, errors, _ = run(host, before=160, after=160)
+    assert tripped(hits) == [("Red", "KeepPassOrKeyInCode", "[File]", unc("SYSVOL" + BS + "unattend.xml"))]
+    assert errors == ["ERROR\t%s\tcould not list the shares: STATUS_ACCESS_DENIED" % HOST,
+                      "ERROR\t%s\tthe share list was refused: tried 27 well-known names; can be read: SYSVOL, NETLOGON; "
+                      "there but not listable: ADMIN$, C$; no answer: none" % HOST]
+    # one request per name, in a fixed order, and no other share is looked for: Users is not a
+    # well-known name and is not found this way
+    assert host.asked == list(sc.WELL_KNOWN) and sc.WELL_KNOWN[:4] == ("SYSVOL", "NETLOGON", "ADMIN$", "C$")
+    assert sc.WELL_KNOWN[-1] == "Z$" and len(set(sc.WELL_KNOWN)) == 27
+    # the lab's server, which lists nothing under Docker Desktop: of its eight lines, the three
+    # the well-known names reach -- what lab/snaffle/check.sh sees there
+    server = server_host()
+    server.no_share_list = True
+    hits, errors, _ = run(server, before=160, after=160)
+    # (in the order the names are asked for: SYSVOL before ADMIN$)
+    assert tripped(hits) == [("Red", "KeepPassOrKeyInCode", "[File]", unc("SYSVOL" + BS + "unattend.xml")),
+                             ("Black", "KeepDollarShares", "[Share]", unc("ADMIN$")),
+                             ("Black", "KeepPassMgrsByExtension", "[File]", unc("ADMIN$" + BS + "admin.kdbx"))]
+    assert len(errors) == 2 and "can be read: SYSVOL, ADMIN$; there but not listable: none" in errors[1]
+    # a probe that itself breaks off says nothing about the share: it is named under "no answer"
+    ask = server.share_exists
+    server.share_exists = lambda name: (_throws(OSError("STATUS_IO_TIMEOUT"))(name) if name == "ADMIN$" else ask(name))
+    hits, errors, _ = run(server, before=160, after=160)
+    assert len(errors) == 2 and "can be read: SYSVOL; there but not listable: none; no answer: ADMIN$" in errors[1]
+
+
+def test_a_share_name_that_comes_back_with_its_terminator_is_cut_there():
+    """Seen on the lab's Samba 4.17 (2026-12-12): every name of the share list came back with a
+    NUL at its end, and a share asked for by such a name is 'not found' -- so the walk of every
+    share on such a server failed, one error line each, and nothing was found."""
+    class Conn:
+        def listShares(self):
+            return [{"shi1_netname": "scripts\x00", "shi1_type": 0},
+                    {"shi1_netname": "IPC$\x00", "shi1_type": 0x80000003},      # not a disk share
+                    {"shi1_netname": "ADMIN$\x00", "shi1_type": 0},
+                    {"shi1_netname": "plain", "shi1_type": 0}]
+
+    host = sc.ImpacketHost("10.0.0.5", "u", "p", "CORP", False)
+    host.conn = Conn()
+    assert host.list_shares() == ["scripts\x00", "ADMIN$\x00", "plain"]    # as the server sent them
+    assert sc.clean("public\x00\x00") == "public" and sc.clean("plain") == "plain" and sc.clean("\x00") == ""
+    # the cut is made where the list is used, so a host that lists its shares that way is walked
+    # like any other
+    padded = lab_host()
+    padded.shares = [name + "\x00" for name in padded.shares]
+    hits, errors, _ = run(padded)
+    assert tripped(hits) == [("Yellow", "KeepDbConnStringPw", "[File]", unc("scripts" + BS + "web.config")),
+                             ("Red", "KeepPassOrKeyInCode", "[File]", unc("SYSVOL" + BS + "unattend.xml")),
+                             ("Black", "KeepPassMgrsByExtension", "[File]", unc("Users" + BS + "admin" + BS + "vault.kdbx"))]
+    assert errors == []
+
+
+def test_a_share_named_is_asked_for_by_name_and_said_of_when_it_is_not_there():
+    # a host that lists its shares as usual, and three shares named for it
+    host = FakeHost(["SYSVOL", "Users", "ADMIN$"], {"SYSVOL": [sc.Entry("unattend.xml", False)], "Users": []},
+                    dict(LAB), refused={"ADMIN$"})
+    hits, errors, _ = run(host, shares=["SYSVOL", "nope", "ADMIN$"])
+    assert tripped(hits) == [("Red", "KeepPassOrKeyInCode", "[File]", unc("SYSVOL" + BS + "unattend.xml"))]
+    assert errors == ["ERROR\t%s\tnope: no such share" % HOST,
+                      "ERROR\t%s\tADMIN$: cannot be listed: STATUS_ACCESS_DENIED" % HOST]
+    assert host.asked == ["SYSVOL", "nope", "ADMIN$"]     # the host was not asked for its list at all
+    # a share whose listing fails outright: said of, not a crash, and nothing else is walked
+    broken = FakeHost(["public"], {"public": [sc.Entry("a.kdbx", False)]}, {"public" + BS + "a.kdbx": b"k"})
+    broken.share_exists = _throws(OSError("STATUS_IO_TIMEOUT"))
+    hits, errors, _ = run(broken, shares=["public"])
+    assert hits == [] and errors == ["ERROR\t%s\tpublic: cannot be listed: STATUS_IO_TIMEOUT" % HOST]
+    # the flag that switches the fallback off
+    parsed = sc.build_parser().parse_args(["--no-known-shares", r"smb2+ntlm-nt://a:bb@h", "10.0.0.9"])
+    assert parsed.no_known_shares is True and parsed.shares == ""
+    assert sc.build_parser().parse_args([r"smb2+ntlm-nt://a:bb@h"]).no_known_shares is False
+    assert sc.Options().known_shares is True and sc.Options(known_shares=False).known_shares is False
+    assert sc.NO_SUCH_SHARE == {0xC00000CC, 0xC0000034}
+
+
+def test_the_share_codes_are_told_apart_by_what_the_host_answers():
+    """ImpacketHost.share_exists, on a stand-in connection: three answers, three outcomes. The
+    stand-in errors have the two shapes impacket 0.13.1 raises (read in the runner image): the one
+    SMBConnection raises has getErrorCode() and holds a number; the one the SMB 2/3 layer raises
+    has get_error_code() and holds the status as four bytes. The first version of the test gave
+    the stand-in a method of neither shape, and so proved nothing on the lab server."""
+    class Refused(Exception):
+        def __init__(self, code: int) -> None:
+            super().__init__("SessionError")
+            self.code = code
+
+        def getErrorCode(self) -> int:      # smbconnection.SessionError
+            return self.code
+
+    class LowRefused(Exception):
+        def __init__(self, code: int | bytes) -> None:
+            super().__init__("SessionError")
+            self.packet = {"Status": code if isinstance(code, bytes) else code.to_bytes(4, "little")}
+
+        def get_error_code(self):           # smb3.SessionError
+            return self.packet["Status"]
+
+    class Conn:
+        def __init__(self, answer) -> None:
+            self.answer = answer
+
+        def listPath(self, share: str, pattern: str):
+            assert (share, pattern) == ("C$", "*")
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+    host = sc.ImpacketHost("10.0.0.5", "u", "p", "CORP", False)
+    host.conn = Conn([1])
+    assert host.share_exists("C$") is True
+    host.conn = Conn(Refused(0xC00000CC))
+    assert host.share_exists("C$") is False              # STATUS_BAD_NETWORK_NAME
+    host.conn = Conn(Refused(0xC0000034))
+    assert host.share_exists("C$") is False              # STATUS_OBJECT_NAME_NOT_FOUND
+    host.conn = Conn(LowRefused(0xC00000CC))
+    assert host.share_exists("C$") is False              # the other class, the same two statuses
+    host.conn = Conn(LowRefused(0xC0000022))
+    assert host.share_exists("C$").startswith("cannot be listed: ")
+    host.conn = Conn(Refused(0xC0000022))
+    assert host.share_exists("C$").startswith("cannot be listed: ")   # STATUS_ACCESS_DENIED: there, refused
+    host.conn = Conn(ConnectionRefusedError("connection reset"))
+    assert host.share_exists("C$") == "cannot be listed: connection reset"
+    # the status itself, however it is handed over
+    assert sc.status_of(Refused(0xC00000CC)) == 0xC00000CC and sc.status_of(LowRefused(0xC0000034)) == 0xC0000034
+    assert sc.status_of(OSError("no status here")) is None
+    assert sc.status_of(LowRefused(bytes([0xCC, 0]))) is None      # a status is four bytes or nothing
 
 
 def test_an_unreadable_directory_and_a_locked_file_are_error_lines_and_the_walk_goes_on():

@@ -4,11 +4,13 @@ carries it, the real result files, and the splitting of the result the plan stor
 
     python /repo/lab/snaffle/plan.py <samba ip> [password]
 
-The lab server does not list its shares under Docker Desktop (samba.sh says why), and the plan has
-no way to name them: so this shims the ONE thing -- it adds `--shares` to the command line the
-runner builds -- and leaves everything else to the plan: the job, the tool, the files, the
-reading. Without the shim the plan on this server fails honestly, with the tool's reason; this
-prints that too, first.
+Twice, on the one server:
+  * the plan as it is. The host's own share list, when the server answers it (eight lines, all of
+    golden.tsv); when the server refuses to list (a coin flip per start of its RPC worker under
+    Docker Desktop, samba.sh says) the classifier asks for the well-known names instead, SYSVOL and
+    ADMIN$ answer, and the job ends `done` with the three lines that lie under them. Whichever the
+    server did, it must come out exactly right, and this says which one it saw.
+  * the plan with every share the server has named on it: the eight lines, either way.
 """
 
 from __future__ import annotations
@@ -49,9 +51,10 @@ async def routes(network: str, interface: str) -> list:
     return [{"dst": network, "dev": interface}]
 
 
-def run(settings: Settings, network: str, interface: str, host: str, password: str) -> dict:
+def run(settings: Settings, network: str, interface: str, host: str, password: str,
+        shares: list[str] | None = None) -> dict:
     app = create_runner_app(settings, gate=lambda: gate(interface, network), routes=lambda: routes(network, interface))
-    body = snaffle.SnaffleRequest(hosts=[host], username="jdoe", password=password).model_dump(mode="json")
+    body = snaffle.SnaffleRequest(hosts=[host], username="jdoe", password=password, shares=shares).model_dump(mode="json")
     with TestClient(app) as client:
         created = client.post("/snaffle", json=body)
         assert created.status_code == 200, created.text
@@ -62,7 +65,7 @@ def run(settings: Settings, network: str, interface: str, host: str, password: s
     raise AssertionError("the job did not end")
 
 
-def said(state: dict, title: str) -> None:
+def said(state: dict, title: str) -> list:
     print(title + ":", state["status"], "|", (state.get("stderr") or "")[:160])
     found = state.get("snaffle") or {}
     if found:
@@ -73,6 +76,7 @@ def said(state: dict, title: str) -> None:
             print("   ", hit["triage"], hit["rule"], hit["share"], hit["path"])
     print("   workspaces left on the runner's disk:",
           len([p for d in ("/tmp", "/dev/shm") for p in Path(d).iterdir() if p.name.startswith("th-")]))
+    return sorted((h["triage"], h["rule"], h["path"]) for h in found.get("hits") or [])
 
 
 def main() -> int:
@@ -84,20 +88,22 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="snaffle-lab-"))
     try:
         settings = engagement(work, prefix)
-        said(run(settings, network, interface, host, password), "== the plan as it is (no share list from this server)")
-        built = snaffle.build_argv
-
-        def with_shares(*args, **kwargs):
-            return built(*args, **kwargs) + ["--shares", SHARES]
-
-        snaffle.build_argv = with_shares
-        state = run(settings, network, interface, host, password)
-        said(state, "== the plan with the shares named for it (lab-only shim)")
-        hits = (state.get("snaffle") or {}).get("hits") or []
-        same = sorted((h["triage"], h["rule"], h["path"]) for h in hits)
-        # the eight lines of golden.tsv, the ADMIN$ share line among them
-        return 0 if state["status"] == "done" and len(same) == 8 and "Password=Sql-Pass-9" in str(
-            (state.get("snaffle") or {}).get("records")) else 1
+        # the plan as it is: the host's own share list, or the well-known names if it refuses
+        first = run(settings, network, interface, host, password)
+        found = said(first, "== the plan as it is")
+        # SYSVOL's unattend.xml, the ADMIN$ share line and admin.kdbx
+        reached = {("Red", "KeepPassOrKeyInCode", "unattend.xml"), ("Black", "KeepDollarShares", ""),
+                   ("Black", "KeepPassMgrsByExtension", "admin.kdbx")}
+        listed = len(found) == 8 and first["status"] == "done"
+        refused = set(found) == reached and first["status"] == "done"
+        print("   so the host %s" % ("LISTED its shares" if listed else
+                                     "REFUSED to list its shares, and the well-known names were asked for" if refused else
+                                     "did neither: neither the eight lines nor the three"))
+        # the plan with every share the server has named on it: the eight lines of golden.tsv
+        second = run(settings, network, interface, host, password, shares=SHARES.split(","))
+        same = said(second, "== the plan with the shares named on it")
+        return 0 if (listed or refused) and second["status"] == "done" and len(same) == 8 and "Password=Sql-Pass-9" in str(
+            (second.get("snaffle") or {}).get("records")) else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

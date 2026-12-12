@@ -36,17 +36,54 @@ in all; one is too large; nothing is written under `-b`.
 ## How it is checked
 
 `check.sh` runs the classifier on the server from inside the runner image, with the command line
-the harness builds (plus `--shares`, because this Samba answers no share list under Docker
-Desktop), and `compare.py` reads its result file against `golden.tsv`: every line, as triage,
-rule, kind and path, and the text around the match. It fails naming each line that differs, is
-missing or is extra. The same check runs without a server in `tests/test_shareclass.py`, on these
-files held in memory.
+the harness builds, and `compare.py` reads its result file against `golden.tsv`: every line, as
+triage, rule, kind and path, and the text around the match. It fails naming each line that
+differs, is missing or is extra. The same check runs without a server in `tests/test_shareclass.py`,
+on these files held in memory.
+
+1. **The plan's own command line**, no share named, on the server as it is (1a). Two cases of
+   host, and the lines are the golden file's for each:
+   * *the host refuses to list* -- the classifier asks for the well-known names instead (SYSVOL,
+     NETLOGON, ADMIN$, C$ to Z$), SYSVOL and ADMIN$ answer here, and the lines are three;
+   * *the host lists its shares* -- all of them walked, and the lines are all eight.
+
+   | Host's answer | Lines |
+   |---|---|
+   | lists its shares | all eight |
+   | refuses to list | `ADMIN$` (Black `KeepDollarShares`), `ADMIN$\admin.kdbx`, `SYSVOL\unattend.xml`; error line "the share list was refused: tried 27 well-known names; can be read: SYSVOL, ADMIN$; there but not listable: none; no answer: none" |
+
+   On the lab's Samba the second case is nearly never served (its RPC worker fails to bind the
+   pipe's socket; `samba.sh` says what is known), so 1a shows the first. The check then tries to
+   wake the share list (`wake-list.py`) and, if it takes, runs the same command line again (1b)
+   for the second case. When it does not take, everything else is still checked and the check
+   ends with **exit 2**: right, but the listing case is not shown in that run. **Exit 0** is every
+   case shown and every line right; **exit 1** is a line that differs, is missing or is extra, or
+   a job that did not end as it should.
+2. **Every share named on the command line** (`--shares scripts,Users,SYSVOL,public,ADMIN$,print$`):
+   the golden file, all eight, whichever host it is.
+3. **A share named that is not there** (`--shares SYSVOL,no-such-share`): SYSVOL's one line, and an
+   error file holding only "no-such-share: no such share".
 
 `check.sh` then runs the plan's own path (`plan.py`): the runner's job, the tool as the image
-carries it, the result files, and the splitting of the result the plan stores -- through the runner app
-with its gate and route table faked, since there is no gate container in this lab. This server
-lists no shares, so the plan as it is fails on it with the tool's reason; `plan.py` then names the
-shares for it (a shim for the lab only) and the job ends `done` with the eight lines.
+carries it, the result files, and the splitting of the result the plan stores -- through the runner
+app with its gate and route table faked, since there is no gate container in this lab. First as the
+plan is (the job ends `done` with eight lines or with the three, and `plan.py` says which), then
+with the shares named on the plan, which gives the eight.
+
+Seen on the real server (2026-12-12), and what it showed:
+* the listing case, once, when the share list was served for about seven minutes: `check.sh` exit
+  0 with the host LISTING its shares -- all eight lines equal to the golden file through the
+  plan's own command line, and `plan.py`'s first job `done` with the eight;
+* the refusal case, every other run (three rounds on each of two servers): the three lines, and
+  the plan's first job `done` with them.
+
+Both were wrong in the classifier as it was committed before that day, and the tests had passed:
+Samba sends every share name of its list with a NUL at its end, and a share asked for by such a
+name is "not found", so the walk of every listed share failed and nothing was found; and the
+error class impacket's `SMBConnection` raises carries its status under another name than the one
+the by-name probe read, so "no such share" came out as "cannot be listed" (a share that is not
+there answers `STATUS_BAD_NETWORK_NAME` here). Both are held down by the tests now, with
+stand-ins shaped as impacket's classes are.
 
 Where `golden.tsv` came from: the first run, with the classifier and pySnaffler (the tool the
 plan ran before) side by side on the same server. That tool wrote 6 lines, CORVUS's 8, and the 6

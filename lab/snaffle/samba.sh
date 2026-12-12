@@ -1,6 +1,7 @@
 #!/bin/sh
 # A share server for lab/snaffle/check.sh: Samba from the distribution, with shares, a user and
-# files of the kinds Snaffler's rules look at. Run it once inside a container:
+# files of the kinds Snaffler's rules look at. Run it inside a container (it can be run again;
+# smbd is left running as a daemon):
 #
 #   docker network create th-snaffle-net
 #   docker run -d --name th-snaffle-smb --network th-snaffle-net -v "<repo>:/repo:ro" \
@@ -8,19 +9,32 @@
 #   docker exec th-snaffle-smb sh /repo/lab/snaffle/samba.sh
 #   docker inspect th-snaffle-smb --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'
 #
-# This server serves the FILES of its shares, but under Docker Desktop it does NOT list them, smbd spawns
-# samba-dcerpcd and its rpcd_* workers on demand, and the workers fail with
-# "bind failed on pipe socket /run/samba/ncalrpc/np/<pipe>: Interrupted system call" -- on
-# bookworm (Samba 4.17) as on trixy (4.23), with or without the default seccomp filter. NetExec
-# then reports STATUS_OBJECT_NAME_NOT_FOUND, exactly as against impacket's smbserver.py, which
-# has no srvsvc pipe at all. So share enumeration stays unverified here; it needs a host that
-# serves it (a Windows machine, or Samba outside this Docker).
+# With the argument `nolist` the same server refuses to list its shares (the srvsvc pipe is
+# switched off), as a host does that blocks the enumeration; start it that way in a second
+# container to be sure of that case.
+#
+# On listing. This server's share list (NetShareEnum over srvsvc) is nearly never served: smbd
+# starts samba-dcerpcd for it on demand, and the worker fails to bind the pipe's socket --
+# "bind failed on pipe socket /run/samba/ncalrpc/np/srvsvc: Interrupted system call" -- after
+# which the host answers STATUS_OBJECT_NAME_NOT_FOUND. So it was on 2026-12-11 (three servers,
+# every time) and on nearly all of 2026-12-12 (48 single requests on two servers, a clean start
+# on a third, seventeen rounds of twelve; nothing). Twice it was: at one container's first start,
+# and once when twelve requests arrived at once from twelve containers (1 of 12); then it was
+# served for about seven minutes, until the worker idled out, and check.sh caught it once
+# (EXPECTED.md). What tips it is not known: same image, same package, same memory limit. When it
+# is served, every share name comes back with a NUL at its end.
 set -e
+NOLIST="${1:-}"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq >/dev/null 2>&1
 apt-get install -y -qq --no-install-recommends samba samba-common-bin procps >/dev/null 2>&1
 rm -f /etc/samba/smb.conf
-cat > /etc/samba/smb.conf <<'CONF'
+if [ "$NOLIST" = "nolist" ]; then
+   NO_LIST="   rpc_server:srvsvc = disabled"
+else
+   NO_LIST=""
+fi
+cat > /etc/samba/smb.conf <<CONF
 [global]
    workgroup = LAB
    security = user
@@ -28,6 +42,7 @@ cat > /etc/samba/smb.conf <<'CONF'
    passdb backend = tdbsam
    server min protocol = SMB2_02
    logging = file
+$NO_LIST
 [scripts]
    path = /srv/scripts
    read only = no
@@ -48,7 +63,7 @@ cat > /etc/samba/smb.conf <<'CONF'
    path = /srv/print
    read only = no
 CONF
-useradd -M -s /bin/bash jdoe
+id jdoe >/dev/null 2>&1 || useradd -M -s /bin/bash jdoe     # (so the script can be run again)
 printf '%s\n' 'P@ss-w0rd-7' 'P@ss-w0rd-7' | smbpasswd -a jdoe >/dev/null
 mkdir -p /srv/scripts /srv/users/admin /srv/sysvol /srv/public/Windows/System32 /srv/public/locked /srv/admin /srv/print
 printf '%s\n' '$user = "CORP\svc_web"' '$pass = "Sm0ke-Pass-2026!"' 'Invoke-Something -Credentials $pass' > /srv/scripts/reset.ps1

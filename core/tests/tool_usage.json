@@ -2386,6 +2386,7 @@
     "--errors",
     "--help",
     "--maxfile",
+    "--no-known-shares",
     "--no-progress",
     "--out-file",
     "--shares",

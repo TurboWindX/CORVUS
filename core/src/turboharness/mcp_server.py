@@ -1068,18 +1068,18 @@ def build_mcp(
 
     @tool
     async def snaffle(hosts: list[str], username: str, credential_id: str, domain: str | None = None,
-                      min_triage: str = "yellow") -> dict:
+                      min_triage: str = "yellow", shares: list[str] | None = None) -> dict:
         """Run Snaffler's classifiers over every readable share of one or more hosts and triage
         the hits Black, Red, Yellow, Green (MITRE T1135, T1552). Reads only. hosts: up to 16
         target IPs (the policy targets). credential_id: a depot login that can read the shares,
-        a password or an NT hash (not a ticket or a key: use spider_shares and read_files for
-        those). min_triage: the lowest kept, black | red | yellow | green. The plan carries each
+        a password or an NT hash. min_triage: the lowest kept, black | red | yellow | green.
+        shares: only these, by name (default: every share the host lists). The plan carries each
         hit's host, share, path, triage and rule with its loot_id; the text around a match is in
         the depot as a file item (loot_list, kind=file). Nothing runs until the operator approves
         (or a mandate covers it). The when and the what-next: playbook('snaffle')."""
         try:
             plan = create_snaffle(harness.playbooks, hosts, username, credential_id, domain=domain,
-                                  min_triage=min_triage, requested_by="brain")
+                                  min_triage=min_triage, shares=shares, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)

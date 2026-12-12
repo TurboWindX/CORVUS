@@ -594,6 +594,7 @@ class SnaffleBody(BaseModel):
     credential_id: str            # a depot login that can read the shares: a password or an NT hash
     domain: str | None = None
     min_triage: str = "yellow"    # the lowest triage kept: black | red | yellow | green
+    shares: list[str] | None = None  # left out: every share the hosts list; given: only these, by name
 
 
 class ResolveBody(BaseModel):
@@ -1662,7 +1663,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         try:
             created = create_snaffle(
                 harness.playbooks, body.hosts, body.username, body.credential_id,
-                domain=body.domain, min_triage=body.min_triage, requested_by=who,
+                domain=body.domain, min_triage=body.min_triage, shares=body.shares, requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

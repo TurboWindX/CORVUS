@@ -52,12 +52,36 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
   -b DIR                     accepted and created; nothing is ever downloaded into it
   -o DIR                     where the two files are written (default: the current directory)
   --shares A,B,...           walk these share names instead of asking the host for its list
+  --no-known-shares          when the host will not list its shares, do not ask for the
+                             well-known names (it is done by default)
   <url> <host>...            the login, then the hosts; the URL's own host is not a target
 The login is NTLM only, as the plan allows: smb2+ntlm-password://DOMAIN\\user:password@host or
 smb2+ntlm-nt://DOMAIN\\user:<NT hash>@host, the secret percent-encoded; without a domain the
 account is a local one. A directory that is a reparse point is not entered and a walk stops at
 forty levels, so a link loop cannot run it forever. A failure on one host, share, directory or
 file is one error line; the rest goes on.
+
+WHICH SHARES. Without --shares the host is asked what it shares (NetShareEnum) and every disk
+share it names is offered to the share rules, hidden ones included. A share named with --shares is
+asked for by name first: one that is not there, or that this login cannot list, is one error line
+and is not walked. When the host refuses to list its shares at all, the well-known names are asked
+for instead, one request each: SYSVOL and NETLOGON (a domain controller), ADMIN$ and the
+administrative share of every drive from C to Z. The ones this login can read are walked; the
+ones that are there and refused are named in the error file, which is worth reading: an ADMIN$
+that exists says the host is up and its SMB answers, whoever the login is. --no-known-shares
+turns that off.
+
+WHERE IT HAS RUN. Against Samba lab servers only (lab/snaffle), never against a Windows file
+server. Three things that were wrong until a real server showed them, 2026-12-12: a share name
+that came back with its terminator was asked for that way and was "not found"; the error class
+SMBConnection raises does not have the method the first version read the status from, so a share
+that was not there read as "there, and cannot be listed"; and a stand-in in the tests that was
+written to the same wrong assumption passed on both.
+
+STILL NOT WHAT SNAFFLER.EXE DOES: it reports a name or extension match without opening the file,
+at any size; it decodes UTF-16 and UTF-32; it applies the two PostMatch rules and the certificate
+check; it logs in with Kerberos; it walks an SCCM content library; it can copy the matched files
+out and take a custom rule directory. Each is a group of work in its own right.
 """
 
 from __future__ import annotations
@@ -84,6 +108,12 @@ DIRECTORY = 0x10
 DISKTREE = 0
 UNITS = ("", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei", "Zi")
 FILETIME_EPOCH = datetime.datetime(1601, 1, 1)
+# what a host answers when asked for a share it does not have (STATUS_BAD_NETWORK_NAME and
+# STATUS_OBJECT_NAME_NOT_FOUND); anything else means the share is there
+NO_SUCH_SHARE = {0xC00000CC, 0xC0000034}
+# asked for by name when a host will not list its shares: SYSVOL and NETLOGON (a domain
+# controller), ADMIN$ and the administrative share of every drive from C to Z
+WELL_KNOWN = ("SYSVOL", "NETLOGON", "ADMIN$") + tuple(chr(c) + "$" for c in range(ord("C"), ord("Z") + 1))
 
 
 # -- the rules, as data -----------------------------------------------------------------------
@@ -240,6 +270,31 @@ def error_line(host: str, what: str) -> str:
     return "ERROR\t%s\t%s" % (host, said)
 
 
+def clean(text: str) -> str:
+    """Text as a server sent it, up to its terminator: a NUL after a share's name is padding, and
+    asking for 'share\\0' by name is asking for a share that is not there."""
+    return text.split("\x00", 1)[0]
+
+
+def status_of(exc: Exception) -> int | None:
+    """The NT status an SMB error carries, as a number; None when it carries none. impacket raises
+    one of two classes for it and they do not agree on the name: SMBConnection's has
+    getErrorCode() (a number), the SMB 2/3 layer's has get_error_code() (the status field as
+    bytes). The first version of this looked for the second name only, so on the lab server every
+    well-known share that was not there read as 'there, and cannot be listed' (2026-12-12)."""
+    for name in ("getErrorCode", "get_error_code"):
+        getter = getattr(exc, name, None)
+        if not callable(getter):
+            continue
+        code = getter()
+        if isinstance(code, dict):
+            code = code.get("Status")
+        if isinstance(code, (bytes, bytearray)):
+            code = int.from_bytes(code[:4], "little") if len(code) == 4 else None
+        return code if isinstance(code, int) else None
+    return None
+
+
 def reason(exc: Exception) -> str:
     said = str(exc).strip().splitlines()
     return (said[0] if said else type(exc).__name__)[:300]
@@ -295,6 +350,17 @@ class ImpacketHost:
         return [str(share["shi1_netname"]) for share in self.conn.listShares()
                 if int(share["shi1_type"]) & 0x0FFFFFFF == DISKTREE]
 
+    def share_exists(self, name: str) -> bool | str:
+        """Whether a share can be listed: True when it can, False when the host says there is no
+        such share, and a sentence when it is there but refused ("exists, but: ...")."""
+        try:
+            self.conn.listPath(name, "*")
+            return True
+        except Exception as exc:  # noqa: BLE001 -- the status code says which of the three it is
+            if status_of(exc) in NO_SUCH_SHARE:
+                return False
+            return "cannot be listed: " + reason(exc)
+
     def list_dir(self, share: str, path: str) -> list[Entry]:
         entries = []
         for item in self.conn.listPath(share, path + "\\*" if path else "*"):
@@ -330,8 +396,9 @@ class ImpacketHost:
 
 class Options:
     def __init__(self, *, maxfile: int = 10 * MIB, before: int = 0, after: int = 0,
-                 shares: list[str] | None = None) -> None:
+                 shares: list[str] | None = None, known_shares: bool = True) -> None:
         self.maxfile, self.before, self.after, self.shares = maxfile, before, after, list(shares or [])
+        self.known_shares = known_shares
 
 
 class Stats:
@@ -354,17 +421,57 @@ def classify_host(session, host: str, rules: RuleSet, opt: Options, out: queue.Q
                   gate: threading.Semaphore | None = None, stats: Stats | None = None) -> None:
     """Walk one host's shares and queue ("hit", line) or ("error", line) for everything found."""
     stats = stats if stats is not None else Stats()
-    try:
-        names = opt.shares or session.list_shares()
-    except Exception as exc:  # noqa: BLE001 -- a host that will not say is said of, not fatal
-        out.put(("error", error_line(host, "could not list the shares: " + reason(exc))))
-        return
+    if opt.shares:
+        names = []
+        for share in opt.shares:
+            answer = _ask(session, share)
+            if answer is True:
+                names.append(share)
+            else:   # False (no such share) or why it cannot be listed: said once, and not walked
+                out.put(("error", error_line(host, "%s: %s" % (share, "no such share" if answer is False else answer))))
+    else:
+        try:
+            names = [clean(str(name)) for name in session.list_shares()]
+        except Exception as exc:  # noqa: BLE001 -- a host that will not say is said of, not fatal
+            out.put(("error", error_line(host, "could not list the shares: " + reason(exc))))
+            names = well_known(session, host, out) if opt.known_shares else []
     for share in names:
         scan, share_rules = rules.decide_share(share)
         if scan:
             for rule in share_rules:
                 out.put(("hit", line(utcnow(), "Share", rule, "\\\\" + host + "\\" + share)))
             walk(session, host, share, "", rules, opt, out, gate, stats, 0)
+
+
+def _ask(session, share: str) -> bool | str:
+    """Whether a share by name can be listed: True, False (no such share), or why it cannot be."""
+    try:
+        return session.share_exists(share)
+    except Exception as exc:  # noqa: BLE001 -- a probe that fails is a share not walked
+        return "cannot be listed: " + reason(exc)
+
+
+def well_known(session, host: str, out: queue.Queue) -> list[str]:
+    """The shares a Windows host has by name whether or not it will list them: SYSVOL and NETLOGON
+    on a domain controller, ADMIN$ and every drive's administrative share. Asked for by name, one
+    request each, when the host has refused to say what it shares. That refusal was the end of the
+    road for every tool this one stands beside: they found nothing on such a host."""
+    found, there, unsaid = [], [], []
+    for name in WELL_KNOWN:
+        try:
+            answer = session.share_exists(name)
+        except Exception as exc:  # noqa: BLE001 -- a probe that broke off says nothing about the share
+            answer = None
+            unsaid.append(name)
+        if answer is True:
+            found.append(name)
+        elif answer:
+            there.append(name)           # it is there, and this login may not look inside
+    out.put(("error", error_line(host, "the share list was refused: tried %d well-known names; can be read: %s; "
+                                      "there but not listable: %s; no answer: %s"
+                                  % (len(WELL_KNOWN), ", ".join(found) or "none", ", ".join(there) or "none",
+                                     ", ".join(unsaid) or "none"))))
+    return found
 
 
 def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options, out: queue.Queue,
@@ -459,6 +566,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-b", "--base-path", default="snaffler_downloads", help="accepted and created; unused")
     parser.add_argument("-o", "--out-file", default=".", help="where the two files are written")
     parser.add_argument("--shares", default="", help="share names to walk, comma-separated, instead of the host's list")
+    parser.add_argument("--no-known-shares", action="store_true",
+                        help="when the host will not list its shares, do not ask for the well-known names")
     parser.add_argument("url", help="smb2+ntlm-password://DOMAIN\\user:password@host or smb2+ntlm-nt://DOMAIN\\user:hash@host")
     parser.add_argument("targets", nargs="*", help="the hosts to classify")
     return parser
@@ -482,7 +591,8 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     opt = Options(maxfile=max(args.maxfile, 0), before=max(args.chars_before_match, 0),
                   after=max(args.chars_after_match, 0),
-                  shares=[s.strip() for s in args.shares.split(",") if s.strip()])
+                  shares=[s.strip() for s in args.shares.split(",") if s.strip()],
+                  known_shares=not args.no_known_shares)
     found: queue.Queue = queue.Queue()
     gate = threading.Semaphore(max(args.dl_total, 1))
     stats, lock = Stats(), threading.Lock()
