@@ -104,6 +104,35 @@ on these files held in memory.
    was wrong first (seen here on 2026-12-12): with no cache file impacket goes on to ask the KDC
    with empty hands, and a file that is no cache came out as a bare unpacking error. A Kerberos
    login against a real domain has not been run from this lab; it needs one.
+5. **The same tree over NFS**, when `NFSTARGET` names the lab's NFS server
+   (`lab/snaffle/ganesha.sh`: nfs-ganesha 4.3, Debian's package, in a container of its own with
+   `/srv` a docker volume and `CAP_DAC_READ_SEARCH`, exporting copies of the tree under the Samba
+   share's names -- `/srv/byname/Users` is `Users` to the share rules). The classifier's own command
+   line with `nfs://<server>/?privport=1&uid=0&gid=0`: the golden file whole, 31 lines, every one,
+   with the path written `host:/srv/byname/share\file` (compare.py brings it to the SMB form), and
+   one error line (the directory that cannot be listed). With two exports named and one that is not
+   there: the two SYSVOL lines, and one error line about the other. Without `NFSTARGET` the check
+   says NFS is not shown and ends with exit 2.
+
+   What it took to get that server up, all silent from the outside (ganesha.sh says it in full): a
+   run directory for its pid file, an FSAL block and the vfs module, a port mapper process (which
+   listens on nothing without systemd: so the mount daemon is fixed to port 20048, and no port
+   mapper answers on 111 -- which is what a firewall that drops 111 looks like, and the client
+   falls back to the daemons' usual ports), the export's directory on a volume and the capability
+   to open by handle on it.
+
+   What that server showed to be wrong in the client, in order, and each is held by a test now:
+   the credential's flavor was written inside its body's length (the server read that length as
+   the flavor and closed the connection); the arguments were left off every call (MNT answered
+   "garbage arguments"); the listing's entries were read in READDIR's order, without the handle
+   field, and the run ran off the end of the second entry; every time was read as three seconds
+   and then three nanoseconds, so every last-write time was years off; ACCESS was taken for an
+   answer about reading (the server answers it with the LOOKUP bit alone for files it then lets be
+   read), where Snaffler opens the file; and the procedure numbers for LOOKUP and READDIRPLUS were
+   13 and 16, which are RMDIR and READDIR -- the client never sent 13 (the listing failed first
+   each time, and the server's log shows no such call), but on a server exporting read-write it
+   would have asked every directory it looked up to be removed. The stand-in server in
+   `tests/test_nfsv3.py` parses with its own readers, not the client's, for that reason.
 
 `check.sh` is run in a fresh container each time and refuses to run twice in one: nothing of an
 earlier run may be read as this one's, and the script removes no directory.
@@ -113,7 +142,9 @@ carries it, the result files, and the splitting of the result the plan stores --
 app with its gate and route table faked, since there is no gate container in this lab. First as the
 plan is (the job ends `done` with 25 hits or with 3, and `plan.py` says which: the plan keeps what
 is at or above its lowest triage, yellow, so the six Green share lines are counted and not kept),
-then with the shares named on the plan, which gives the 25.
+then with the shares named on the plan, which gives the 25. Given the NFS server's address as a
+third argument, twice more over NFS with no login (`protocol: nfs`, AUTH_SYS asserting uid 1000):
+every export, then the exports named; the job ends `done` with the same 25 hits as over SMB.
 
 Seen on the real server (2026-12-12), and what it showed:
 * the listing case, twice, each time when the share list had been served by a burst of twelve

@@ -17,6 +17,13 @@ It writes one tab-separated file per run under -o (and one for errors, with -e);
 the runner's memory but that. A file it reads to look inside is held in the process's memory only:
 nothing is ever written into -b, and the whole workspace is shredded when the job ends.
 
+OVER NFS there is no login: `protocol: nfs` walks the host's exports with CORVUS's own NFSv3 client
+(turboharness/nfsv3.py), and the command line carries only what AUTH_SYS asserts: `nfs://host/?privport=1&
+uid=0&gid=0&gids=0` (`nfs_uid`, `nfs_gid`, `nfs_gids`, `nfs_privport`). It keeps the SMB plan's own
+class, auth_traverse: no login is issued, but the same files are exposed, so the scope must allow
+it outright and autonomy approves it no more readily than the SMB plan. It has run against
+nfs-ganesha only (lab/snaffle/ganesha.sh): never against a Windows or a Linux kernel NFS server.
+
 HYGIENE, in two parts, as the depot's file items are the secret side:
   * The hit's METADATA -- host, share, path, triage, rule, size, when it was last written -- is
     the plan's result and goes to the evidence log.
@@ -82,6 +89,15 @@ is the authority for what it does):
   * A Kerberos failure is said for what it is. A clock skew of more than five minutes is the
     KDC's own refusal (error 37): the run's error line says it is the clocks and not the secret,
     because the runner's clock is the host's clock.
+  * `protocol: nfs`: no login is named (`username`, `credential_id`, `ticket_id`, `domain` and
+    the Kerberos fields are all refused with it), the command line is
+    `nfs://<first host>/?privport=1&uid=0&gid=0[&gids=..]`, and the job checks the hosts exactly as
+    the SMB plan's does (auth_traverse, read: allowed outright, or not run). `shares` are then the
+    exports' paths (`/srv/Users`). A line's path is
+    `host:/export` + `\file`: the plan reads the export as the share and the rest as the path.
+  * What the client refuses, before anything is asked of a host: a login in an NFS URL; `--dc`
+    and `--hostnames` with one; more than sixteen gids; a uid, gid or gid that is not a number
+    from 0 to 4294967295.
 VERIFIED in the runner image against a Samba file server. First side by side with pySnaffler, the
 tool this plan ran before (it is no longer in the image): six lines, the same from both, the text
 around each match included; two lines were CORVUS's alone, both the rule set's doing -- it reads
@@ -133,6 +149,14 @@ from .logins import sam
 from ..policy.scope import ActionClass
 
 ACTION_CLASS = ActionClass.auth_traverse  # an authenticated read: nothing is changed, nothing is kept
+# NFS keeps the SMB plan's class. AUTH_SYS asserts a uid and authenticates nothing, which reads
+# like enumeration; but an anonymous read of an export exposes the same files as a logged-in read
+# over SMB, and the lower class would let autonomy approve it where it does not approve the SMB
+# plan. Same data, same gate.
+NFS_ACTION_CLASS = ActionClass.auth_traverse
+PROTOCOLS = ("smb", "nfs")
+MAX_GIDS = 16
+NFS_DEFAULTS = {"nfs_uid": 0, "nfs_gid": 0, "nfs_gids": [], "nfs_privport": True}
 
 TOOL = "shareclass.py"   # CORVUS's own share classifier: turboharness/shareclass.py, the name the depot records
 VENV_PY = "/opt/impacket/bin/python"       # stdlib and impacket, nothing else
@@ -154,6 +178,8 @@ _SAFE_ARG = re.compile(r"^[A-Za-z0-9_.,:/@=-]+$")  # structural args only, never
 _LOOT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _UNC = re.compile(r"^\\\\(?P<host>[^\\]+)\\(?P<share>[^\\]+)(?:\\(?P<path>.*))?$")
+# over NFS a line's path is the export's own path, and the file's under it as the other lines have it
+_NFS_PATH = re.compile(r"^(?P<host>[^:\\/]+):(?P<share>/[^\\]*)(?:\\(?P<path>.*))?$")
 _LINE = re.compile(r"^\d{4}-\d\d-\d\dT")
 
 
@@ -162,12 +188,13 @@ def _check_hosts(value: list[str]) -> list[str]:
 
 
 MAX_SHARES = 32
-_SHARE_NAME = re.compile(r"^[^\\/,]{1,80}$")   # a share name: anything but a separator of the command line's
+_SHARE_NAME = re.compile(r"^(?:[^\\/,]{1,80}|/[^\\,]{1,250})$")   # a share's name, or an NFS export's path
 
 
 def _check_shares(value: list[str] | None) -> list[str] | None:
     """Share names to walk instead of the host's own list. The command line joins them with
-    commas, so a comma cannot be in one; a backslash, a slash or a control character cannot either.
+    commas, so a comma cannot be in one; a backslash or a control character cannot either. Over
+    NFS an export is a path (/srv/Users), so a slash can be: the request refuses it for SMB.
     Lower-cased for the host and the share rules, as Windows treats them; written as given."""
     if value is None:
         return None
@@ -176,12 +203,53 @@ def _check_shares(value: list[str] | None) -> list[str] | None:
     out: list[str] = []
     for share in value:
         share = share.strip()
-        if not _SHARE_NAME.match(share) or _CONTROL.search(share) or share.startswith("-"):
-            raise ValueError("shares: a share name has no backslash, slash, comma or control character (up to 80 characters)")
+        if len(share) > 253 or not _SHARE_NAME.match(share) or _CONTROL.search(share) or share.startswith("-"):
+            raise ValueError("shares: a share name has no backslash, comma or control character (up to 80 characters)")
         if share.lower() in {name.lower() for name in out}:
             raise ValueError("each share once")
         out.append(share)
     return out
+
+
+def _check_user(cls, value: str | None) -> str | None:
+    return None if value is None else _check_username(cls, value)
+
+
+def _check_protocol(value: str) -> str:
+    value = value.strip().lower()
+    if value not in PROTOCOLS:
+        raise ValueError("protocol: smb or nfs")
+    return value
+
+
+def _check_number(value: int) -> int:
+    if not 0 <= value < 2 ** 32:
+        raise ValueError("uid, gid and gids are numbers from 0 to 4294967295")
+    return value
+
+
+def _check_gids(value) -> list[int]:
+    """Left out, None or a list: always a list on the model. AUTH_SYS carries sixteen gids at
+    most (RFC 5531's limit is what the server will read): a seventeenth is refused, not dropped."""
+    gids = [_check_number(int(gid)) for gid in (value or [])]
+    if len(gids) > MAX_GIDS:
+        raise ValueError("nfs_gids: at most 16 (all that AUTH_SYS carries)")
+    return gids
+
+
+def _check_nfs(spec) -> None:
+    """Called from each model's _coherent: what goes with NFS, and what must be left at its default
+    for SMB. NFS has no login here: AUTH_SYS asserts a uid and gids and proves nothing."""
+    fields = {"nfs_uid": spec.nfs_uid, "nfs_gid": spec.nfs_gid, "nfs_gids": list(spec.nfs_gids or []),
+              "nfs_privport": spec.nfs_privport}
+    if spec.protocol == "nfs":
+        if spec.shares and any(not share.startswith("/") for share in spec.shares):
+            raise ValueError("shares over NFS are the exports' paths (/srv/Users), as the host gives them")
+        return
+    if fields != NFS_DEFAULTS:
+        raise ValueError("nfs_uid, nfs_gid, nfs_gids and nfs_privport go with protocol nfs")
+    if spec.shares and any("/" in share for share in spec.shares):
+        raise ValueError("shares over SMB are names (Users, ADMIN$); a path is an NFS export's, and needs protocol nfs")
 
 
 # -- the request -------------------------------------------------------------------------------------------
@@ -211,7 +279,7 @@ class SnaffleSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hosts: list[str] = Field(min_length=1, max_length=MAX_HOSTS)
-    username: str
+    username: str | None = None   # SMB: the account; NFS: none (AUTH_SYS asserts a uid)
     credential_id: str | None = None   # a depot login: a password, an NT hash or an AES key
     ticket_id: str | None = None       # a depot Kerberos ticket, with domain_controller and hostnames
     domain: str | None = None      # omitted for a local account (an NTLM login only)
@@ -219,13 +287,21 @@ class SnaffleSpec(BaseModel):
     shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)   # left out: every share the host lists
     domain_controller: str | None = None      # the DC's address: a Kerberos login asks the KDC
     hostnames: dict[str, str] | None = None   # address -> the host's DNS name, for a Kerberos login
+    protocol: str = "smb"        # nfs: the exports are walked with CORVUS's own NFSv3 client, and no login
+    nfs_uid: int = 0             # what AUTH_SYS asserts over NFS (the usual case for an open export)
+    nfs_gid: int = 0
+    nfs_gids: list[int] | None = None      # left out: none; kept on the model as a list
+    nfs_privport: bool = True    # a source port under 1024, as many servers require
 
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
     _realm = field_validator("domain")(classmethod(_check_domain))
-    _user = field_validator("username")(classmethod(_check_username))
+    _user = field_validator("username")(classmethod(_check_user))
     _dc = field_validator("domain_controller")(classmethod(_check_dc_ip))
     _names = field_validator("hostnames")(_check_hostnames)
+    _protocol = field_validator("protocol")(_check_protocol)
+    _numbers = field_validator("nfs_uid", "nfs_gid")(_check_number)
+    _gids = field_validator("nfs_gids")(_check_gids)
 
     @field_validator("credential_id", "ticket_id")
     @classmethod
@@ -247,6 +323,15 @@ class SnaffleSpec(BaseModel):
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleSpec:
+        _check_nfs(self)
+        if self.protocol == "nfs":
+            if self.credential_id is not None or self.ticket_id is not None or self.domain is not None:
+                raise ValueError("NFS takes no login here: leave credential_id, ticket_id and domain out (AUTH_SYS asserts a uid)")
+            if self.domain_controller is not None or self.hostnames is not None:
+                raise ValueError("domain_controller and hostnames go with a Kerberos login over SMB")
+            return self
+        if self.username is None:
+            raise ValueError("username: the account the login is for, over SMB (protocol nfs takes none)")
         if (self.credential_id is None) == (self.ticket_id is None):
             raise ValueError("name exactly one login: credential_id (a password, NT hash or AES key) or ticket_id (a Kerberos ticket)")
         if len({host.lower() for host in self.hosts}) != len(self.hosts):
@@ -261,14 +346,16 @@ class SnaffleSpec(BaseModel):
         return self
 
     def action_class(self) -> ActionClass:
-        return ACTION_CLASS
+        return NFS_ACTION_CLASS if self.protocol == "nfs" else ACTION_CLASS
 
     def to_request(self, **secret) -> SnaffleRequest:
         if self.ticket_id is not None:
             secret = {"use_ccache": True, **secret}  # the engine revealed ccache_b64
         return SnaffleRequest(
             hosts=self.hosts, username=self.username, domain=self.domain, min_triage=self.min_triage,
-            shares=self.shares, domain_controller=self.domain_controller, hostnames=self.hostnames, **secret,
+            shares=self.shares, domain_controller=self.domain_controller, hostnames=self.hostnames,
+            protocol=self.protocol, nfs_uid=self.nfs_uid, nfs_gid=self.nfs_gid, nfs_gids=self.nfs_gids or [],
+            nfs_privport=self.nfs_privport, **secret,
         )
 
 
@@ -284,14 +371,19 @@ class SnaffleRequest(TicketLogin, BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hosts: list[str] = Field(min_length=1, max_length=MAX_HOSTS)
-    username: str
+    username: str | None = None   # SMB: the account; NFS: none (AUTH_SYS asserts a uid)
     domain: str | None = None
     min_triage: str = "yellow"
     shares: list[str] | None = Field(default=None, max_length=MAX_SHARES)
     domain_controller: str | None = None
     hostnames: dict[str, str] | None = None
+    protocol: str = "smb"
+    nfs_uid: int = 0
+    nfs_gid: int = 0
+    nfs_gids: list[int] | None = None      # left out: none; kept on the model as a list
+    nfs_privport: bool = True
     max_hits: int = Field(default=MAX_HITS, ge=1, le=1000)
-    # exactly one login (ccache_b64 comes with TicketLogin)
+    # exactly one login over SMB, none over NFS (ccache_b64 comes with TicketLogin)
     password: str | None = None
     nt_hash: str | None = None
     aes_key: str | None = None
@@ -300,17 +392,31 @@ class SnaffleRequest(TicketLogin, BaseModel):
     _hosts = field_validator("hosts")(_check_hosts)
     _shares = field_validator("shares")(_check_shares)
     _realm = field_validator("domain")(classmethod(_check_domain))
-    _user = field_validator("username")(classmethod(_check_username))
+    _user = field_validator("username")(classmethod(_check_user))
     _dc = field_validator("domain_controller")(classmethod(_check_dc_ip))
     _names = field_validator("hostnames")(_check_hostnames)
     _pw = field_validator("password")(classmethod(_check_password))
     _nt = field_validator("nt_hash")(classmethod(_check_hash))
     _aes = field_validator("aes_key")(classmethod(_check_aes))
     _triage = field_validator("min_triage")(SnaffleSpec._triage.__func__)
+    _protocol = field_validator("protocol")(_check_protocol)
+    _numbers = field_validator("nfs_uid", "nfs_gid")(_check_number)
+    _gids = field_validator("nfs_gids")(_check_gids)
 
     @model_validator(mode="after")
     def _coherent(self) -> SnaffleRequest:
+        _check_nfs(self)
         kinds = [self.password is not None, self.nt_hash is not None, self.aes_key is not None, self.use_ccache]
+        if self.protocol == "nfs":
+            if sum(kinds) or self.domain is not None or self.ccache_b64 is not None:
+                raise ValueError("NFS takes no login here: password, nt_hash, aes_key, ccache_b64 and domain are all left out")
+            if self.domain_controller is not None or self.hostnames is not None:
+                raise ValueError("domain_controller and hostnames go with a Kerberos login over SMB")
+            if len({host.lower() for host in self.hosts}) != len(self.hosts):
+                raise ValueError("each host once")
+            return self
+        if self.username is None:
+            raise ValueError("username: the account the login is for, over SMB (protocol nfs takes none)")
         if sum(kinds) != 1:
             raise ValueError("give exactly one of: password, nt_hash, aes_key or a ticket (use_ccache with ccache_b64)")
         if len({host.lower() for host in self.hosts}) != len(self.hosts):
@@ -332,7 +438,7 @@ class SnaffleRequest(TicketLogin, BaseModel):
         return self
 
     def action_class(self) -> ActionClass:
-        return ACTION_CLASS
+        return NFS_ACTION_CLASS if self.protocol == "nfs" else ACTION_CLASS
 
     def kerberos(self) -> bool:
         return self.use_ccache or self.aes_key is not None
@@ -341,6 +447,13 @@ class SnaffleRequest(TicketLogin, BaseModel):
         """The connection string. The domain and the user are one field (`DOMAIN\\user`); the
         secret is percent-encoded whole, so every character a password may hold survives the
         classifier's unquote. A ticket rides no URL: the scheme says where it is (KRB5CCNAME)."""
+        if self.protocol == "nfs":
+            # no login rides it: the settings do (pySnaffler's form for its -n). There is nothing
+            # to mask, and a URL with no password in it is what the operator should see.
+            asked = f"privport={int(self.nfs_privport)}&uid={self.nfs_uid}&gid={self.nfs_gid}"
+            if self.nfs_gids:
+                asked += "&gids=" + ",".join(str(gid) for gid in self.nfs_gids)
+            return f"nfs://{self.hosts[0]}/?{asked}"
         account = f"{self.domain}\\{sam(self.username)}" if self.domain else self.username
         if self.password is not None:
             secret = STARS if mask else quote(self.password, safe="")
@@ -419,7 +532,7 @@ def parse_line(line: str) -> dict | None:
         return None
     triage = parts[2].strip().capitalize()
     unc = parts[8]
-    found = _UNC.match(unc)
+    found = _UNC.match(unc) or _NFS_PATH.match(unc)      # \\\\host\\share\\path, or host:/export\\path
     if triage not in ("Black", "Red", "Yellow", "Green", "Gray") or found is None:
         return None
     context = "\t".join(parts[9:])

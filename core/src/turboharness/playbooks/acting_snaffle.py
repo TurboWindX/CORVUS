@@ -85,9 +85,14 @@ acting.register(Acting(
 def create_snaffle(
     engine,
     hosts: list[str],
-    username: str,
+    username: str | None = None,
     credential_id: str | None = None,
     *,
+    protocol: str = "smb",
+    nfs_uid: int = 0,
+    nfs_gid: int = 0,
+    nfs_gids: list[int] | None = None,
+    nfs_privport: bool = True,
     ticket_id: str | None = None,
     domain: str | None = None,
     min_triage: str = "yellow",
@@ -101,8 +106,11 @@ def create_snaffle(
     an AES key) or `ticket_id` (a Kerberos ticket) -- revealed at run time and never written to the
     plan or the log. An AES key or a ticket is a Kerberos login, and needs `domain_controller` (the
     DC's address, which the job asks as the KDC) and `hostnames` (each host's DNS name). With
-    `shares`, only those are walked. An authenticated read: scope, the autonomy ceiling and
-    operator approval gate it."""
+    `protocol: nfs`, there is no login at all: the exports are walked with CORVUS's own NFSv3
+    client, AUTH_SYS asserts the uid and gids given (`nfs_uid`, `nfs_gid`, `nfs_gids`, 0 and 0 by
+    default) and authenticates nothing; the plan keeps the SMB plan's class (auth_traverse), since
+    the same files are exposed. With `shares`, only those are walked (over NFS, the exports' paths).
+    Scope, the autonomy ceiling and operator approval gate it."""
     from .engine import PlaybookError  # local import avoids an import cycle at module load
 
     if "snaffle" not in engine.playbooks:
@@ -111,6 +119,7 @@ def create_snaffle(
         spec = snaffle.SnaffleSpec(
             hosts=hosts, username=username, credential_id=credential_id, ticket_id=ticket_id, domain=domain,
             min_triage=min_triage, shares=shares, domain_controller=domain_controller, hostnames=hostnames,
+            protocol=protocol, nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
         )
     except ValueError as exc:
         raise PlaybookError(str(exc).replace("Value error, ", "")) from exc
@@ -165,6 +174,10 @@ def create_snaffle(
             "kerberos": bool(ticket_id or (engine.depot and credential_id in engine.depot.items
                                            and engine.depot.items[credential_id].kind.value == "key")),
             "domain_controller": spec.domain_controller, "hostnames": spec.hostnames or {},
+            "protocol": spec.protocol,
+            # what AUTH_SYS asserts over NFS: no secret, so it is on record like the command is
+            "nfs": ({"uid": spec.nfs_uid, "gid": spec.nfs_gid, "gids": spec.nfs_gids,
+                     "privport": spec.nfs_privport} if spec.protocol == "nfs" else None),
             "scope": [part.model_dump(mode="json") for part in partitions],
         },
         operator=requested_by,

@@ -1,16 +1,21 @@
-"""The snaffle plan's own path, end to end, on the lab's share server: the runner's job (its gate
+"""The snaffle plan's own path, end to end, on the lab's share servers: the runner's job (its gate
 and its route table faked, since there is no gate container here), the real classifier as the image
 carries it, the real result files, and the splitting of the result the plan stores.
 
-    python /repo/lab/snaffle/plan.py <samba ip> [password]
+    python /repo/lab/snaffle/plan.py <samba ip> [password] [nfs ip]
 
-Twice, on the one server:
-  * the plan as it is. The host's own share list, when the server answers it (eight lines, all of
-    golden.tsv); when the server refuses to list (a coin flip per start of its RPC worker under
-    Docker Desktop, samba.sh says) the classifier asks for the well-known names instead, SYSVOL and
-    ADMIN$ answer, and the job ends `done` with the three lines that lie under them. Whichever the
-    server did, it must come out exactly right, and this says which one it saw.
-  * the plan with every share the server has named on it: the eight lines, either way.
+Over SMB, twice on the one server:
+  * the plan as it is. The host's own share list, when the server answers it (25 hits: the golden
+    file's 31 lines less the six Green share lines the plan does not keep at yellow); when the
+    server refuses to list (a coin flip per start of its RPC worker under Docker Desktop, samba.sh
+    says) the classifier asks for the well-known names instead, SYSVOL and ADMIN$ answer, and the
+    job ends `done` with three hits. Whichever the server did, it must come out exactly right, and
+    this says which one it saw.
+  * the plan with every share the server has named on it: the 25, either way.
+
+Over NFS (a third argument: the lab's NFS server, lab/snaffle/ganesha.sh), once more, with no
+login at all: the plan is `protocol: nfs`, what AUTH_SYS asserts is on its command line, and the
+job ends `done` with the same 25 hits from the same tree, with the paths written the NFS way.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from turboharness.settings import Settings
 from turboharness.tools import snaffle
 
 SHARES = "scripts,Users,SYSVOL,public,ADMIN$,print$,SCCMContentLib$"
+NFS_SHARES = ",".join("/srv/byname/" + name for name in SHARES.split(","))   # the lab server's export paths
 
 
 def engagement(work: Path, prefix: str) -> Settings:
@@ -51,10 +57,8 @@ async def routes(network: str, interface: str) -> list:
     return [{"dst": network, "dev": interface}]
 
 
-def run(settings: Settings, network: str, interface: str, host: str, password: str,
-        shares: list[str] | None = None) -> dict:
+def run(settings: Settings, network: str, interface: str, body: dict) -> dict:
     app = create_runner_app(settings, gate=lambda: gate(interface, network), routes=lambda: routes(network, interface))
-    body = snaffle.SnaffleRequest(hosts=[host], username="jdoe", password=password, shares=shares).model_dump(mode="json")
     with TestClient(app) as client:
         created = client.post("/snaffle", json=body)
         assert created.status_code == 200, created.text
@@ -79,18 +83,25 @@ def said(state: dict, title: str) -> list:
     return sorted((h["triage"], h["rule"], h["path"]) for h in found.get("hits") or [])
 
 
+def comparable(found: list) -> list:
+    """(triage, rule, path) of every hit, the pointer's name left off the path where there is one."""
+    return sorted((triage, rule, path.split("#_as_#")[0]) for triage, rule, path in found)
+
+
 def main() -> int:
     host = sys.argv[1]
-    password = sys.argv[2] if len(sys.argv) > 2 else "P@ss-w0rd-7"
+    password = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "P@ss-w0rd-7"
+    nfs_host = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else ""
     interface = "eth0"
     prefix = host.rsplit(".", 1)[0]                     # 172.30.0: the lab network is its /24
     network = prefix + ".0/24"
     work = Path(tempfile.mkdtemp(prefix="snaffle-lab-"))
     try:
         settings = engagement(work, prefix)
+        smb = {"hosts": [host], "username": "jdoe", "password": password}
         # the plan as it is: the host's own share list, or the well-known names if it refuses
-        first = run(settings, network, interface, host, password)
-        found = said(first, "== the plan as it is")
+        first = run(settings, network, interface, smb)
+        found = said(first, "== the plan as it is, over SMB")
         # the plan keeps what is at or above its lowest triage (yellow), so the Green line every
         # share gets is counted and not kept: 25 of the golden file's 31 lines when the host lists
         # its shares, and three of its five under SYSVOL and ADMIN$ when it refuses to
@@ -100,12 +111,33 @@ def main() -> int:
         refused = set(found) == reached and first["status"] == "done"
         print("   so the host %s" % ("LISTED its shares" if listed else
                                      "REFUSED to list its shares, and the well-known names were asked for" if refused else
-                                     "did neither: neither the 25 lines nor the three"))
+                                     "did neither: neither the 25 hits nor the three"))
         # the plan with every share the server has named on it: the golden file's 25, either way
-        second = run(settings, network, interface, host, password, shares=SHARES.split(","))
-        same = said(second, "== the plan with the shares named on it")
-        return 0 if (listed or refused) and second["status"] == "done" and len(same) == 25 and "Password=Sql-Pass-9" in str(
-            (second.get("snaffle") or {}).get("records")) else 1
+        second = run(settings, network, interface, {**smb, "shares": SHARES.split(",")})
+        # the content library's lines carry, after #_as_#, the pointer's name with the host and the
+        # share in it, and each protocol writes those its own way: the stored file's path is compared
+        same = comparable(said(second, "== the plan with the shares named on it"))
+        good = (listed or refused) and second["status"] == "done" and len(same) == 25 and "Password=Sql-Pass-9" in str(
+            (second.get("snaffle") or {}).get("records"))
+        if nfs_host:
+            # over NFS, with no login: every export the server gives, then with them named
+            third = run(settings, network, interface, {"hosts": [nfs_host], "protocol": "nfs", "nfs_uid": 1000})
+            over = comparable(said(third, "== the plan over NFS, with no login (AUTH_SYS asserting uid 1000)"))
+            print("   the command the plan ran:", third["argv"][:140])
+            good = good and third["status"] == "done" and over == same \
+                and "nfs://%s/?privport=1&uid=1000&gid=0" % nfs_host in third["argv"]
+            if over != same:
+                print("   over NFS but not over SMB:", sorted(set(over) - set(same))[:4])
+                print("   over SMB but not over NFS:", sorted(set(same) - set(over))[:4])
+            if "nfs://%s/?privport=1&uid=1000&gid=0" % nfs_host not in third["argv"]:
+                print("   the command is not the one expected:", third["argv"][:200])
+            fourth = run(settings, network, interface, {"hosts": [nfs_host], "protocol": "nfs", "shares": NFS_SHARES.split(",")})
+            named = comparable(said(fourth, "== the plan over NFS, with the exports named on it"))
+            good = good and fourth["status"] == "done" and named == same
+            if named != same:
+                print("   with the exports named, but not over SMB:", sorted(set(named) - set(same))[:4])
+                print("   over SMB with the shares named, but not over NFS:", sorted(set(same) - set(named))[:4])
+        return 0 if good else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

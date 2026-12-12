@@ -2772,7 +2772,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     @app.post("/snaffle")
     async def create_snaffle(request: snaffle.SnaffleRequest) -> dict:
         # An authenticated read (auth_traverse): the scope policy must allow it outright.
-        egress = await _gate(_snaffle_targets(request), snaffle.ACTION_CLASS, read=True)
+        # SMB and NFS alike are auth_traverse (the same files are exposed), read: allowed outright
+        egress = await _gate(_snaffle_targets(request), request.action_class(), read=True)
         return _start("snaffle", snaffle.render_command(request),
                       lambda job, wd: run_snaffle(job, wd, request, egress),
                       initial={"hosts": request.hosts, "hits": [], "counts": {}, "total": 0, "eligible": 0,

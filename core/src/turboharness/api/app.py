@@ -590,7 +590,7 @@ class ReadFilesBody(BaseModel):
 
 class SnaffleBody(BaseModel):
     hosts: list[str]              # the hosts whose shares are classified (addresses): the policy targets
-    username: str
+    username: str | None = None   # SMB: the account; NFS: none (AUTH_SYS asserts a uid)
     credential_id: str | None = None  # a depot login that can read the shares: a password, an NT hash or an AES key
     ticket_id: str | None = None      # or a depot Kerberos ticket, with domain_controller and hostnames
     domain: str | None = None
@@ -598,6 +598,11 @@ class SnaffleBody(BaseModel):
     shares: list[str] | None = None  # left out: every share the hosts list; given: only these, by name
     domain_controller: str | None = None  # the DC's address: an AES key or a ticket logs in with Kerberos
     hostnames: dict[str, str] | None = None  # address -> the host's DNS name, for a Kerberos login
+    protocol: str = "smb"       # nfs: the exports are walked with CORVUS's own NFSv3 client, and no login
+    nfs_uid: int = 0            # what AUTH_SYS asserts over NFS
+    nfs_gid: int = 0
+    nfs_gids: list[int] | None = None
+    nfs_privport: bool = True   # a source port under 1024, as many servers require
 
 
 class ResolveBody(BaseModel):
@@ -1668,7 +1673,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 harness.playbooks, body.hosts, body.username, body.credential_id,
                 domain=body.domain, min_triage=body.min_triage, shares=body.shares,
                 ticket_id=body.ticket_id, domain_controller=body.domain_controller, hostnames=body.hostnames,
-                requested_by=who,
+                protocol=body.protocol, nfs_uid=body.nfs_uid, nfs_gid=body.nfs_gid, nfs_gids=body.nfs_gids,
+                nfs_privport=body.nfs_privport, requested_by=who,
             )
         except (PlaybookError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc

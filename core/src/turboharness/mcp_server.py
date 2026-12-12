@@ -1067,10 +1067,12 @@ def build_mcp(
         return _plan_view(plan, gui_url)
 
     @tool
-    async def snaffle(hosts: list[str], username: str, credential_id: str | None = None,
+    async def snaffle(hosts: list[str], username: str | None = None,
+                      credential_id: str | None = None,
                       ticket_id: str | None = None, domain: str | None = None, min_triage: str = "yellow",
                       shares: list[str] | None = None, domain_controller: str | None = None,
-                      hostnames: dict[str, str] | None = None) -> dict:
+                      hostnames: dict[str, str] | None = None, protocol: str = "smb", nfs_uid: int = 0,
+                      nfs_gid: int = 0, nfs_gids: list[int] | None = None, nfs_privport: bool = True) -> dict:
         """Run Snaffler's classifiers over every readable share of one or more hosts and triage
         the hits Black, Red, Yellow, Green (MITRE T1135, T1552). Reads only. hosts: up to 16
         target IPs (the policy targets). credential_id: a depot login (password, NT hash or AES
@@ -1079,13 +1081,17 @@ def build_mcp(
         only these, by name. The plan carries each hit's metadata with its loot_id; the text
         around a match is a file item in the depot. Nothing runs until the operator approves (or
         a mandate covers it). The when and the what-next: playbook('snaffle')."""
-        if (credential_id is None) == (ticket_id is None):
+        if protocol == "nfs" and (credential_id or ticket_id or username or domain):
+            return {"error": "protocol nfs takes no login: leave credential_id, ticket_id, username and domain out"}
+        if protocol != "nfs" and (credential_id is None) == (ticket_id is None):
             return {"error": "name exactly one login: credential_id (a depot password, NT hash or AES key) "
                              "or ticket_id (a depot Kerberos ticket)"}
         try:
             plan = create_snaffle(harness.playbooks, hosts, username, credential_id, domain=domain,
                                   min_triage=min_triage, shares=shares, ticket_id=ticket_id,
-                                  domain_controller=domain_controller, hostnames=hostnames, requested_by="brain")
+                                  domain_controller=domain_controller, hostnames=hostnames, protocol=protocol,
+                                  nfs_uid=nfs_uid, nfs_gid=nfs_gid, nfs_gids=nfs_gids, nfs_privport=nfs_privport,
+                                  requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)

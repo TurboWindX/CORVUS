@@ -90,9 +90,21 @@ THE COMMAND LINE, as tools/snaffle.py passes it:
   --hostnames A=N,B=N        each host's DNS name, for a Kerberos login
 The login is NTLM (smb2+ntlm-password://DOMAIN\\user:password@host or
 smb2+ntlm-nt://DOMAIN\\user:<NT hash>@host, the secret percent-encoded; without a domain the
-account is a local one) or Kerberos (KERBEROS, below). A directory that is a reparse point is not
-entered and a walk stops at forty levels, so a link loop cannot run it forever. A failure on one
-host, share, directory or file is one error line; the rest goes on.
+account is a local one) or Kerberos (KERBEROS, below), or none: NFS (below). A directory that is a
+reparse point is not entered and a walk stops at forty levels, so a link loop cannot run it
+forever. A failure on one host, share, directory or file is one error line; the rest goes on.
+
+NFS. nfs://host/?privport=1&uid=0&gid=0&gids=0 walks the host's NFS exports instead, with CORVUS's
+own NFSv3 client (nfsv3.py, beside this file: written from RFC 5531, 1833 and 1813, and nothing
+else). NFS has no login here: AUTH_SYS asserts the uid, the gid and up to sixteen more gids the
+URL names, and proves nothing; the source port is under 1024 by default, as many servers require.
+The exports are the shares (--shares takes their paths), the share rules see each export's last
+component (/srv/Users is Users to them), and a line's path is written the NFS way:
+host:/export\file (the file's path under the export, with the separators the other lines use).
+WHAT IT DOES NOT DO: version 4, RPCSEC_GSS, UDP, and anything a walk does not need (WRITE,
+SETATTR, CREATE, REMOVE: the client cannot send them). Over NFS a file is opened for reading by
+reading one byte of it (not by ACCESS: the lab's server answered ACCESS with the LOOKUP bit alone
+for files it then let be read).
 
 KERBEROS. As the Windows user it runs under, Snaffler needs no choice to make; here the login
 is chosen by what the plan holds, and this is the convention of the tools around this one
@@ -141,9 +153,13 @@ and then #_as_# and the pointer's. Nothing else under the library is walked. A p
 the server has pruned is passed over in silence, as Snaffler passes it. As in Snaffler's code, a
 pointer whose name ends in lower-case .ini is skipped.
 
-WHERE IT HAS RUN. Against Samba lab servers only (lab/snaffle), never against a Windows file
-server. What the real server showed, 2026-12-12, each wrong until then and each held down by a
-test now: a share name came back with its terminator and was asked for that way ("not found");
+WHERE IT HAS RUN. Against Samba lab servers (lab/snaffle/samba.sh) and one user-space NFS server
+(nfs-ganesha 4.3, lab/snaffle/ganesha.sh) only, never against a Windows file server, a Windows or
+a Linux kernel NFS server, or a real domain. The NFS client was wrong five ways until that server
+answered it (nfsv3.py says which), and each is held down by a test now; the lab's tree gives the
+golden file over both protocols (lab/snaffle/check.sh). Over SMB, what the real server showed,
+2026-12-12, each wrong until then and each held down by a test now: a share name came back with
+its terminator and was asked for that way ("not found");
 the error class SMBConnection raises has no method of the name the status was read through (a
 share that was not there read as "there, and cannot be listed"); a file was opened with the
 share's name where impacket wants the share's tree id (three lines were lost); and a mark left in
@@ -577,9 +593,33 @@ class _TooLarge(Exception):
     pass
 
 
+def make_host(host: str, login: dict, name: str = ""):
+    """The session a host is walked through: impacket's SMB, or CORVUS's own NFSv3 client
+    (nfsv3.py, beside this file; found by path because this module also runs as a script)."""
+    if login.get("nfs"):
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+        from turboharness.nfsv3 import Host
+        return Host(host, login["nfs"], Entry)
+    return ImpacketHost(host, login, name)
+
+
+def not_there(exc: Exception) -> bool:
+    """Whether a host answered that a thing is not there: SMB's two statuses for it, or NFS's
+    NFS3ERR_NOENT (seen as an error line from the lab's NFS server on a pointer to a pruned file)."""
+    if status_of(exc) in NO_SUCH_SHARE:
+        return True
+    return getattr(exc, "where", None) == "NFS" and str(getattr(exc, "said", "")).startswith("status 2 (")
+
+
+def root_of(session, host: str, share: str) -> str:
+    """How a share is written on a line: \\\\host\\share over SMB, host:/export over NFS."""
+    return session.root(share) if hasattr(session, "root") else "\\\\" + host + chr(92) + share
+
+
 class ImpacketHost:
     """One SMB session to one host: list shares, list a directory, read a file. impacket is
     imported here and only here."""
+    protocol = "smb"           # what decides whether the well-known names mean anything on this host
 
     def __init__(self, host: str, login: dict, name: str = "") -> None:
         """`host` is the address; `name` the host's DNS name, which a Kerberos login needs and NTLM
@@ -626,6 +666,9 @@ class ImpacketHost:
                 remark = ""
             found.append((str(share["shi1_netname"]), remark))
         return found
+
+    def root(self, share: str) -> str:
+        return "\\\\" + self.host + chr(92) + share
 
     def can_read(self, share: str, path: str) -> None:
         """Open a file for reading and close it again; raises when it cannot be opened. Snaffler
@@ -741,11 +784,19 @@ def classify_host(session, host: str, rules: RuleSet, opt: Options, out: queue.Q
             found = session.list_shares()
         except Exception as exc:  # noqa: BLE001 -- a host that will not say is said of, not fatal
             out.put(("error", error_line(host, "could not list the shares: " + reason(exc))))
-            found = well_known(session, host, out) if opt.known_shares else []
+            # SYSVOL, ADMIN$ and the drive shares are Windows': asked for over SMB only (over NFS
+            # a host that will not say what it exports has nothing else to be asked)
+            found = well_known(session, host, out) if opt.known_shares and getattr(session, "protocol", "smb") == "smb" else []
     for share, comment in _listed(found):
-        scan, share_rules = rules.decide_share(share)
+        scan, share_rules = rules.decide_share(leaf(share))
         if scan:
             walk(session, host, share, "", rules, opt, out, gate, stats, 0, share_rules, comment)
+
+
+def leaf(share: str) -> str:
+    """The name the share rules see: a share's own name over SMB (Users, ADMIN$), and over NFS the
+    last component of the export's path (/srv/Users -> Users), which is the name its directory has."""
+    return share.rsplit("/", 1)[-1]
 
 
 def _ask(session, share: str) -> bool | str:
@@ -785,9 +836,9 @@ def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options
     lines come first, as Snaffler writes them: one for each share rule that matched, and one Green
     line for the share itself with its comment, for every share this login can list."""
     if depth > MAX_DEPTH:
-        out.put(("error", error_line(host, "stopped at %d levels deep: \\\\%s\\%s\\%s" % (MAX_DEPTH, host, share, path))))
+        out.put(("error", error_line(host, "stopped at %d levels deep: %s\\%s" % (MAX_DEPTH, root_of(session, host, share), path))))
         return
-    unc_dir = "\\\\" + host + "\\" + share + ("\\" + path if path else "")
+    unc_dir = root_of(session, host, share) + ("\\" + path if path else "")
     try:
         entries = session.list_dir(share, path)
     except Exception as exc:  # noqa: BLE001 -- an unreadable directory is reported and stepped over
@@ -797,7 +848,7 @@ def walk(session, host: str, share: str, path: str, rules: RuleSet, opt: Options
         for rule in share_rules:
             out.put(("hit", line(utcnow(), "Share", rule, unc_dir)))
         out.put(("hit", line(utcnow(), "Share", READABLE, unc_dir, context=comment)))
-        if share in SCCM:       # the content library is walked by its pointers, not by its files
+        if leaf(share) in SCCM:       # the content library is walked by its pointers, not its files
             sccm(session, host, share, "", "", rules, opt, out, gate, stats, depth + 1)
             return
     for entry in entries:
@@ -828,11 +879,11 @@ def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSe
     `library` is the library's own path under the share ("" when the share is the library) and
     `under` the directory being walked, below DataLib ("" at the top of it)."""
     if depth > MAX_DEPTH:
-        out.put(("error", error_line(host, "stopped at %d levels deep: \\\\%s\\%s\\%s\\DataLib\\%s" % (MAX_DEPTH, host, share, library, under))))
+        out.put(("error", error_line(host, "stopped at %d levels deep: %s\\DataLib\\%s" % (MAX_DEPTH, root_of(session, host, share) + ("\\" + library if library else ""), under))))
         return
     root = library + "\\DataLib" if library else "DataLib"
     where = root + "\\" + under if under else root
-    unc_dir = "\\\\" + host + "\\" + share + "\\" + where
+    unc_dir = root_of(session, host, share) + "\\" + where
     try:
         entries = session.list_dir(share, where)
     except Exception as exc:  # noqa: BLE001 -- an unreadable directory is reported and stepped over
@@ -865,10 +916,10 @@ def sccm(session, host: str, share: str, library: str, under: str, rules: RuleSe
         try:
             stored = session.entry(share, rel)
         except Exception as exc:  # noqa: BLE001 -- a pointer to a file the server has pruned is
-            if status_of(exc) in NO_SUCH_SHARE:      # the usual thing in an old content library
+            if not_there(exc):       # the usual thing in an old content library, over either protocol
                 continue
             out.put(("error", error_line(host, "could not find %s: %s" % (
-                "\\\\" + host + "\\" + share + "\\" + rel, reason(exc)))))
+                root_of(session, host, share) + "\\" + rel, reason(exc)))))
             continue
         if stored is None or stored.is_dir:
             continue
@@ -891,7 +942,7 @@ def scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: Rul
       * the certificate rule reports every file of those extensions, with what the file is;
       * a file that cannot be opened is reported nowhere as a hit (Snaffler's doing): with -e it
         is one error line."""
-    unc = "\\\\" + host + "\\" + share + "\\" + rel
+    unc = root_of(session, host, share) + "\\" + rel
     name, path, shown = entry.name, unc, unc
     if alt:
         name, path, shown = alt.rsplit("\\", 1)[-1], alt, unc + "#_as_#" + alt
@@ -984,6 +1035,8 @@ def parse_url(url: str) -> dict:
       smb2+kerberos+ccache://DOMAIN\\user@host      (the ticket: the file KRB5CCNAME names)
     The secret is percent-encoded. A Kerberos login names the account's domain: it is the realm."""
     scheme, _, rest = url.partition("://")
+    if scheme == "nfs":
+        return parse_nfs_url(url)
     kind = ""
     if not SCHEMA.match(scheme):
         found = KERBEROS_SCHEMA.match(scheme)
@@ -1007,7 +1060,46 @@ def parse_url(url: str) -> dict:
     if kind in KEY_LENGTH and not re.fullmatch(r"[0-9a-fA-F]{%d}" % KEY_LENGTH[kind], secret):
         raise ValueError("an %s key is %d hex characters" % (kind.upper(), KEY_LENGTH[kind]))
     return {"user": user, "secret": secret, "domain": domain, "host": host,
-            "by_hash": scheme.endswith("-nt"), "kerberos": kind or None, "dc": None}
+            "by_hash": scheme.endswith("-nt"), "kerberos": kind or None, "dc": None, "nfs": None}
+
+
+NFS_KEYS = ("privport", "uid", "gid", "gids")
+YES, NO = ("1", "true", "yes", "on"), ("0", "false", "no", "off")
+
+
+def parse_nfs_url(url: str) -> dict:
+    """nfs://host/?privport=1&uid=0&gid=0&gids=1,2 -- the form pySnaffler took for its -n. NFS
+    has no login here: AUTH_SYS asserts a uid and gids, and the source port is a privileged one
+    by default, as many servers require. No path: the exports are asked of the server."""
+    _, _, rest = url.partition("://")
+    where, _, query = rest.partition("?")
+    host = where.strip().rstrip("/")
+    if "@" in host:
+        raise ValueError("an NFS URL carries no login (nfs://host/?...): AUTH_SYS asserts a uid, it proves nothing")
+    if not host or "/" in host or chr(92) in host:
+        raise ValueError("an NFS URL is nfs://host/?privport=1&uid=0&gid=0&gids=0: the host, and no path")
+    settings = {"uid": 0, "gid": 0, "gids": [], "privport": True}
+    for word in [part for part in query.split("&") if part.strip()]:
+        key, _, value = word.partition("=")
+        key, value = key.strip().lower(), value.strip()
+        if key not in NFS_KEYS:
+            raise ValueError("an NFS URL takes privport, uid, gid and gids, and %r is none of them" % key)
+        if key == "privport":
+            if value.lower() not in YES + NO:
+                raise ValueError("privport is 1 or 0")
+            settings["privport"] = value.lower() in YES
+        elif key == "gids":
+            settings["gids"] = [_gid_number(part) for part in value.split(",") if part.strip()][:16]
+        else:
+            settings[key] = _gid_number(value)
+    return {"user": "", "secret": "", "domain": "", "host": host, "by_hash": False, "kerberos": None,
+            "dc": None, "nfs": settings}
+
+
+def _gid_number(text: str) -> int:
+    if not text.isdigit() or not 0 <= int(text) < 2 ** 32:
+        raise ValueError("uid, gid and gids are numbers from 0 to 4294967295, and %r is not one" % text)
+    return int(text)
 
 
 def host_names(text: str) -> dict[str, str]:
@@ -1033,6 +1125,10 @@ def kerberos_needs(login: dict, hosts: list[str], dc: str | None, names: dict[st
     """What the run still needs before anything is asked of any host, or None. A Kerberos login
     asks the KDC by address (this runner resolves no name) and names each host by the DNS name
     its service ticket is issued for (cifs/<name>): an address is no name to a KDC."""
+    if login.get("nfs"):
+        if dc is not None or names:
+            return "--dc and --hostnames go with a Kerberos login only: an NFS URL has no login"
+        return None
     if not login.get("kerberos"):
         if dc is not None or names:
             return "--dc and --hostnames go with a Kerberos login only"
@@ -1187,12 +1283,14 @@ def main(argv: list[str] | None = None) -> int:
 
     def one(name: str) -> None:
         mine = Stats()
-        session = ImpacketHost(name, login, names.get(name, ""))
+        session = make_host(name, login, names.get(name, ""))
         try:
             try:
                 session.connect()
             except Exception as exc:  # noqa: BLE001 -- a refused login is an error line, not a crash
-                found.put(("error", error_line(name, "could not log in: " + explain(exc, login, session.name))))
+                said = str(exc) if login.get("nfs") else explain(exc, login, session.name)
+                found.put(("error", error_line(name, ("could not reach the NFS server: " if login.get("nfs")
+                                                       else "could not log in: ") + said)))
                 return
             classify_host(session, name, rules, opt, found, gate, mine)
         except Exception as exc:  # noqa: BLE001 -- what broke on one host is said; the rest go on

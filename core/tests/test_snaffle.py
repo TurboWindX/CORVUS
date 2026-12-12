@@ -737,3 +737,144 @@ def test_the_assistant_names_a_login_or_a_ticket(settings, runner):
         lacking = call(c, session, "snaffle", {"hosts": HOSTS, "username": "jdoe", "domain": "corp.example",
                                                "ticket_id": ticket})
         assert "domain_controller" in lacking["error"] and lacking.get("plan_id") is None
+
+
+# -- NFS: a plan with no login, what AUTH_SYS asserts on its command line ----------------------------------------
+
+NFS = {"hosts": list(HOSTS), "protocol": "nfs"}
+
+
+def _nfs(**more) -> snaffle.SnaffleRequest:
+    return snaffle.SnaffleRequest(**{**NFS, **more})
+
+
+def test_nfs_is_a_plan_without_a_login_and_its_command_line_says_what_auth_sys_asserts():
+    asked = _nfs()
+    assert asked.url() == "nfs://10.213.77.10/?privport=1&uid=0&gid=0" and asked.url(mask=True) == asked.url()
+    assert asked.action_class() is ActionClass.auth_traverse and asked.kerberos() is False
+    assert asked.login_secrets() == set() and asked.username is None
+    asked = _nfs(nfs_uid=1000, nfs_gid=1001, nfs_gids=[7, 8], nfs_privport=False, shares=["/srv/Users"])
+    assert asked.url() == "nfs://10.213.77.10/?privport=0&uid=1000&gid=1001&gids=7,8"
+    argv = snaffle.build_argv(asked, out_dir="/ws/out", base="/ws/dl")
+    assert argv[argv.index("--shares") + 1] == "/srv/Users"
+    assert "--dc" not in argv and "--hostnames" not in argv and argv[-len(HOSTS) - 1:-len(HOSTS)] == [asked.url()]
+    shown = snaffle.render_command(asked)
+    assert asked.url() in shown and "smb2" not in shown and "/ws" not in shown
+    # SMB is what it was
+    assert snaffle.ACTION_CLASS is ActionClass.auth_traverse and _req().action_class() is ActionClass.auth_traverse
+    assert _req().url().startswith("smb2+ntlm-password://")
+
+
+def test_nfs_refuses_every_login_and_smb_refuses_the_nfs_fields():
+    for fields in ({"password": "x"}, {"nt_hash": "ab" * 16}, {"aes_key": KEY128},
+                   {"use_ccache": True, "ccache_b64": TICKET}, {"domain": "corp.example"},
+                   {"domain_controller": DC}, {"hostnames": dict(NAMES)}):
+        with pytest.raises(ValidationError, match="NFS takes no login here|go with a Kerberos login over SMB"):
+            _nfs(**fields)
+    for fields in ({"nfs_uid": 1}, {"nfs_gid": 1}, {"nfs_gids": [1]}, {"nfs_privport": False}):
+        with pytest.raises(ValidationError, match="go with protocol nfs"):
+            _req(**fields)
+    with pytest.raises(ValidationError, match="a path is an NFS export"):
+        _req(shares=["/srv/Users"])
+    with pytest.raises(ValidationError, match="the exports' paths"):
+        _nfs(shares=["Users"])
+    with pytest.raises(ValidationError, match="username: the account the login is for"):
+        snaffle.SnaffleRequest(hosts=HOSTS)               # SMB, and no account named
+    with pytest.raises(ValidationError, match="0 to 4294967295"):
+        _nfs(nfs_uid=-1)
+    with pytest.raises(ValidationError, match="at most 16"):
+        _nfs(nfs_gids=list(range(1, 18)))                  # seventeen: one too many to assert
+    with pytest.raises(ValidationError, match="smb or nfs"):
+        _nfs(protocol="ftp")
+    # the left-out gids: None from the API, a list on the model
+    assert _nfs(nfs_gids=None).nfs_gids == [] and _nfs().url().endswith("uid=0&gid=0")
+
+
+def test_the_nfs_spec_names_no_login_and_passes_what_auth_sys_asserts_through():
+    spec = snaffle.SnaffleSpec(hosts=HOSTS, protocol="nfs")
+    assert spec.credential_id is None and spec.ticket_id is None and spec.username is None
+    assert spec.action_class() is ActionClass.auth_traverse
+    request = spec.to_request()
+    assert request.protocol == "nfs" and request.password is None and request.nfs_privport is True
+    assert request.url() == "nfs://10.213.77.10/?privport=1&uid=0&gid=0"
+    given = snaffle.SnaffleSpec(hosts=HOSTS, protocol="nfs", nfs_uid=1000, nfs_gid=1001, nfs_gids=[7])
+    assert given.to_request().url() == "nfs://10.213.77.10/?privport=1&uid=1000&gid=1001&gids=7"
+    with pytest.raises(ValidationError, match="NFS takes no login here"):
+        spec.to_request(password="x")                      # the engine would reveal nothing for it
+    with pytest.raises(ValidationError, match="NFS takes no login here"):
+        snaffle.SnaffleSpec(hosts=HOSTS, protocol="nfs", credential_id="loot-1")
+    with pytest.raises(ValidationError, match="NFS takes no login here"):
+        snaffle.SnaffleSpec(hosts=HOSTS, protocol="nfs", ticket_id="loot-2", domain_controller=DC, hostnames=dict(NAMES))
+
+
+def test_an_nfs_line_is_read_as_the_path_it_is_and_the_plan_keeps_its_hits():
+    BS = chr(92)
+    stamp = "2026-12-12T08:26:55.542519"
+    line = "\t".join([stamp, "[File]", "Yellow", "KeepDbConnStringPw", "R", "63", "63.0B", "2026-12-12T08:19:57",
+                      "10.213.77.10:/srv/byname/scripts" + BS + "web.config", 'connectionString="Server=dc01;Password=X;"'])
+    hit = snaffle.parse_line(line + "\r\n")
+    assert (hit["host"], hit["share"], hit["path"], hit["triage"], hit["manual_pull"]) == (
+        "10.213.77.10", "/srv/byname/scripts", "web.config", "Yellow", False)
+    share = snaffle.parse_line("\t".join([stamp, "[Share]", "Green", "ReadableShare", "R", "0", "", "",
+                                          "10.213.77.11:/srv/ADMIN$", ""]))
+    assert (share["kind"], share["share"], share["path"]) == ("share", "/srv/ADMIN$", "")
+    keystore = snaffle.parse_line("\t".join([stamp, "[File]", "Black", "KeepPassMgrsByExtension", "R", "1", "1.0B", "",
+                                            "10.213.77.10:/srv/Users" + BS + "admin" + BS + "vault.kdbx", ""]))
+    assert keystore["manual_pull"] is True and keystore["share"] == "/srv/Users"
+    assert snaffle.parse_line("\t".join([stamp, "[Share]", "Green", "ReadableShare", "R", "0", "", "",
+                                        "share-only-without-a-host", ""])) is None
+    kept = snaffle.collect([line], hosts=set(HOSTS), min_triage="yellow", max_hits=300)
+    assert kept["total"] == 1 and kept["hits"][0]["share"] == "/srv/byname/scripts"
+    assert kept["records"][0]["label"].endswith("web.config") and "Password=X" in kept["records"][0]["value"]
+
+
+def test_the_nfs_job_is_gated_as_the_smb_plan_is_and_gets_the_url_and_the_hosts(settings, monkeypatch):
+    c, spawns = _runner(settings, monkeypatch, _wrote(_Proc("Total files downloaded: 0\n")))
+    state = _ran(c, _nfs().model_dump(mode="json"))
+    assert state["status"] == "done", state.get("stderr")
+    (spawn,) = spawns
+    argv = spawn["argv"]
+    assert argv[-len(HOSTS) - 1:-len(HOSTS)] == ["nfs://10.213.77.10/?privport=1&uid=0&gid=0"]
+    assert "--dc" not in argv and "KRB5CCNAME" not in spawn["env"]
+    assert "nfs://10.213.77.10/?privport=1&uid=0&gid=0" in state["argv"]
+    # gated exactly as the SMB plan is: an authenticated read must be allowed outright, so a host
+    # outside what was signed off sends nothing, over NFS as over SMB (same data, same gate)
+    _ran(c, {**NFS, "hosts": ["10.9.9.9"]}, status=403)
+    assert _nfs().action_class() is _req().action_class() is snaffle.NFS_ACTION_CLASS is snaffle.ACTION_CLASS
+    # a login with it is refused before anything runs
+    _ran(c, {**NFS, "password": "x"}, status=422)
+    _ran(c, {**NFS, "domain": "corp.example", "username": "jdoe"}, status=422)
+    assert len(spawns) == 1
+
+
+def test_the_plan_and_the_assistant_take_nfs_with_no_login(settings, runner):
+    c = client(settings, runner)
+    body = {"hosts": HOSTS, "protocol": "nfs", "nfs_uid": 1000, "nfs_gid": 1001, "nfs_gids": [7], "min_triage": "red"}
+    _ready(c)                                             # the operator signs in; no login is named for the plan
+    plan = c.post("/api/snaffle", json=body, headers=_h(c)).json()
+    assert plan["status"] == "pending_approval" and plan["action_class"] == "auth_traverse"
+    assert "nfs://10.213.77.10/?privport=1&uid=1000&gid=1001&gids=7" in plan["steps"][0]["command"]
+    made = [row for row in c.harness.evidence.read() if row["kind"] == "plan_created"][-1]["payload"]
+    assert made["protocol"] == "nfs" and made["nfs"] == {"uid": 1000, "gid": 1001, "gids": [7], "privport": True}
+    assert made["kerberos"] is False and made["credential_id"] is None and made["ticket_id"] is None
+    done = c.post("/api/snaffle", json=body, headers=_h(c)).json()
+    if True:
+        c.post(f"/api/plans/{done['id']}/approve", headers=_h(c))
+        settle(c, done["id"])
+        finished = c.get(f"/api/plans/{done['id']}").json()
+        assert finished["status"] == "done", finished["steps"][0].get("error")
+        asked = runner.snaffles[-1]
+        assert asked.protocol == "nfs" and asked.nfs_uid == 1000 and asked.nfs_privport is True and asked.password is None
+    # a login with NFS, or an SMB plan with an NFS field: refused when the plan is made
+    for bad in ({"protocol": "nfs", "credential_id": "loot-1"}, {"protocol": "ftp"},
+                {"nfs_uid": 5}, {"protocol": "nfs", "shares": ["Users"]}, {"protocol": "nfs", "nfs_uid": -1}):
+        refused = c.post("/api/snaffle", json={"hosts": HOSTS, **bad}, headers=_h(c))
+        assert refused.status_code == 422, bad
+    with client(settings, runner) as c:
+        session = mcp_session(c)
+        asked = call(c, session, "snaffle", {"hosts": HOSTS, "protocol": "nfs"})
+        assert asked.get("plan_id"), asked
+        made = c.harness.store.plans[asked["plan_id"]]
+        assert made.action_class.value == "auth_traverse" and "nfs://10.213.77.10/" in made.steps[0].command
+        with_login = call(c, session, "snaffle", {"hosts": HOSTS, "protocol": "nfs", "credential_id": "loot-1"})
+        assert "takes no login" in with_login["error"] and with_login.get("plan_id") is None

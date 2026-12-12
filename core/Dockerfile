@@ -314,11 +314,15 @@ RUN pip install --no-cache-dir .
 # build-time checks load the rule set through the installed package, on each of the two pythons
 # it runs under (all 88 rules, the two PostMatch and the certificate rule included), see that
 # impacket's python has the library the certificate rule reads with, print the help from another
-# directory, and refuse the Kerberos logins that are badly formed with the reason and exit 2,
-# before anything is asked of any host: nothing is run against anything.
+# directory, refuse the Kerberos logins that are badly formed with the reason and exit 2 (before
+# anything is asked of any host), and see that the NFS client imports there with the procedure
+# numbers the protocol gives and its URL read: nothing is run against anything.
 RUN cd /tmp \
     && python -c "from turboharness.shareclass import RuleSet; print(len(RuleSet.load().all))" | grep -qx 88 \
     && PYTHONPATH=/app/src /opt/impacket/bin/python -c "from turboharness.shareclass import cert_reasons; assert cert_reasons(b'not a certificate', 'x.pfx') == ['HasPassword', 'LookNearbyFor.txtFiles']" \
+    && PYTHONPATH=/app/src /opt/impacket/bin/python -c "import turboharness.nfsv3 as n; assert (n.NFSPROC3_LOOKUP, n.NFSPROC3_READDIRPLUS) == (3, 17); assert n.ALLOWED == {100000: {3: {3}}, 100005: {3: {1, 3, 5}}, 100003: {3: {1, 3, 6, 16, 17}}}; import turboharness.shareclass as s; assert s.parse_nfs_url('nfs://10.0.0.5/?privport=1&uid=0&gid=0')['nfs'] == {'uid': 0, 'gid': 0, 'gids': [], 'privport': True}" \
+    && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --dc 10.0.0.1 'nfs://10.0.0.5/' 10.0.0.5 2>&1 \
+       | grep -q "an NFS URL has no login" \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py --help >/dev/null \
     && /opt/impacket/bin/python /app/src/turboharness/shareclass.py 'smb2+kerberos+password://a:b@10.0.0.5' 10.0.0.5 2>&1 \
        | grep -q "names the account's domain" \

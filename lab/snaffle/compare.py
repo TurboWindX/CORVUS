@@ -1,4 +1,4 @@
-"""Check the share classifier's result file against the golden file of the lab's share server.
+r"""Check the share classifier's result file against the golden file of the lab's share server.
 
     python compare.py lab/snaffle/golden.tsv <CORVUS's tsv>            # check: exit 0 when the same
     python compare.py lab/snaffle/golden.tsv <CORVUS's tsv> --add-new # put rows the golden file lacks at its end
@@ -8,6 +8,11 @@ and the last-write time are left out: the time is the moment the tool looked, an
 the server's. The path is compared without its host part (the lab's address changes with the
 network the container is given); a line of the SCCM content library names the host twice, in the
 file's own path and in the name it was classified as, and both are left out.
+
+Over NFS the path is written the NFS way (host:/the/export\file) where over SMB it is
+\\host\share\file, and the export's path is longer than the share's name (/srv/byname/Users against
+Users): it is brought to the SMB form too, by the export's last component, so that one golden file
+holds both protocols and each can be seen to give the same lines.
 
 The golden file, lab/snaffle/golden.tsv, is what the lab server gave once, line by line: lines
 beginning with # say when and how. Its last column says who wrote each line on that day -- "both"
@@ -28,10 +33,20 @@ import re
 import sys
 
 HOST = re.compile(r"\\\\[^\\]+\\")     # every "\\host\": a line of the SCCM walk carries two
+NFS_HOST = re.compile(r"(^|#_as_#)([^\\\t:]+):/[^\\\t\\]*")     # host:/export, at the front or after #_as_#
+
+
+def without_host(path: str) -> str:
+    """A path without the parts that differ from one run or one protocol to the next."""
+    if not path.startswith("\\\\"):
+        # over NFS: the export's path goes, its last component stays (the share's name over SMB),
+        # and what is written is the SMB form: \\<host>\\<name>
+        path = NFS_HOST.sub(lambda m: m.group(1) + "\\\\<host>\\" + m.group(0).rsplit("/", 1)[-1], path)
+    return HOST.sub(r"\\<host>\\", path)
 
 
 def key(parts: list[str]) -> tuple:
-    return parts[2], parts[3], parts[1], HOST.sub(r"\\<host>\\", parts[8])
+    return parts[2], parts[3], parts[1], without_host(parts[8])
 
 
 def read_results(path: str) -> dict[tuple, str]:
@@ -58,7 +73,7 @@ def read_golden(path: str) -> tuple[list[str], dict[tuple, str]]:
             parts = raw.split("\t")
             if len(parts) < 5 or parts[0] == "triage":
                 continue
-            rows[(parts[0], parts[1], parts[2], HOST.sub(r"\\<host>\\", parts[3]))] = parts[4]
+            rows[(parts[0], parts[1], parts[2], without_host(parts[3]))] = parts[4]
     return header, rows
 
 

@@ -24,7 +24,10 @@
 #   answer, and the lines are the golden file's under those two shares. Seen when the server is
 #   not awake (the first run of this check usually) and always on one started with `samba.sh nolist`.
 # Run 2 names every share on the command line (--shares): the golden file, all of it. Run 3 names
-# SYSVOL and a share that is not there.
+# SYSVOL and a share that is not there. Run 4: a Kerberos login where there is no KDC (ganesha is
+# not one, nor is the Samba server). Run 5: the same tree over NFS, against the same golden file,
+# when NFSTARGET names the lab's NFS server (lab/snaffle/ganesha.sh); without it the check says so
+# and ends with exit 2.
 TARGET="${TARGET:-127.0.0.1}"
 PASSWORD="${PASSWORD:-P@ss-w0rd-7}"
 SECRET="$(/opt/impacket/bin/python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$PASSWORD")"
@@ -124,14 +127,54 @@ grep -q "could not log in: no ticket: KRB5CCNAME names no file here" /ws/kerb/no
   || { echo "   the error file was expected to say there is no ticket"; kerb=1; }
 echo "exit $kerb"
 
+echo "== 5. the same tree over NFS, by CORVUS's own NFSv3 client (needs NFSTARGET: lab/snaffle/ganesha.sh)"
+#   docker run -d --name th-snaffle-nfs --network th-snaffle-net --cap-add DAC_READ_SEARCH \
+#       -v "<repo>:/repo:ro" -v th-snaffle-nfs-srv:/srv debian:bookworm-slim sleep infinity
+#   docker exec th-snaffle-nfs sh /repo/lab/snaffle/ganesha.sh
+# and NFSTARGET=<its ip> on this check. The NFS server exports the lab's tree under the Samba
+# share's names, so the golden file is the same file: every line, with the path written the NFS
+# way (host:/export\file, brought to the SMB form by compare.py). No port mapper answers on the
+# lab's NFS server (111 closed), which is what a firewall that drops 111 looks like: the client
+# goes to the daemons' usual ports.
+over=0
+if [ -n "${NFSTARGET:-}" ]; then
+  mkdir -p /ws/nfs
+  timeout 300 $OURS $FLAGS -b /ws/dl -o /ws/nfs "nfs://${NFSTARGET}/?privport=1&uid=0&gid=0" "$NFSTARGET"; echo "exit $?"
+  echo "-- result lines:"; show /ws/nfs | cut -c1-170
+  echo "-- the error file:"; errors /ws/nfs
+  echo "-- against the golden file:"
+  python /repo/lab/snaffle/compare.py /repo/lab/snaffle/golden.tsv /ws/nfs/Snaffler_2*[0-9].tsv || over=1
+  # one error line, the directory the login cannot list; the pointer to a pruned file is passed over
+  [ "$(cat /ws/nfs/Snaffler_error_*.tsv | wc -l | tr -d ' ')" = "1" ] || { echo "   one error line was expected over NFS"; over=1; }
+  grep -q "could not list ${NFSTARGET}:/srv/byname/public.locked: NFS error: status 13 (NFS3ERR_ACCES: permission denied)" /ws/nfs/Snaffler_error_*.tsv \
+    || { echo "   the error line was expected to be the directory that cannot be listed"; over=1; }
+  # the exports named, and one that is not there
+  mkdir -p /ws/nfs-one
+  timeout 120 $OURS $FLAGS -b /ws/dl -o /ws/nfs-one --shares "/srv/byname/SYSVOL,/no-such-export" "nfs://${NFSTARGET}/?privport=0" "$NFSTARGET"; echo "exit $?"
+  [ "$(count /ws/nfs-one)" = "2" ] || { echo "   two lines were expected: SYSVOL's own and unattend.xml"; over=1; }
+  python /repo/lab/snaffle/compare.py /ws/sysvol.tsv /ws/nfs-one/Snaffler_2*[0-9].tsv || over=1
+  # what "not there" is over NFS is the server's to say: Linux's server answers MNT3ERR_NOENT and
+  # nfs-ganesha (the lab's) MNT3ERR_ACCES for a path it does not export -- to the walk both are
+  # "not walked", and the line must be the one about that export, and the only one
+  [ "$(cat /ws/nfs-one/Snaffler_error_*.tsv | wc -l | tr -d ' ')" = "1" ] || { echo "   one error line was expected"; over=1; }
+  sed 's/\t/<TAB>/g' /ws/nfs-one/Snaffler_error_*.tsv | tr -d '\r' \
+    | grep "^ERROR<TAB>${NFSTARGET}<TAB>/no-such-export: " \
+    | grep -E "no such share|does not export that to this client" >/dev/null \
+    || { echo "   the error file was expected to hold only the line about /no-such-export"; over=1; }
+  echo "exit $over"
+else
+  echo "   NOT SHOWN in this run: NFSTARGET was not given (the lab's NFS server, lab/snaffle/ganesha.sh)"
+fi
+
 echo "== through the runner's own job (lab/snaffle/plan.py)"
-cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD"
+cd /ws && PYTHONPATH=/repo/core/src python /repo/lab/snaffle/plan.py "$TARGET" "$PASSWORD" "${NFSTARGET:-}"
 plan=$?
 echo "plan exit $plan"
 # exit 0: every case shown and every line right. 1: a line differs, is missing or is extra, or a
-# job did not end as it should. 2: all of that is right, but the case of a host that LISTS its
-# shares could not be shown (the lab server's share list would not wake).
-[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$plan" = 0 ] || exit 1
+# job did not end as it should. 2: all of that is right, but a case could not be shown (the Samba
+# share list would not wake; the NFS server was not given).
+[ "$first" = 0 ] && [ "$code" = 0 ] && [ "$one" = 0 ] && [ "$kerb" = 0 ] && [ "$over" = 0 ] && [ "$plan" = 0 ] || exit 1
 [ "$unshown" = 0 ] || { echo "== exit 2: right, but the listing case is NOT SHOWN in this run (run it again)"; exit 2; }
+[ -n "${NFSTARGET:-}" ] || { echo "== exit 2: right, but NFS is NOT SHOWN in this run (give NFSTARGET)"; exit 2; }
 echo "== exit 0: every case shown"
 exit 0

@@ -561,7 +561,7 @@ def test_a_relay_runs_the_named_content_rules_in_their_order_and_a_bak_is_looked
 def test_the_login_url_and_the_command_line_the_plan_passes():
     got = sc.parse_url(r"smb2+ntlm-password://CORP\jdoe:P%40ss%3Aw%2Fd@10.0.0.5")
     assert got == {"user": "jdoe", "secret": "P@ss:w/d", "domain": "CORP", "host": "10.0.0.5", "by_hash": False,
-                   "kerberos": None, "dc": None}
+                   "kerberos": None, "dc": None, "nfs": None}
     local = sc.parse_url(r"smb2+ntlm-nt://jdoe:aabb@h")
     assert local["by_hash"] is True and local["domain"] == "" and local["secret"] == "aabb" and local["kerberos"] is None
     for bad in ("smb2+kerberos://a:b@h", "smb2+kerberos+rc4://d\\a:b@h", "smb2+ntlm-password://onlyuser@h", "file:///x"):
@@ -1045,7 +1045,7 @@ def test_the_kerberos_logins_are_read_from_the_url_and_nothing_else():
     assert (key128["kerberos"], key256["kerberos"]) == ("aes128", "aes256")
     ticket = _login("ccache")
     assert ticket == {"user": "jdoe", "secret": "", "domain": "CORP", "host": "10.0.0.5", "by_hash": False,
-                      "kerberos": "ccache", "dc": None}
+                      "kerberos": "ccache", "dc": None, "nfs": None}
     # what is refused, before anything is asked of any host
     for url, words in (
             (r"smb2+kerberos+ccache://CORP\jdoe:x@10.0.0.5", "carries no secret"),
@@ -1284,3 +1284,151 @@ def test_a_kerberos_run_that_lacks_something_ends_before_any_host_is_asked(capsy
         assert words in capsys.readouterr().err, argv
     parsed = sc.build_parser().parse_args(["--dc", "10.0.0.1", "--hostnames", "10.0.0.5=fs01.corp.example", url, "10.0.0.5"])
     assert (parsed.dc, parsed.hostnames) == ("10.0.0.1", "10.0.0.5=fs01.corp.example")
+
+
+# -- NFS: CORVUS's own client (nfsv3.py), on the server tests/test_nfsv3.py holds in memory ---------------------
+
+from test_nfsv3 import online as nfs_online  # noqa: E402,F401  (the fixture: every connection goes to a stand-in)
+from test_nfsv3 import Server as NfsServer  # noqa: E402
+
+NFS_HOST = "10.0.0.5"
+
+
+def test_the_nfs_url_takes_what_auth_sys_asserts_and_nothing_else():
+    url = sc.parse_url("nfs://10.0.0.5/?privport=1&uid=0&gid=0")
+    assert url == {"user": "", "secret": "", "domain": "", "host": "10.0.0.5", "by_hash": False, "kerberos": None,
+                   "dc": None, "nfs": {"uid": 0, "gid": 0, "gids": [], "privport": True}}
+    assert sc.parse_url("nfs://10.0.0.5/")["nfs"] == {"uid": 0, "gid": 0, "gids": [], "privport": True}
+    asked = sc.parse_url("nfs://FS01/?privport=off&uid=4294967295&gid=1001&gids=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18")["nfs"]
+    assert asked == {"uid": 4294967295, "gid": 1001, "gids": list(range(1, 17)), "privport": False}   # sixteen gids, no more
+    for url, words in (
+            ("nfs://user:pass@10.0.0.5/", "carries no login"),
+            ("nfs://10.0.0.5/export", "the host, and no path"),
+            ("nfs:///", "the host, and no path"),
+            ("nfs://10.0.0.5/?port=1", "takes privport, uid, gid and gids"),
+            ("nfs://10.0.0.5/?uid=root", "are numbers from 0 to 4294967295"),
+            ("nfs://10.0.0.5/?uid=4294967296", "are numbers from 0 to 4294967295"),
+            ("nfs://10.0.0.5/?privport=maybe", "privport is 1 or 0"),
+            ("nfs://10.0.0.5/?gid=-1", "are numbers from 0 to 4294967295")):
+        with pytest.raises(ValueError, match=words):
+            sc.parse_url(url)
+    # the Kerberos options are refused for it, and it needs none of them
+    login = sc.parse_url("nfs://10.0.0.5/")
+    assert sc.kerberos_needs(login, ["10.0.0.5"], None, {}) is None
+    assert "an NFS URL has no login" in sc.kerberos_needs(login, ["10.0.0.5"], "10.0.0.1", {})
+    assert "an NFS URL has no login" in sc.kerberos_needs(login, ["10.0.0.5"], None, {"10.0.0.5": "fs01.corp.example"})
+    # the name the share rules see: a share's own over SMB, an export's last component over NFS
+    assert sc.leaf("Users") == "Users" and sc.leaf("/srv/byname/ADMIN$") == "ADMIN$"
+    assert sc.leaf("/SCCMContentLib$") in sc.SCCM
+    assert sc.RuleSet.load().decide_share(sc.leaf("/srv/byname/ADMIN$"))[0] is True
+
+
+def test_a_share_is_written_on_a_line_the_way_its_protocol_writes_it():
+    class OverNfs:
+        def root(self, share):
+            return "10.0.0.5:" + share
+
+    assert sc.root_of(OverNfs(), "10.0.0.5", "/srv/Users") == "10.0.0.5:/srv/Users"
+    # a stand-in that has no word in it, as the walk's own has not: SMB's form
+    assert sc.root_of(object(), "10.0.0.5", "Users") == "\\\\10.0.0.5\\Users"
+    ntlm = sc.parse_url(r"smb2+ntlm-password://CORP\u:p@10.0.0.5")
+    assert sc.ImpacketHost("10.0.0.5", ntlm).root("C$") == "\\\\10.0.0.5\\C$"
+    # and the session a run walks a host through is chosen by the URL
+    assert type(sc.make_host("10.0.0.5", ntlm)).__name__ == "ImpacketHost"
+    assert type(sc.make_host("10.0.0.5", sc.parse_url("nfs://10.0.0.5/"))).__name__ == "Host"
+
+
+def nfs_lab_server() -> NfsServer:
+    """The lab's tree (server_host()), as the NFS lab server exports it: an export for each share
+    under its name, the files under it with the separators NFS uses."""
+    smb = server_host()
+    server = NfsServer(exports=list(LAB_SHARES), deny=("public/locked",))
+    for key in smb.dirs:
+        server.add(key.replace(BS, "/"), is_dir=True)
+    for key, data in smb.files.items():
+        parts = key.split(BS)
+        if len(parts) < 2:
+            continue
+        if not data and parts[-1] in ("big.vmdk", "big.ps1"):
+            data = b"\0" * 10485761
+        server.add("/".join(parts), data=data)
+    return server
+
+
+def test_the_lab_tree_walked_over_nfs_gives_the_golden_file(nfs_online, monkeypatch, tmp_path):
+    """The same files, the same rule set, another protocol: every line of golden.tsv, with the
+    path written the NFS way. What the lab's server shows over the wire (lab/snaffle/check.sh),
+    replayed here on the stand-in server."""
+    serve = nfs_online
+    serve(NFS_HOST, nfs_lab_server())
+    login = sc.parse_url("nfs://10.0.0.5/?privport=0")
+    session = sc.make_host(NFS_HOST, login)
+    session.connect()                                     # as the run does, before the walk
+    out: queue.Queue = queue.Queue()
+    stats = sc.Stats()
+    sc.classify_host(session, NFS_HOST, sc.RuleSet.load(),
+                     sc.Options(before=160, after=160), out, threading.Semaphore(2), stats)
+    hits, errors = [], []
+    while not out.empty():
+        kind, text = out.get()
+        (hits if kind == "hit" else errors).append(text)
+    code, said = _compare(monkeypatch, _write(tmp_path / "nfs.tsv", hits))
+    assert code == 0, said
+    assert "golden file: 31 lines | written now: 31 lines | the same (triage, rule, kind, path, text): 31" in said
+    paths = [h.split("\t")[8] for h in hits]
+    assert NFS_HOST + ":/scripts" + BS + "web.config" in paths and NFS_HOST + ":/ADMIN$" in paths
+    # the content library's two lines carry the stored file's path and, after #_as_#, the pointer's
+    stored = {p for p in paths if "#_as_#" in p}
+    assert len(hits) == 31 and len(stored) == 1
+    assert stored == {NFS_HOST + ":/SCCMContentLib$" + BS + "FileLib" + BS + "ABCD" + BS + SCCM_HASH + "#_as_#"
+                      + NFS_HOST + ":/SCCMContentLib$" + BS + "DataLib" + BS + "LabApp" + BS + "Deploy.ps1"}
+    # the one error line is the directory the login cannot list; a pointer to a pruned file is
+    # passed over in silence over NFS as over SMB
+    assert errors == ["ERROR\t%s\tcould not list %s: NFS error: status 13 (NFS3ERR_ACCES: permission denied)"
+                      % (NFS_HOST, NFS_HOST + ":/public" + BS + "locked")]
+    assert stats.files == 19 and stats.skipped == 2
+    # with the exports named, as the plan can name them: only those, under their paths
+    out = queue.Queue()
+    sc.classify_host(session, NFS_HOST, sc.RuleSet.load(),
+                     sc.Options(shares=["/SYSVOL", "/nope", "/ADMIN$"]), out, threading.Semaphore(2), sc.Stats())
+    lines = []
+    while not out.empty():
+        lines.append(out.get()[1])
+    said, written = [l for l in lines if l.startswith("ERROR")], [l for l in lines if not l.startswith("ERROR")]
+    assert said == ["ERROR\t%s\t/nope: no such share" % NFS_HOST] and len(written) == 5
+    assert [(l.split("\t")[3], l.split("\t")[8]) for l in written] == [
+        ("ReadableShare", NFS_HOST + ":/SYSVOL"), ("KeepPassOrKeyInCode", NFS_HOST + ":/SYSVOL" + BS + "unattend.xml"),
+        ("KeepDollarShares", NFS_HOST + ":/ADMIN$"), ("ReadableShare", NFS_HOST + ":/ADMIN$"),
+        ("KeepPassMgrsByExtension", NFS_HOST + ":/ADMIN$" + BS + "admin.kdbx")]
+    # a host that will not say what it exports: one error line. The well-known names (SYSVOL,
+    # ADMIN$, the drives) are Windows' and are not asked for over NFS
+    serve("10.0.0.6", NfsServer(exports=(), auth_too_weak=True))
+    quiet = sc.make_host("10.0.0.6", login)
+    quiet.connect()
+    out = queue.Queue()
+    sc.classify_host(quiet, "10.0.0.6", sc.RuleSet.load(), sc.Options(), out, None, sc.Stats())
+    said = [out.get()[1] for _ in range(1)] + ([out.get()[1]] if not out.empty() else [])
+    assert said == ["ERROR	10.0.0.6	could not list the shares: RPC auth error: AUTH_TOOWEAK: the server wants a "
+                    "stronger authentication than AUTH_SYS"]
+    # a host that cannot be reached is said so, in the client's words
+    serve("10.0.0.9", NfsServer(exports=(), no_mapper=True, no_usual_ports=True))
+    try:
+        sc.make_host("10.0.0.9", login).connect()
+        raise AssertionError("it reached a host")
+    except Exception as exc:  # noqa: BLE001 -- as main() does
+        found = sc.error_line("10.0.0.9", "could not reach the NFS server: " + str(exc))
+    assert found == ("ERROR\t10.0.0.9\tcould not reach the NFS server: the port mapper's port 111 did not answer "
+                     "([Errno 111] Connection refused), and the NFS daemon was not on its usual port 2049 either")
+
+
+def test_an_nfs_run_with_a_kerberos_option_ends_at_the_command_line(capsys, monkeypatch):
+    def no_network(*args, **kwargs):
+        raise AssertionError("the run reached a host")
+
+    monkeypatch.setattr(sc, "make_host", no_network)
+    for argv, words in ((["--dc", "10.0.0.1", "nfs://10.0.0.5/"], "an NFS URL has no login"),
+                        (["--hostnames", "10.0.0.5=fs01.corp.example", "nfs://10.0.0.5/"], "an NFS URL has no login"),
+                        (["nfs://u:p@10.0.0.5/"], "carries no login"),
+                        (["nfs://10.0.0.5/?uid=x"], "are numbers from 0 to 4294967295")):
+        assert sc.main(argv) == 2, argv
+        assert words in capsys.readouterr().err
