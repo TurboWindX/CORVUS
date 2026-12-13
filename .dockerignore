@@ -1,3 +1,7 @@
+# Build context hygiene: nothing client-owned, secret, key or VPN profile is sent to the builder.
+# The images below COPY only core/src, core/pyproject.toml, core/uv.lock, core/assistant-plugins,
+# gui/, operator/ and remote ADD sources; none of the excluded paths is a build input.
+
 **/__pycache__
 **/.venv
 **/.pytest_cache
@@ -7,3 +11,55 @@ data
 .git
 **/.git
 BRAINSTORM.md
+
+# Environment files. A .env is local configuration/secrets, never an image input.
+**/.env
+**/.env.*
+
+# Client engagements. Only the tracked demo engagement stays; every other engagement folder
+# (client scope files, VPN profiles, notes) is local.
+engagements/*
+!engagements/demo
+
+# VPN profiles and their generated material: OpenVPN profiles, auth files, and the lab's
+# generated keys/certificates under lab/vpn/generated and any lab/*/vpn.
+**/*.ovpn
+**/*.auth
+lab/vpn/generated/
+lab/*/vpn/
+
+# Keys, certificates and credential stores anywhere in the tree. The lab's share-classifier
+# fixtures are test-only and no image copies them.
+**/*.key
+**/*.pem
+**/*.crt
+**/*.p12
+**/*.pfx
+**/*.kdbx
+**/*.kirbi
+**/*.ccache
+**/*.pcap
+**/*.pcapng
+**/*.token
+**/id_rsa*
+**/id_ed25519*
+**/.ssh/
+
+# SSH keys for pivot VMs (private key, known_hosts).
+vantage/hyperv/keys/
+
+# Out-of-tree plugins are the operator's own: only the contract's README is public.
+plugins/*
+!plugins/README.md
+
+# Local-only agent/operator workspace settings and working notes that may name clients.
+.claude/settings.local.json
+ARCHITECTURE_COMPARISON.md
+BACKLOG.md
+COVERAGE_GAPS.md
+DISCUSSION_*.md
+ARTEX_LESSONS.md
+HARNESS_AUDIT.md
+TEST_LABS.md
+NEON_NOTES/
+TASKS_FOR_NEON*.md
