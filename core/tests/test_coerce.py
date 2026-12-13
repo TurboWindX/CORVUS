@@ -82,12 +82,13 @@ def test_the_map_names_the_coercion_with_both_addresses(settings, runner):
     h.directory._index()
     h.loot.add_manual("password", "P@ssw0rd!", account="alice", realm="corp.local")
     step = next(s for p in h.escalation_paths()["paths"] for s in p["steps"] if s["type"] == "unconstrained")
-    assert step["tool"] == "coerce"
-    assert step["arguments"]["victim"] == "10.213.77.10" and step["arguments"]["listener_ip"] == "10.213.77.11"
-    assert step["arguments"]["username"] == "alice" and step["arguments"]["credential_id"]
-    assert step["then"] == ["lsass", "remote_exec"]
-    # still a lead, and it says why: the captured ticket has to be used, and that is unproven
-    assert step["automated"] is False and "pass-the-ticket" in step["missing"]
+    assert step["tool"] == "relay_start"
+    assert step["arguments"]["scenario"] == "krbrelayx"
+    assert step["arguments"]["relay_target"] == "10.213.77.10"
+    assert step["arguments"]["account"].upper() == "WEB01$"
+    assert step["then"] == ["relay_coerce", "relay_stop", "secretsdump"]
+    # still a lead, and it says why: SPN/DNS setup and live DC proof are still manual
+    assert step["automated"] is False and "krbrelayx" in step["missing"]
 
 
 def test_the_assistant_can_ask_for_one(settings, runner):

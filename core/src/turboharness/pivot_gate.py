@@ -393,9 +393,13 @@ class LigoloProcess:
         self._call_failed = False             # the proxy said its call did not get through (so another is due)
 
     def _record_log(self, line: str) -> None:
-        self._log_seq += 1
+        self._log_seq = getattr(self, "_log_seq", 0) + 1
         self.log.append(line)
-        self._log_ring.append((self._log_seq, line))
+        ring = getattr(self, "_log_ring", None)
+        if ring is None:
+            ring = deque(maxlen=40)
+            self._log_ring = ring
+        ring.append((self._log_seq, line))
 
     def start(self) -> None:
         if not Path(self.binary).is_file():
