@@ -1,0 +1,35 @@
+# Playbooks are data: a fixed list of typed steps. The model picks a playbook and its
+# parameters; it does not write the steps.
+id: web_probe
+title: Probe internal HTTP/HTTPS services
+description: >
+  Read the fingerprints of explicit or default HTTP/HTTPS ports: status, title, TLS certificate
+  subject/SANs/expiry, Server and X-Powered-By, security headers, WWW-Authenticate schemes and SSO
+  redirect targets. Read-only (active_safe); redirects are not followed, and an out-of-scope
+  Location is reported instead.
+action_class: active_safe
+tradecraft:
+  when: >
+    When nmap shows 80/443/8080/8443 or any web port on an internal host and the next question is
+    what answers there: a login portal, an API, an admin console, a TLS identity to name in the
+    report. It is safe for a recon pass and cheap enough to run per host.
+  prerequisites:
+    - "targets: the host addresses (the runner resolves nothing). A target is an address, address:port, or an http(s) URL with an address; up to 32."
+    - "ports: optional, one to sixteen; left out, 80 and 443 are tried. A target that names a port uses it."
+  selection:
+    - "It sends one GET / per target/port. TLS certificates are read even when invalid (verification is off) so the identity is visible."
+    - "redirects are never followed: sso_redirect is the Location. The redirect chain is a request-mode concern."
+    - "Point web_map at a target whose status and Server are interesting; use web_request to ask one endpoint with a credential."
+  chain:
+    - "The raw .txt under raw/<plan>/ is quotable by evidence_search. Titles, Server values and TLS SANs also update the host's service metadata."
+    - "A WWW-Authenticate with Negotiate/NTLM says Windows integrated auth; fed by the relay/coercion path. Basic says a password boundary; bearer says an API token."
+    - "A redirect to an IdP host is an SSO target: web_request to its metadata/configuration path may name the issuer, endpoints and token parameters."
+  cautions:
+    - "A TLS error is not a dead service: the HTTP status still counts."
+    - "Nothing here proves a path is exploitable; it only names what the endpoint says about itself."
+    - "Internal only: the scope policy and the runner's egress lock decide reachability, and a redirect outside the plan's networks is refused, not fetched."
+steps:
+  - id: web
+    title: Probe HTTP/HTTPS endpoints
+    tool: web_inspect
+    targets_from: plan.targets

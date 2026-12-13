@@ -19,7 +19,7 @@ import signal
 import tempfile
 import time
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,7 +37,7 @@ from .tools import (
     addcomputer, adaccount, certipy, certlogin, dnsrecords, esc5, gettgt, gpoabuse, cracker, dacl, dcsync, delegation, dpapi, fileread, gpp, kerberoast, ldap_enum, lsass, nmap,
     mssql, netexec, nxc_reads, tickets,
     nopac, pullfile, relay, remote_exec, resolver, responder, secretsdump, sharphound, shadowcred, snaffle, spider, spray,
-    ticketer, trust_abuse,
+    ticketer, trust_abuse, web,
     zerologon,
 )
 
@@ -1213,6 +1213,26 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 job["status"] = "done"
         except Exception as exc:
             job.update(status="failed", ticketer={}, stderr=job.get("stderr") or f"ticketer failed: {exc}")
+        finally:
+            procs.pop(job["id"], None)
+            _shred(workdir)
+            job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    async def run_web(job: dict, workdir: Path, req: web.WebRequest, lock: dict) -> None:
+        """Pure-Python HTTP/API inspection (probe, map, request). No subprocess and no shell: the
+        module talks HTTP itself, never follows a redirect on its own, and scrubs every form of the
+        injected Depot secret before the result is handed back. The workspace is unused and is
+        shredded by the supervisor like every job's."""
+        try:
+            result = await web.inspect(req)
+            job["web"] = result
+            if job["status"] != "cancelled":
+                job["status"] = "done"
+            after = await gate()
+            if job["status"] == "done" and (broke := _egress_broke(lock, after)):
+                job.update(status="failed", web={}, stderr=broke + "Result discarded; run it again.")
+        except Exception as exc:  # noqa: BLE001 -- a job failure is the job's, never a wedge
+            job.update(status="failed", web={}, stderr=job.get("stderr") or f"web inspection failed: {exc}")
         finally:
             procs.pop(job["id"], None)
             _shred(workdir)
@@ -2657,6 +2677,15 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     def _dpapi_targets(req: dpapi.DpapiRequest) -> list[str]:
         return [_address(req.host, "dpapi needs the host")]
 
+    def _web_targets(req: web.WebRequest) -> list[str]:
+        """Every address a web request may touch: the probe/map targets, or the single request URL.
+        A hostname is refused here as everywhere in the runner (it resolves nothing)."""
+        if req.mode is web.Mode.request:
+            host = urlsplit(req.url or "").hostname or ""
+            return [_address(host, "web request needs its host as an address")]
+        return [_address(web.target_parts(target)[0], "web targets are addresses")
+                for target in req.targets]
+
     def _ticketer_targets(req: ticketer.TicketerRequest) -> list[str]:
         """The plan's policy target is the realm's DC. The offline kinds only gate scope, autonomy
         and the egress lock with it; diamond/sapphire also send Kerberos traffic to it."""
@@ -3023,6 +3052,16 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         egress = await _gate(_ticketer_targets(request), request.action_class(), read=False)
         return _start("ticketer", ticketer.build_argv(request, mask=True),
                       lambda job, wd: run_ticketer(job, wd, request, egress), memory=True)
+
+    @app.post("/web")
+    async def create_web(request: web.WebRequest) -> dict:
+        """Pure-Python HTTP/API inspection: probe, map or one governed request. The addresses are
+        gated (scope floor + egress lock) before the job starts; the injected Depot secret is in the
+        request only, never in the job's displayed command, and is scrubbed from the result."""
+        egress = await _gate(_web_targets(request), request.action_class(),
+                             read=request.action_class() is not ActionClass.intrusive)
+        return _start("web", web.render_command(request).split(" "),
+                      lambda job, wd: run_web(job, wd, request, egress))
 
     @app.post("/trust_abuse")
     async def create_trust_abuse(request: trust_abuse.TrustAbuseRequest) -> dict:

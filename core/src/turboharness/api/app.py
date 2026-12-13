@@ -59,6 +59,7 @@ from ..playbooks.acting_secretsdump import create_secretsdump
 from ..playbooks.acting_crack import create_crack
 from ..playbooks.acting_fileread import create_read_files
 from ..playbooks.acting_snaffle import create_snaffle
+from ..playbooks.acting_web import create_web  # noqa: F401 -- registers the web acting descriptor
 from ..playbooks.acting_pullfile import create_pullfile
 from ..pivot_models import DEFAULT_PIVOT_PORT
 from ..playbooks.acting_resolve import create_resolve

@@ -103,6 +103,7 @@ class FakeRunner:
         self.responder_payloads: dict[str, dict] = {}
         self.responder_live: dict[str, dict] = {}
         self.krb_starts: list = []               # krbrelayx listener requests (the key request model)
+        self.webs: list = []                     # web inspection requests
         self.cert_auths: list = []
         self.mssqls: list = []
         self.gettgts: list = []
@@ -671,6 +672,19 @@ Stopped: Wed Dec  9 00:37:10 2026
     FAKE_MACH_PW = "MachPw-5566"
     FAKE_NAA_USER = "CORP\\svc_sccm_naa"
     FAKE_NAA_PW = "NaaSecret-9900:withcolon"   # a colon in the password: the parser must keep it
+
+    async def run_web(self, request) -> dict:
+        self.webs.append(request)
+        target = request.targets[0] if request.targets else "10.213.77.10"
+        address = target.split(":")[0].split("://")[-1]
+        return {"mode": request.mode.value, "requests": 1, "truncated": False,
+                "blocked_redirects": [], "results": [{
+                    "url": f"http://{address}/", "address": address, "port": 80, "scheme": "http",
+                    "status": 200, "title": "Admin Portal", "server": "nginx/1.25.3",
+                    "powered_by": "", "product": "nginx", "version": "1.25.3",
+                    "auth_schemes": ["negotiate"], "sso_redirect": None, "security_headers": {},
+                    "tls": None, "redirects": [], "blocked_redirects": [], "truncated": False,
+                    "body_snippet": "<title>Admin Portal</title>"}]}
 
     async def relay_start(self, request) -> dict:
         sid = f"relay-fake{len(self.relay_specs)}"

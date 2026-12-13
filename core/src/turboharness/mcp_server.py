@@ -30,6 +30,7 @@ from .playbooks.acting_adcs import create_adcs_esc, create_adcs_write
 from .playbooks.acting_ldap_enum import create_ldap_enum
 from .playbooks.acting_remote_exec import create_remote_exec
 from .playbooks.acting_delegation import create_delegation
+from .playbooks.acting_web import create_web
 from .playbooks.acting_shadowcred import create_shadowcred
 from .playbooks.acting_dacl import create_dacl
 from .playbooks.acting_adaccount import create_ad_account
@@ -465,27 +466,19 @@ def build_mcp(
         ldap_channel_binding: bool = False,
         output_prefix: str | None = None,
     ) -> dict:
-        """Create a SharpHound collection plan: gather the Active Directory graph from a DC with
-        one held credential, then feed it into the directory layer automatically.
+        """Create a SharpHound collection plan: gather the AD graph from a DC with one held
+        credential and feed the directory layer automatically (no hand-fed zip). Runs like a scan:
+        approval (or a mandate), egress lock, then ingest; directory_summary, directory_object and
+        escalation_paths get data.
 
-        This is how the directory gets populated without the operator hand-feeding a .zip. It runs
-        like a scan: nothing happens until the operator approves the plan (or an active mandate
-        covers it); the runner collects through the egress lock, and the result is ingested, after
-        which directory_summary, directory_object and escalation_paths have data to work on.
+        domain_controller_ip: DC IP (policy target and nameserver). domain: AD domain.
+        username + credential_id: account and depot item (password, NT hash or AES key).
+        methods: e.g. ["Default","All"]; omit for Default, ACL, Container, ObjectProps.
+        auth_method: auto|ntlm|kerberos. use_ldaps/ldap_channel_binding for a hardened DC; dns_tcp
+        forces DNS/TCP; dc_hostname/global_catalog override discovery; output_prefix names the
+        artifact.
 
-        domain_controller_ip: the DC's IP address (the plan's policy target and the collector's
-          nameserver).
-        domain: the AD domain, e.g. corp.local.
-        username: the account to authenticate as.
-        credential_id: a depot item (loot_list) holding that account's password, NT hash or AES key.
-        methods: SharpHound collection methods, e.g. ["Default","All"] or ["DCOnly","ACL"]; omit
-          for Default, ACL, Container and ObjectProps.
-        auth_method: auto (default) | ntlm | kerberos.
-        A hardened DC may need use_ldaps (LDAP over TLS) and/or ldap_channel_binding; dns_tcp forces
-          DNS over TCP; dc_hostname and global_catalog override discovery; output_prefix names the
-          artifact. Leave these at their defaults unless a plain collection is refused.
-
-        Tell the operator the plan id, then check plan_status. The credential stays in the depot.
+        Tell the operator the plan id, then plan_status. The credential stays in the depot.
         """
         try:
             plan = harness.playbooks.create_collection(
@@ -563,25 +556,17 @@ def build_mcp(
 
     @tool
     async def kerberoast(dc_ip: str, domain: str, username: str, credential_id: str) -> dict:
-        """Authenticated Kerberoast: request a service ticket (TGS) for every SPN account and keep
-        the offline-crackable $krb5tgs$ hashes (MITRE ATT&CK T1558.003).
+        """Authenticated Kerberoast: request a TGS for every SPN account and keep the crackable
+        $krb5tgs$ hashes (T1558.003). INTRUSIVE and noisy; writes nothing to the directory.
 
-        Needs one held credential (a depot loot id) — any valid domain account. A cracked
-        service-account password is a common route onward, so the hashes are the next foothold an
-        escalation path can grow from. INTRUSIVE: requesting a TGS for every SPN is an active,
-        noisy attack against the KDC, so the autonomy ceiling must allow the intrusive class or an
-        operator must approve it; it will not auto-run under a low mandate. It writes nothing to
-        the directory.
+        Needs any valid domain credential. A cracked service-account password is a common route
+        onward.
 
-        dc_ip: the DC's IP address (the plan's policy target).
-        domain: the AD domain, e.g. corp.local.
-        username: the account to authenticate as (its secret is the credential_id loot item).
-        credential_id: a depot loot id (loot_list) holding that account's password, NT hash or AES key.
+        dc_ip: DC's IP (policy target). domain: AD domain. username: account (secret =
+        credential_id). credential_id: depot loot id with its password, NT hash or AES key.
 
-        Nothing runs until the operator approves the plan, unless an active intrusive-class mandate
-        covers it. Tell the operator the plan id, then check plan_status. The hashes land in the
-        depot (loot_list); a krb5tgs hash has to be cracked (the crack tool) before it counts as a
-        usable credential, so escalation_paths will not treat it as held until then.
+        Approve (or an intrusive mandate). Hashes land in the depot; crack them before
+        escalation_paths counts the account as held.
         """
         try:
             plan = create_kerberoast(harness.playbooks, dc_ip, domain, username, credential_id, requested_by="brain")
@@ -591,30 +576,17 @@ def build_mcp(
 
     @tool
     async def spray(dc_ip: str, domain: str, users: list[str], credential_id: str, protocol: str = "smb") -> dict:
-        """Password spray: try ONE candidate password/NT hash (a depot loot id) against MANY
-        accounts, keeping the ones that authenticate (MITRE ATT&CK T1110.003).
+        """Password spray: ONE candidate password/NT hash (depot loot id) against MANY accounts
+        (T1110.003). INTRUSIVE; writes nothing.
 
-        GUARD: before any attempt the runner reads the domain account-lockout policy and refuses
-        the whole run unless a single attempt per account is within the lockout budget — an
-        unreadable policy counts as unsafe. That guard is structural and sits BELOW approval, so it
-        holds even when a mandate auto-approves the intrusive class. INTRUSIVE: authenticating as
-        other users is an active credential attack. Writes nothing to the directory.
+        GUARD: the runner reads the domain lockout policy first and refuses unless one attempt per
+        account fits the budget (unreadable = unsafe); structural, below approval. It assumes
+        badPwdCount 0: an account already near lockout can still lock. Confirm on a live client.
 
-        GUARD SCOPE: the lockout guard proves the DOMAIN threshold leaves room for one attempt; it
-        assumes each account starts at badPwdCount 0. An account already near its limit can still
-        be locked. Safe for fresh lab accounts; against a live client, confirm no account is near
-        lockout first. (Per-account badPwdCount gating is a tracked hardening item.)
+        dc_ip: DC's IP (policy target). domain: AD domain. users: sAMAccountNames.
+        credential_id: depot loot id with the candidate password or NT hash. protocol: smb|ldap.
 
-        dc_ip: the DC's IP address (the plan's policy target).
-        domain: the AD domain, e.g. corp.local.
-        users: the sAMAccountNames to spray the one candidate against.
-        credential_id: a depot loot id (loot_list) holding the candidate password or NT hash.
-        protocol: smb (default) | ldap.
-
-        Nothing runs until the operator approves the plan, unless an active intrusive-class mandate
-        covers it — and even then the lockout guard can refuse at run time. Tell the operator the
-        plan id, then check plan_status. Each account that authenticates is stored in the depot
-        (loot_list) as a working credential for that account, usable straight away downstream.
+        Approve (or a mandate); the lockout guard can still refuse. Auth successes land in the depot.
         """
         try:
             plan = create_spray(harness.playbooks, dc_ip, domain, users, credential_id, protocol=protocol, requested_by="brain")
@@ -649,24 +621,15 @@ def build_mcp(
 
     @tool
     async def spider_shares(target: str, domain: str, username: str, credential_id: str) -> dict:
-        """Snaffler-style SMB share crawl: list every readable share on a host recursively and flag
-        the interesting files by severity (MITRE ATT&CK T1135 / T1552 credentials in files).
+        """Snaffler-style SMB share crawl: list every readable share on a host recursively and
+        flag interesting files by severity (T1135/T1552). READ-ONLY: metadata only (share, path,
+        size, severity), never file contents.
 
-        Needs one held credential (a depot loot id) — any valid domain account. READ-ONLY: it
-        downloads nothing and changes nothing, so it is auth_traverse, not intrusive. What it
-        returns is file METADATA only — share, path, size, a high/medium severity label — never
-        file contents. A high finding (a .kdbx, an id_rsa, unattend.xml, web.config) is a pointer
-        to a credential the operator can then pull by hand.
+        target: host IP (policy target), any host with shares. domain: AD domain.
+        username + credential_id: account and depot loot id (password, NT hash or AES key).
 
-        target: the host's IP address (the plan's policy target). Any host with shares, not just a DC.
-        domain: the AD domain, e.g. corp.local.
-        username: the account to authenticate as (its secret is the credential_id loot item).
-        credential_id: a depot loot id (loot_list) holding that account's password, NT hash or AES key.
-
-        Nothing runs until the operator approves the plan, unless an active mandate covers it. Tell
-        the operator the plan id, then check plan_status; the interesting files land on the plan
-        result (plan_status) with their share, path and severity. Nothing goes to the depot — this
-        finds files, it does not read them.
+        Approve (or a mandate), then plan_status; interesting files appear on the plan. Nothing
+        goes to the depot -- pull a named file with pull_files.
         """
         try:
             plan = create_spider(harness.playbooks, target, domain, username, credential_id, requested_by="brain")
@@ -677,26 +640,19 @@ def build_mcp(
     @tool
     async def dcsync(dc_ip: str, domain: str, username: str, credential_id: str,
                      just_user: str | None = None, enabled_only: bool = False) -> dict:
-        """DCSync: with a privileged (replication-capable) login, replicate the domain's account
-        secrets from a DC over DRSUAPI and keep the NT hashes (MITRE ATT&CK T1003.006).
+        """DCSync: with a replication-capable login, replicate account secrets from a DC over
+        DRSUAPI and keep the NT hashes (T1003.006). INTRUSIVE; the highest-impact operation here
+        (krbtgt included).
 
-        THE HIGHEST-IMPACT operation here: one run returns every NT hash in the domain, krbtgt
-        included — effectively full domain compromise. Needs an ALREADY-PRIVILEGED login (a depot
-        loot id for a Domain/Enterprise Admin or an account with DS-Replication rights); this is
-        post-exploitation, not a foothold. INTRUSIVE. Use just_user to scope the dump to ONE account
-        (e.g. krbtgt) and shrink the blast radius when you do not need the whole domain.
+        Needs an ALREADY-PRIVILEGED login (Domain/Enterprise Admin or DS-Replication rights);
+        post-exploitation, not a foothold. just_user scopes the dump to one account (e.g. krbtgt),
+        enabled_only to enabled accounts.
 
-        dc_ip: the DC's IP address (the plan's policy target).
-        domain: the AD domain, e.g. corp.local.
-        username: the privileged account to authenticate as (its secret is the credential_id loot item).
-        credential_id: a depot loot id (loot_list) holding that account's password, NT hash or AES key.
-        just_user: optional single sAMAccountName to dump instead of the whole domain.
-        enabled_only: only dump enabled accounts.
+        dc_ip: DC's IP (policy target). domain: AD domain. username: privileged account.
+        credential_id: depot loot id with its password, NT hash or AES key.
 
-        Nothing runs until the operator approves the plan, unless an active intrusive-class mandate
-        covers it. Tell the operator the plan id, then check plan_status. The NT hashes land in the
-        depot (loot_list), usable for pass-the-hash straight away; only counts and account names
-        appear on the plan and in the log — never a hash.
+        Approve (or a mandate). Hashes land in the depot, usable for pass-the-hash; only counts and
+        names appear on the plan and in the log.
         """
         try:
             plan = create_dcsync(harness.playbooks, dc_ip, domain, username, credential_id,
@@ -1123,6 +1079,32 @@ def build_mcp(
                                   keep_files=keep_files, keep_max_files=keep_max_files, user_names=user_names,
                                   user_names_from_directory=user_names_from_directory, dry_run=dry_run,
                                   file_list=file_list, timeout_s=timeout_s, requested_by="brain")
+        except (PlaybookError, ValueError) as exc:
+            return {"error": str(exc)}
+        return _plan_view(plan, gui_url)
+
+    @tool
+    async def web_inspect(mode: str, targets: list[str] | None = None, url: str | None = None,
+                          ports: list[int] | None = None, paths: list[str] | None = None,
+                          method: str = "GET", headers: dict[str, str] | None = None,
+                          body: str | None = None, auth: str = "none", auth_name: str | None = None,
+                          username: str | None = None, credential_id: str | None = None,
+                          timeout_s: int = 10) -> dict:
+        """Probe, map or request internal HTTP/API endpoints.
+
+        mode probe: GET targets[:ports], read status/title/TLS/headers/auth schemes/SSO redirect.
+        mode map: GET the allowlisted metadata paths (robots, OpenAPI, OpenID, GraphQL...).
+        mode request: one url with a Depot credential: auth none|bearer|cookie|basic|header
+        (basic: username; cookie/header: auth_name; credential_id: password).
+        Redirects are never followed blindly: each hop is re-checked against the plan's networks;
+        blocked hops are reported as redirect_blocked_out_of_scope. Read-only: active_safe;
+        request: auth_traverse (GET/HEAD/OPTIONS), else intrusive.
+        Tradecraft: playbook("web_probe"|"web_map"|"web_request"). Approve; then status."""
+        try:
+            plan = create_web(harness.playbooks, mode=mode, targets=targets, url=url,
+                              ports=ports, paths=paths, method=method, headers=headers, body=body,
+                              auth=auth, auth_name=auth_name, username=username,
+                              credential_id=credential_id, timeout_s=timeout_s, requested_by="brain")
         except (PlaybookError, ValueError) as exc:
             return {"error": str(exc)}
         return _plan_view(plan, gui_url)

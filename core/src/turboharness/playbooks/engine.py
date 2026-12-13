@@ -85,7 +85,8 @@ class PlaybookDef(BaseModel):
 # Playbook definitions whose id is not the acting kind that runs them (the first ones predate the
 # registry), and the definitions that are not acting plans at all.
 _ACTING_KIND_OF = {"collection": "collect", "recon_asrep": "enum", "adcs_find": "certipy_find",
-                   "adcs_exploit": "certipy_esc", "adcs_adwrite": "certipy_adwrite"}
+                   "adcs_exploit": "certipy_esc", "adcs_adwrite": "certipy_adwrite",
+                   "web_probe": "web", "web_map": "web", "web_request": "web"}
 _NOT_ACTING = ("network_scan", "relay", "responder")  # prefixes: the nmap scan; the relay subsystem (relay:<scenario>); Responder sessions
 
 

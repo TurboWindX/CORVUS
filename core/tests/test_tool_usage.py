@@ -72,6 +72,7 @@ USES = {
     # nmap's option summary; the network scan
     "nmap": ["nmap"],
     "logins": [],
+    "web": [],  # pure-Python httpx in the runner: no external binary to check
 }
 LSASS_METHODS = ["lsassy", "nanodump", "procdump", "handlekatz"]
 LDAP_ENUM_MODULES = ["laps", "get-desc-users", "maq", "groupmembership"]
