@@ -34,6 +34,37 @@ VPN chain
   From a WireGuard profile the gate takes the keys, the tunnel address, the one
   peer and its allowed networks; PreUp/PostUp/PreDown/PostDown, DNS, Table, FwMark
   and the rest are left out and reported.
+- Hops do not take each other's routes. The routes of a WireGuard hop that carries
+  another weigh more (a metric) the further it is from the last hop, so the last
+  hop's win while it is up and the others are still there when it goes. A later
+  hop's endpoint gets a host route through the hop before it, checked first: a hop
+  whose endpoint the hop before it does not carry is refused with that reason,
+  since the rules would drop its handshake and it would only ever say "connecting".
+  Hops come down in the reverse of the order they came up in, and a hop that
+  changed takes the hops it carries down with it.
+
+Name lookups
+- Left alone unless the engagement names resolvers (`egress.dns`: up to three
+  addresses, or `profile` for the DNS = line of the last hop's WireGuard profile).
+  The namespace then asks those and nothing else: no resolver of the host, no
+  fallback. A resolver is asked only if it is in scope, is not on the control
+  network, and is routed through the selected adapter.
+- The resolver file (/etc/resolv.conf: one file for the gate, the runner and the
+  pivot-ssh service, since they share this namespace) is the gate's while the
+  engagement names resolvers. It lists the ones that can be asked now, or none.
+  What it held before is kept, and written back when the engagement stops naming
+  resolvers or the gate ends.
+- The rules hold the same thing below the tools. On the selected adapter, port 53
+  goes to the engagement's resolvers and to in-scope addresses (a scan of a
+  target's own port 53 is a scan, not a lookup) and is dropped, and counted, to
+  every other address. Nothing in the namespace answers on loopback port 53. The
+  resolvers from before are dropped by address while the engagement's are in use;
+  while they are not (the tunnel is down), the gate alone still asks them, by
+  itself and not through the file, for the address of the first VPN. That works
+  for Docker's resolver, which is reached on another port by the time the rules
+  see the packet. A resolver that really listens on loopback port 53 is shut with
+  the rest: with one of those, put the first VPN's address in its profile.
+- Resolvers an OpenVPN server pushes are not read; name them in `egress.dns`.
 """
 
 from __future__ import annotations
@@ -46,10 +77,12 @@ import os
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -67,7 +100,7 @@ from .pivot_gate import (
     PivotRuleSpec,
     carrier_ip_for,
 )
-from .policy.scope import EgressConfig, Hop, ScopeEngine, load_scope
+from .policy.scope import ActionClass, EgressConfig, Hop, ScopeEngine, Tier, load_scope
 from .settings import Settings
 
 TABLE = "th_egress"
@@ -201,6 +234,40 @@ def _own_traffic(pivots, iface: str) -> list[str]:
     return out
 
 
+@dataclass(frozen=True)
+class DnsRule:
+    """What the rules do about name lookups while the engagement names its own resolvers.
+
+    allowed: where port 53 may go on the egress adapter: the engagement's resolvers and the
+    in-scope networks.
+    closed: the resolvers the namespace had before, dropped by address while the engagement's
+    are the ones in use.
+    """
+
+    allowed: tuple[str, ...] = ()
+    closed: tuple[str, ...] = ()
+
+
+def _lookups_through(iface: str, allowed: tuple[str, ...]) -> list[str]:
+    """Port 53 on the egress adapter: to the addresses in `allowed`, and dropped (and counted) to
+    every other. With nothing allowed in a family, port 53 of that family is dropped whole.
+
+    The tunnel processes are not held by these lines: a pivot's own connection may be to port 53
+    of its jump host (a port firewalls pass), and what those processes may reach is decided by
+    their own lines, which come next."""
+    nets = [ipaddress.ip_network(item, strict=False) for item in allowed]
+    others = _set([str(uid) for uid in sorted((SSH_PROXY_UID, PROXY_UID))])
+    head = f'    oifname "{_ifname(iface)}" meta skuid != {others}'
+    out: list[str] = []
+    for version, family in ((4, "ip"), (6, "ip6")):
+        # merged: a set with one network inside another is refused by nft
+        mine = [str(net) for net in ipaddress.collapse_addresses(net for net in nets if net.version == version)]
+        where = f"{family} daddr != {_set(mine)}" if mine else f"meta nfproto ipv{version}"
+        for proto in ("udp", "tcp"):
+            out.append(f"{head} {where} {proto} dport 53 counter name blocked drop")
+    return out
+
+
 def ruleset(
     interface: str | None,
     control_net: str | None,
@@ -208,6 +275,8 @@ def ruleset(
     carriers: list[tuple[str | None, str, int, str]] | tuple = (),
     tunnels: list[str] | tuple = (),
     pivots: list[PivotRuleSpec] | tuple[PivotRuleSpec, ...] = (),
+    *,
+    dns: DnsRule | None = None,
 ) -> str:
     """The whole table, replaced in one transaction.
 
@@ -218,6 +287,8 @@ def ruleset(
     None means the plain network: any adapter that is not one of the tunnels.
     pivots: governed pivot TUN rules (output locked to approved destination CIDRs, input
     locked to carrier + agent_addr -> listen_port, dropping all other peers on that port).
+    dns: set while the engagement names its own resolvers (see DnsRule); None leaves name
+    lookups as they are.
     """
     lines = [
         f"table inet {TABLE}",
@@ -245,6 +316,15 @@ def ruleset(
             f'    oifname "lo" tcp dport {port} meta skuid {SSH_PROXY_UID} accept',
             f'    oifname "lo" tcp dport {port} drop',
         ]
+    if dns is not None:
+        # Name lookups, while the engagement names its own resolvers. Nothing on this machine
+        # answers them (a resolver file with no entry means "ask 127.0.0.1"), and the resolvers
+        # from before are closed by address: Docker's is reached on a port that is no longer 53
+        # by the time the packet gets here. Both BEFORE the line that takes loopback for everyone.
+        for address in sorted(dns.closed):
+            ip = ipaddress.ip_address(address)
+            lines.append(f'    oifname "lo" {"ip" if ip.version == 4 else "ip6"} daddr {ip} counter name blocked drop')
+        lines += [f'    oifname "lo" {proto} dport 53 counter name blocked drop' for proto in ("udp", "tcp")]
     lines.append('    oifname "lo" accept')
     names = ", ".join(f'"{_ifname(name)}"' for name in tunnels)
     for carrier, address, port, proto in carriers:
@@ -273,6 +353,8 @@ def ruleset(
         # What the tunnel processes may do with it, BEFORE the line that takes it for every other
         # process: those of the pivots over it reach their one jump host on their one port, a
         # listening proxy sends nothing but the replies to its own agent, and the rest are dropped.
+        if dns is not None:  # ... and before those, where a name lookup may go at all
+            lines += _lookups_through(interface, dns.allowed)
         lines += _own_traffic(pivots, interface)
         lines.append(f'    oifname "{interface}"{source} accept')
     for pivot in sorted(pivots, key=lambda p: _ifname(p.interface)):
@@ -338,14 +420,20 @@ def classify_target_routes(
     route uses an approved interface (primary egress, or a pivot adapter whose approved
     CIDR list covers the target) and no more-specific sub-route escapes to an unapproved dev.
     """
-    table = []
+    # Two routes for one network are one route and a spare: the kernel takes the one that weighs
+    # least (the metric) and looks at the other only when that one is gone. The hops of a VPN chain
+    # leave such spares under the last hop's routes, and they decide nothing while it is up.
+    lightest: dict = {}
     for route in routes:
         dst = route.get("dst")
         try:
             net = ipaddress.ip_network("0.0.0.0/0" if dst == "default" else str(dst), strict=False)
-        except ValueError:
+            weight = int(route.get("metric") or 0)
+        except (TypeError, ValueError):
             continue
-        table.append((net, route.get("dev"), route.get("type", "unicast")))
+        if net not in lightest or weight < lightest[net][0]:
+            lightest[net] = (weight, route.get("dev"), route.get("type", "unicast"))
+    table = [(net, dev, kind) for net, (_, dev, kind) in lightest.items()]
 
     pivots_parsed: dict[str, list] = {}
     for dev, cidrs in (pivot_adapters or {}).items():
@@ -591,6 +679,210 @@ def _blocked_now() -> int:
     return 0
 
 
+# -- name lookups ------------------------------------------------------------
+
+RESOLV_MARK = "# written by the TurboHarness gate"
+
+
+def _dns_question(name: str, ident: int) -> bytes:
+    """One question for the IPv4 addresses of `name`, recursion asked for."""
+    try:
+        labels = [label.encode("ascii") for label in name.rstrip(".").split(".")]
+    except UnicodeError as exc:
+        raise OSError("not a name a resolver can be asked for") from exc
+    if any(not 0 < len(label) < 64 for label in labels) or sum(len(label) + 1 for label in labels) > 254:
+        raise OSError("not a name a resolver can be asked for")
+    asked = b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
+    return struct.pack("!HHHHHH", ident, 0x0100, 1, 0, 0, 0) + asked + struct.pack("!HH", 1, 1)
+
+
+def _dns_answer(reply: bytes, ident: int) -> tuple[list[str], bool]:
+    """(the IPv4 addresses in a reply, whether the reply was cut short). OSError for anything
+    that is not an answer to the question with that number."""
+    try:
+        got, flags, questions, answers = struct.unpack("!HHHH", reply[:8])
+        if got != ident or not flags & 0x8000:
+            raise OSError("the resolver's reply is not an answer to the question")
+        if flags & 0x000F:
+            raise OSError(f"the resolver answered with error code {flags & 0x000F}")
+        if flags & 0x0200:
+            return [], True
+        at = 12
+
+        def past_name(at: int) -> int:
+            while True:
+                length = reply[at]
+                if length & 0xC0:  # a pointer to an earlier name ends this one
+                    return at + 2
+                at += 1 + length
+                if not length:
+                    return at
+
+        for _ in range(questions):
+            at = past_name(at) + 4
+        found: list[str] = []
+        for _ in range(answers):
+            at = past_name(at)
+            kind, family, _, size = struct.unpack("!HHIH", reply[at:at + 10])
+            at += 10
+            if kind == 1 and family == 1 and size == 4:
+                found.append(str(ipaddress.IPv4Address(reply[at:at + 4])))
+            at += size
+    except (IndexError, struct.error, ValueError) as exc:
+        raise OSError("the resolver's reply cannot be read") from exc
+    return found, False
+
+
+def _dns_exchange(server: str, question: bytes, timeout: float, tcp: bool) -> bytes:
+    kind = socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+    with socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, kind) as sock:
+        sock.settimeout(timeout)
+        sock.connect((server, 53))  # for a datagram socket: replies from that address only
+        if not tcp:
+            sock.send(question)
+            return sock.recv(4096)
+        sock.sendall(struct.pack("!H", len(question)) + question)
+        data = b""
+        while len(data) < 2 or len(data) < 2 + struct.unpack("!H", data[:2])[0]:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        return data[2:]
+
+
+def ask_resolvers(name: str, servers: list[str], timeout: float = 2.0) -> list[str]:
+    """IPv4 addresses of `name`, asked of `servers` in turn by the gate itself, without the
+    resolver file. Raises OSError with the reason when none of them gives one."""
+    if not servers:
+        raise OSError("no resolver is known from before the gate took the resolver file")
+    problem = OSError("no resolver answered")
+    for server in servers:
+        ident = secrets.randbelow(65536)
+        question = _dns_question(name, ident)
+        try:
+            found, cut = _dns_answer(_dns_exchange(server, question, timeout, tcp=False), ident)
+            if cut:  # too long for one datagram: the same question over TCP
+                found, _ = _dns_answer(_dns_exchange(server, question, timeout, tcp=True), ident)
+        except OSError as exc:
+            problem = exc
+            continue
+        if found:
+            return sorted(set(found))
+        problem = OSError("the resolver knows no address for it")
+    raise problem
+
+
+class Resolver:
+    """The namespace's resolver file, while the engagement names its own resolvers.
+
+    The file is written in place, never replaced: in a container it is a file mounted from the
+    host, and it is the one the runner and the pivot-ssh service read too. Every file the gate
+    writes starts with RESOLV_MARK; a file that does not is someone else's (Docker's, as a rule)
+    and is what the gate puts back. That text is also kept on disk, so a gate that starts again
+    over its own file still knows what to put back.
+    """
+
+    def __init__(self, path: Path, keep: Path) -> None:
+        self.path = path
+        self.keep = keep  # the file as it was, for a gate that starts again
+        self.before: str | None = None
+
+    def _read(self) -> str | None:
+        try:
+            return self.path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
+    def _write(self, text: str) -> str:
+        try:
+            self.path.write_text(text, encoding="utf-8", newline="\n")
+        except OSError as exc:
+            return f"could not write {self.path}: {exc}"
+        return "" if self._read() == text else f"{self.path} did not take what the gate wrote"
+
+    def _recall(self) -> None:
+        if self.before is None:
+            with contextlib.suppress(OSError):
+                kept = self.keep.read_text(encoding="utf-8", errors="replace")
+                if not kept.startswith(RESOLV_MARK):
+                    self.before = kept
+
+    def held(self) -> bool:
+        """Is the file the gate's now?"""
+        return (self._read() or "").startswith(RESOLV_MARK)
+
+    def hold(self, servers: list[str], adapter: str) -> str:
+        """Make the file name `servers` and nothing else; with none, no resolver at all. Returns
+        the problem, if any."""
+        if servers:
+            lines = [f"{RESOLV_MARK}: the engagement's resolvers, asked through {adapter} and no other way"]
+            lines += [f"nameserver {server}" for server in servers]
+            lines.append("options timeout:2 attempts:2")
+        else:
+            lines = [
+                f"{RESOLV_MARK}: the engagement's resolvers cannot be asked now, so no name is looked up",
+                "options timeout:1 attempts:1",
+            ]
+        wanted = "\n".join(lines) + "\n"
+        now = self._read()
+        if now is None:
+            return f"cannot read {self.path}"
+        if now == wanted:
+            return ""
+        if now.startswith(RESOLV_MARK):
+            self._recall()
+        else:  # someone else's file, or theirs again after they rewrote it: that is what goes back
+            self.before = now
+            with contextlib.suppress(OSError):
+                self.keep.parent.mkdir(parents=True, exist_ok=True)
+                self.keep.write_text(now, encoding="utf-8", newline="\n")
+        return self._write(wanted)
+
+    def release(self) -> str:
+        """Put the file back as it was before the gate wrote to it. Returns the problem, if any."""
+        if not self.held():
+            self.before = None
+            with contextlib.suppress(OSError):
+                self.keep.unlink(missing_ok=True)
+            return ""
+        self._recall()
+        if self.before is None:
+            # nothing to put back: the file stays the gate's and names no resolver
+            return self.hold([], "") or (
+                f"what {self.path} held before the gate wrote to it is not known, so it names no resolver; "
+                "start the gate's container again to get it back"
+            )
+        problem = self._write(self.before)
+        if not problem:
+            self.before = None
+            with contextlib.suppress(OSError):
+                self.keep.unlink(missing_ok=True)
+        return problem
+
+    def servers_before(self) -> list[str]:
+        """The resolvers the file named before the gate wrote to it."""
+        self._recall()
+        out: list[str] = []
+        for line in (self.before or "").splitlines():
+            words = line.split()
+            if len(words) >= 2 and words[0] == "nameserver":
+                with contextlib.suppress(ValueError):
+                    out.append(str(ipaddress.ip_address(words[1].split("%", 1)[0])))
+        return out
+
+    def lookup(self, name: str) -> list[str]:
+        """For the gate's own question (where is the first VPN?): asked of the resolvers from
+        before, since the file now names the engagement's or none."""
+        return ask_resolvers(name, self.servers_before())
+
+    def refuse(self, name: str) -> list[str]:
+        """The same question while the rules drop the resolvers from before: not sent, since it
+        would only wait for an answer that cannot come. The rules open on the round the
+        engagement's resolvers go out of use, and the question is asked on the one after."""
+        raise OSError("the resolvers from before are closed while the engagement's are in use; asked again shortly")
+
+
 class Tunnel:
     """One VPN client the gate runs and watches."""
 
@@ -608,6 +900,17 @@ class Tunnel:
         self.started = 0.0
         self.restarts = 0
         self.removed: list[str] = []
+        self.carrier: Tunnel | None = None  # the hop this one is dialled through; None for the first
+        self.rank = 0  # how many hops are dialled after this one
+
+    def carries(self, address) -> bool:
+        """Does this hop's own profile say it takes packets for `address`? An OpenVPN profile does
+        not say (its server pushes the routes), so for one the routing table is the only answer."""
+        return False
+
+    def resolvers(self) -> list[str]:
+        """The resolvers this hop's profile names. An OpenVPN profile names none the gate reads."""
+        return []
 
     def _inside(self, relative: str) -> Path:
         path = (self.engagement_dir / relative).resolve()
@@ -615,8 +918,9 @@ class Tunnel:
             raise ValueError(f"{relative} is outside the engagement folder")
         return path
 
-    def prepare(self, may_look_up: bool) -> None:
-        """Read the profile and work out where this hop connects to. Sets problem on failure."""
+    def prepare(self, may_look_up: bool, lookup=None) -> None:
+        """Read the profile and work out where this hop connects to. Sets problem on failure.
+        lookup: how a name is turned into addresses, when not through the resolver file."""
         self.problem = ""
         try:
             self._path = self._inside(self.hop.config)
@@ -634,7 +938,9 @@ class Tunnel:
         elif profile.wants_password and not self._auth:
             self.remotes, self.problem = [], "the profile asks for a user name and password; set auth: for this hop"
         else:
-            self.remotes, self.problem = resolve_remotes(profile.remotes, may_look_up, profile.random_hostname)
+            self.remotes, self.problem = resolve_remotes(
+                profile.remotes, may_look_up, profile.random_hostname, lookup=lookup
+            )
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -686,7 +992,10 @@ class Tunnel:
 
 # What the gate takes from a WireGuard profile (wg-quick format). Everything else is left
 # out: the Pre/Post lines run programs, and the device, the routing table, the packet mark
-# and the resolver are the gate's business.
+# and the resolver are the gate's business. The addresses on a DNS = line are read and kept
+# aside: they are asked only when the engagement file says so (egress.dns: profile), and then
+# only under the checks every resolver gets.
+WG_OVERHEAD = 80  # bytes WireGuard adds to a packet, at most (IPv6 outside)
 _WG_INTERFACE = {"privatekey", "address", "mtu"}
 _WG_PEER = {"publickey", "presharedkey", "endpoint", "allowedips", "persistentkeepalive"}
 _WG_KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$")  # 32 bytes in base64
@@ -703,6 +1012,7 @@ class WireGuardProfile:
         self.allowed: list = []  # ip_network values routed into the tunnel
         self.mtu: int | None = None
         self.keepalive = 25  # always on: the handshake it causes is how the gate knows the tunnel is up
+        self.dns: list[str] = []  # addresses on the DNS = line (a search domain there is not one)
         self._private = self._public = self._preshared = ""
         problems: list[str] = []
         section, peers = "", 0
@@ -753,6 +1063,12 @@ class WireGuardProfile:
                 elif value.isdigit() and 0 < int(value) < 65536:
                     self.keepalive = int(value)
             elif name:
+                if section == "interface" and key == "dns":
+                    for item in filter(None, (part.strip() for part in value.split(","))):
+                        with contextlib.suppress(ValueError):
+                            address = str(ipaddress.ip_address(item))
+                            if address not in self.dns:
+                                self.dns.append(address)
                 self.removed.append(name)
         if not _WG_KEY.match(self._private):
             problems.append("no usable PrivateKey under [Interface]")
@@ -802,8 +1118,16 @@ class WireGuardTunnel(Tunnel):
         self._pinned: str | None = None  # host route that keeps the endpoint off its own tunnel
         self._setup_problem = ""
         self._setup_failed = 0.0
+        self._profile: WireGuardProfile | None = None
 
-    def prepare(self, may_look_up: bool) -> None:
+    def carries(self, address) -> bool:
+        allowed = self._profile.allowed if self._profile else []
+        return any(address.version == net.version and address in net for net in allowed)
+
+    def resolvers(self) -> list[str]:
+        return list(self._profile.dns) if self._profile else []
+
+    def prepare(self, may_look_up: bool, lookup=None) -> None:
         self.problem = ""
         try:
             path = self._inside(self.hop.config)
@@ -815,7 +1139,7 @@ class WireGuardTunnel(Tunnel):
         if self._profile.problem:
             self.remotes, self.problem = [], self._profile.problem
             return
-        remotes, self.problem = resolve_remotes(self._profile.remotes, may_look_up)
+        remotes, self.problem = resolve_remotes(self._profile.remotes, may_look_up, lookup=lookup)
         self.remotes = remotes[:1]  # WireGuard dials one address
         if not self.problem and self._setup_problem and time.monotonic() - self._setup_failed < self.RETRY_SETUP_AFTER:
             self.problem = self._setup_problem
@@ -862,19 +1186,48 @@ class WireGuardTunnel(Tunnel):
                 config.unlink(missing_ok=True)  # the kernel has the keys now
         if refused:  # wg's own message may quote the profile, so it is not passed on
             return f"wg did not accept the profile for {adapter}"
-        if profile.mtu and (error := step("ip", "link", "set", adapter, "mtu", str(profile.mtu))):
+        carrier = self.carrier
+        mtu = profile.mtu
+        if mtu is None and carrier is not None:
+            # A tunnel inside a tunnel: its packets must fit the one that carries it with room for
+            # what WireGuard adds, or every full one is cut in two on the way.
+            links = _json(_run("ip", "-j", "link", "show", "dev", carrier.hop.adapter)[1])
+            outer = links[0].get("mtu") if links and isinstance(links[0], dict) else None
+            if isinstance(outer, int) and outer >= 576:
+                mtu = max(outer - WG_OVERHEAD, 1280)
+                self.log.append(f"[gate] MTU {mtu}: {carrier.hop.adapter} carries this tunnel and takes {outer}")
+        if mtu and (error := step("ip", "link", "set", adapter, "mtu", str(mtu))):
             return f"could not set the MTU of {adapter}: {error}"
         for address in profile.addresses:
             if error := step("ip", "addr", "add", str(address), "dev", adapter):
                 return f"could not give {adapter} the address {address}: {error}"
-        # The endpoint stays on the path it has now, whatever the tunnel's own routes cover.
         target = ipaddress.ip_address(ip)
-        if any(target in net for net in profile.allowed if net.version == target.version):
+        pinned = f"{ip}/{target.max_prefixlen}"
+        if carrier is not None:
+            # A later hop: its endpoint is reached through the hop before it and no other way (the
+            # rules pass its handshake nowhere else). So that is where the host route goes, whatever
+            # this tunnel's own routes or anyone else's cover; and a hop before that does not carry
+            # the address is said here, not left to show as a hop that never connects.
+            through = carrier.hop.adapter
+            found = _json(_run("ip", "-j", "route", "get", ip)[1])
+            path = found[0] if found and isinstance(found[0], dict) else {}
+            via: list[str] = []
+            if path.get("dev") == through:
+                via = ["via", str(path["gateway"])] if path.get("gateway") else []
+            elif not carrier.carries(target):
+                return (
+                    f"the endpoint {ip} is not reached through {through}, the VPN before this one "
+                    f"('{carrier.hop.name}'): that VPN must carry the address (its AllowedIPs, or a route its server pushes)"
+                )
+            if error := step("ip", "route", "replace", pinned, *via, "dev", through):
+                return f"could not pin the route to the endpoint {ip} through {through}: {error}"
+            self._pinned = pinned
+        elif any(target in net for net in profile.allowed if net.version == target.version):
+            # The first hop: the endpoint stays on the path it has now, whatever the tunnel's own routes cover.
             found = _json(_run("ip", "-j", "route", "get", ip)[1])
             path = found[0] if found else {}
             if not path.get("dev"):
                 return f"no route to the endpoint {ip}"
-            pinned = f"{ip}/{target.max_prefixlen}"
             via = ["via", str(path["gateway"])] if path.get("gateway") else []
             if error := step("ip", "route", "replace", pinned, *via, "dev", str(path["dev"])):
                 return f"could not pin the route to the endpoint {ip}: {error}"
@@ -886,13 +1239,22 @@ class WireGuardTunnel(Tunnel):
             if route.get("protocol") == "kernel" and route.get("dev") != adapter:
                 with contextlib.suppress(ValueError):
                     own.append(ipaddress.ip_network(str(route.get("dst")), strict=False))
+        # A hop that carries others keeps its routes under theirs: heavier the further it is from
+        # the last hop, so `replace` (which matches the metric too) never takes another hop's route
+        # away and the last hop's win for as long as it is up. The last hop's are plain.
+        weight = ["metric", str(10 * self.rank)] if self.rank else []
         for net in profile.allowed:
             # "everything" goes in as two halves: they win over the default route without removing it
             for part in net.subnets() if net.prefixlen == 0 else [net]:
                 if any(part.version == mine.version and part.subnet_of(mine) for mine in own):
                     self.log.append(f"[gate] {part} not routed into {adapter}: this machine sits on that network")
                     continue
-                if error := step("ip", "route", "replace", str(part), "dev", adapter):
+                if str(part) == self._pinned:
+                    # the peer's own address, listed by itself: this route would take the place of
+                    # the host route above and send the tunnel's packets into the tunnel
+                    self.log.append(f"[gate] {part} not routed into {adapter}: it is the endpoint")
+                    continue
+                if error := step("ip", "route", "replace", str(part), "dev", adapter, *weight):
                     return f"could not route {part} into {adapter}: {error}"
         return ""
 
@@ -927,10 +1289,20 @@ class WireGuardTunnel(Tunnel):
         self.connected = connected
 
 
+def _in_place(listing: str, wanted: str) -> bool:
+    """Does the table the kernel holds look like the one the gate last loaded? A table is loaded
+    whole or not at all, so this is not a comparison line by line: the drop policy is there, and
+    so is every adapter the rules name (each hop of a chain, each pivot). A table that fails this
+    is one somebody else emptied or rewrote, and it is loaded again."""
+    return "policy drop" in listing and all(f'"{name}"' in listing for name in set(re.findall(r'"([^"]+)"', wanted)))
+
+
 class Gate:
     """Installs the ruleset, runs the VPN hops, and keeps both matching the active engagement file."""
 
-    def __init__(self, settings: Settings, run_dir: Path = Path("/run/th-gate")) -> None:
+    def __init__(
+        self, settings: Settings, run_dir: Path = Path("/run/th-gate"), resolv_conf: Path = Path("/etc/resolv.conf")
+    ) -> None:
         self.settings = settings
         self.engagement_dir = resolve_engagement_dir(settings)
         self.scope_path = self.engagement_dir / "scope.yaml"
@@ -945,6 +1317,8 @@ class Gate:
         self._generation = 0  # goes up whenever the rules or a VPN connection changed
         self._blocked_before = 0  # packets stopped by rulesets that have since been replaced
         self.pivots = PivotManager(run_dir=run_dir, proxy_bin=settings.ligolo_proxy_bin)
+        self.resolver = Resolver(resolv_conf, run_dir / "resolv.conf.before")
+        self._host_resolvers_closed = False  # the rules now installed drop the resolvers from before
 
     def refresh(self) -> dict:
         """Read the selection, (re)install the rules if needed, look after the VPNs, report. Never raises."""
@@ -965,18 +1339,85 @@ class Gate:
         return (str(eng_dir), hop, mtime_ns(hop.config), mtime_ns(hop.auth))
 
     def _sync_tunnels(self, chain: list[Hop]) -> None:
-        wanted = {hop.name: (hop, self._hop_signature(hop, self.engagement_dir)) for hop in chain}
-        for name, tunnel in list(self.tunnels.items()):
-            pair = wanted.get(name)
-            if pair is None or self._tunnel_sig.get(name) != pair[1]:
+        # What a hop is includes every hop before it: it is dialled through them, so when one of
+        # them changes (or the order does) it is not the same tunnel any more and starts over.
+        wanted: dict[str, tuple] = {}
+        rides: tuple = ()
+        for hop in chain:
+            rides = (*rides, self._hop_signature(hop, self.engagement_dir))
+            wanted[hop.name] = rides
+        # self.tunnels is kept in the order the hops are dialled in; they come down last first
+        for name, tunnel in reversed(list(self.tunnels.items())):
+            if self._tunnel_sig.get(name) != wanted.get(name):
                 tunnel.stop()
                 del self.tunnels[name]
                 self._tunnel_sig.pop(name, None)
+        kept, self.tunnels = self.tunnels, {}
         for hop in chain:
-            if hop.name not in self.tunnels:
+            tunnel = kept.get(hop.name)
+            if tunnel is None:
                 kind = WireGuardTunnel if hop.type == "wireguard" else Tunnel
-                self.tunnels[hop.name] = kind(hop, self.engagement_dir, self.run_dir)
-                self._tunnel_sig[hop.name] = wanted[hop.name][1]
+                tunnel = kind(hop, self.engagement_dir, self.run_dir)
+                self._tunnel_sig[hop.name] = wanted[hop.name]
+            self.tunnels[hop.name] = tunnel
+
+    def _lookups(
+        self, egress: EgressConfig, scope: ScopeEngine | None, order: list[Tunnel], interface: str | None
+    ) -> tuple[DnsRule | None, dict]:
+        """Which resolvers the namespace asks now: writes the resolver file to match and returns
+        what the rules must do about port 53, with the account of it for the operator.
+
+        interface: the egress adapter when it may be used, else None. Never a reason for nothing
+        to leave: an engagement whose resolvers cannot be asked still works by address."""
+        state: dict = {"servers": [], "applied": False, "source": "", "problem": "", "left_out": []}
+        if scope is None:  # the engagement file cannot be read: what the gate holds stays shut
+            if not self.resolver.held():
+                return None, state
+            state["problem"] = self.resolver.hold([], "") or "the scope file cannot be read, so no name is looked up"
+            return DnsRule(), state
+        if not egress.dns:
+            state["problem"] = self.resolver.release()
+            return None, state
+        if egress.dns == ["profile"]:
+            last = order[-1]
+            candidates = last.resolvers()
+            state["source"] = f"the profile of '{last.hop.name}' (DNS =)"
+        else:
+            candidates, state["source"] = list(egress.dns), "scope.yaml (egress.dns)"
+        left_out: list[str] = [f"{address}: three resolvers at most" for address in candidates[3:]]
+        control = ipaddress.ip_network(self.control_net, strict=False) if self.control_net else None
+        approved: list[str] = []
+        for address in candidates[:3]:
+            ip = ipaddress.ip_address(address)
+            if control is not None and ip.version == control.version and ip in control:
+                left_out.append(f"{address}: on the control network")
+            elif scope.evaluate(address, ActionClass.passive).tier is not Tier.in_scope:
+                left_out.append(f"{address}: not in scope (in_scope), so no name is sent to it")
+            else:
+                approved.append(address)
+        usable: list[str] = []
+        if interface and approved:
+            routes = _json(_run("ip", "-j", "route", "show")[1]) + _json(_run("ip", "-j", "-6", "route", "show")[1])
+            for address in approved:
+                wrong = route_problems([address], routes, interface)
+                if wrong:
+                    left_out.append(wrong[0])
+                else:
+                    usable.append(address)
+        problem = self.resolver.hold(usable, interface or "")
+        if problem:
+            usable = []
+        elif not interface:
+            problem = "the egress adapter is not up, so no name is looked up"
+        elif not candidates:
+            problem = f"{state['source']} names no resolver address"
+        elif not approved:
+            problem = "no resolver may be asked"
+        elif not usable:
+            problem = f"no resolver is routed through {interface}"
+        state.update(servers=usable, applied=bool(usable), problem=problem, left_out=left_out)
+        closed = [s for s in self.resolver.servers_before() if ipaddress.ip_address(s).is_loopback] if usable else []
+        return DnsRule(allowed=(*scope.config.in_scope.cidrs, *approved), closed=tuple(closed)), state
 
     def _refresh(self) -> dict:
         self.engagement_dir = resolve_engagement_dir(self.settings)
@@ -1004,9 +1445,17 @@ class Gate:
         carriers: list[tuple[str | None, str, int, str]] = []
         previous: Tunnel | None = None
         order = [self.tunnels[hop.name] for hop in egress.chain]
+        # While the resolver file is the gate's it names the engagement's resolvers or none, and
+        # neither is to be asked where the first VPN is: the gate asks the resolvers from before
+        # itself. While the rules drop those too, the question waits for the round that opens them.
+        lookup = None
+        if self.resolver.held():
+            lookup = self.resolver.refuse if self._host_resolvers_closed else self.resolver.lookup
         for index, tunnel in enumerate(order):
+            tunnel.carrier = previous
+            tunnel.rank = len(order) - 1 - index
             if not tunnel.alive() and (index == 0 or (previous is not None and ready(previous))):
-                tunnel.prepare(may_look_up=index == 0)
+                tunnel.prepare(may_look_up=index == 0, lookup=lookup)
             carriers += [(previous.hop.adapter if previous else None, ip, port, proto) for ip, port, proto in tunnel.remotes]
             previous = tunnel
 
@@ -1023,9 +1472,9 @@ class Gate:
         for tunnel in order:
             if tunnel.problem:
                 state = "failed"
-            elif ready(tunnel):
+            elif carried and ready(tunnel):
                 state = "connected"
-            elif not carried:
+            elif not carried:  # also a hop that still answers while the one before it is down: it is on its way down
                 state = "waiting for the hop before it"
             else:
                 state = "connecting"
@@ -1038,12 +1487,16 @@ class Gate:
                 "state": state,
                 "problem": tunnel.problem,
                 "remotes": [f"{ip}:{port}/{proto}" for ip, port, proto in tunnel.remotes],
-                "removed_from_profile": sorted(set(tunnel.removed)),
+                # a DNS = line the engagement file asked for (egress.dns: profile) is not left out
+                "removed_from_profile": sorted(
+                    set(tunnel.removed)
+                    - ({"DNS"} if egress.dns == ["profile"] and tunnel is order[-1] and tunnel.resolvers() else set())
+                ),
                 "restarts": tunnel.restarts,
                 "log": list(tunnel.log)[-6:],
                 **describe(tunnel.hop.adapter),
             })
-            carried = ready(tunnel)
+            carried = carried and ready(tunnel)
 
         interface, problem = resolve_adapter(selected, interfaces)
         problem = scope_problem or chain_problem or problem
@@ -1059,34 +1512,52 @@ class Gate:
         self.pivots.reconcile(scope_engine, interfaces, self.control_net)
         pivot_specs = self.pivots.rule_specs()
 
-        wanted = ruleset(allowed, self.control_net, by_network, carriers, [t.hop.adapter for t in order], pivot_specs)
+        # The resolver file before the rules: a name asked in between goes to a resolver the
+        # engagement named or to none, under either set of rules.
+        dns_rule, dns_state = self._lookups(egress, scope_engine, order, allowed)
+
+        wanted = ruleset(
+            allowed, self.control_net, by_network, carriers, [t.hop.adapter for t in order], pivot_specs, dns=dns_rule
+        )
         code, listing, _ = _run("nft", "list", "table", "inet", TABLE)
-        signature = (wanted, tuple(t.connected for t in order))
+        signature = (wanted, tuple(t.connected for t in order), tuple(dns_state["servers"]))
         if signature != self._signature:
             self._generation += 1
             self._signature = signature
-        if wanted != self._applied or code != 0 or "policy drop" not in listing:
+        if wanted != self._applied or code != 0 or not _in_place(listing, wanted):
             self._blocked_before += _blocked_now()  # replacing the table resets its counter
             code, _, error = _run("nft", "-f", "-", stdin=wanted)
             if code != 0:
                 self._applied = None
-                for tunnel in order:  # no rules, no VPNs
+                for tunnel in reversed(order):  # no rules, no VPNs: the last hop first
                     tunnel.stop()
                 self.pivots.stop_all()
+                if self.resolver.held():  # ... and no resolver
+                    self.resolver.hold([], "")
                 self.state = {
                     "locked": False, "selected": selected, "interface": interface, "generation": self._generation,
                     "problem": f"could not install the firewall rules: {error.strip()[:300]}",
                 }
                 return self.state
             self._applied = wanted
+        self._host_resolvers_closed = bool(dns_rule and dns_rule.closed)
 
-        # Rules first, then the VPNs: each one starts only when the hop that carries it is up.
+        # Rules first, then the VPNs. A hop that is overdue, or whose carrier is not up, comes down,
+        # and so does every hop it carries: the last one first, so none is left dialling through a
+        # tunnel that is already gone.
+        ending: list[Tunnel] = []
+        carried = True
+        for tunnel in order:
+            if tunnel.overdue() or (tunnel.alive() and not carried):
+                ending.append(tunnel)
+            carried = ready(tunnel) and tunnel not in ending
+        for tunnel in reversed(ending):
+            tunnel.stop()
+            tunnel.restarts += 1
+        # ... and each one starts only when the hop that carries it is up.
         previous = None
         for tunnel in order:
             carried = previous is None or ready(previous)
-            if tunnel.overdue() or (tunnel.alive() and not carried):
-                tunnel.stop()
-                tunnel.restarts += 1
             if carried and not tunnel.alive() and tunnel.remotes and not tunnel.problem:
                 tunnel.start()
             previous = tunnel
@@ -1098,6 +1569,7 @@ class Gate:
             "addresses": describe(interface)["addresses"],
             "problem": problem,
             "chain": chain,
+            "dns": dns_state,
             "pivots": self.pivots.views(interfaces),
             "pivot_fingerprint": self.pivots.cert.fingerprint,
             "blocked_packets": self._blocked_before + _blocked_now(),
@@ -1183,8 +1655,9 @@ class Gate:
 
     def close(self) -> None:
         self.pivots.close()
-        for tunnel in self.tunnels.values():
+        for tunnel in reversed(list(self.tunnels.values())):  # the last hop first
             tunnel.stop()
+        self.resolver.release()
 
 
 class _PivotListenerBody(BaseModel):

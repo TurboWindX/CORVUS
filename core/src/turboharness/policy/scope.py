@@ -205,9 +205,44 @@ class EgressConfig(BaseModel):
 
     adapter: str | None = None  # interface name ("tun0") or a network the adapter has an address in
     chain: list[Hop] = Field(default_factory=list)  # VPNs the gate runs; tools use the last one
+    # Resolvers inside the engagement, asked through the adapter and no other way: up to three
+    # addresses, or the one word "profile" (the DNS = line of the last hop's WireGuard profile).
+    # Left out: the resolver file is not touched.
+    dns: list[str] = Field(default_factory=list)
+
+    @field_validator("dns", mode="before")
+    @classmethod
+    def _one_or_many(cls, value: object) -> object:
+        if value is None:
+            return []
+        return [value] if isinstance(value, str) else value
+
+    @field_validator("dns")
+    @classmethod
+    def _resolvers(cls, values: list[str]) -> list[str]:
+        values = [value.strip() for value in values if value.strip()]
+        if [value.lower() for value in values] == ["profile"]:
+            return ["profile"]
+        out: list[str] = []
+        for value in values:
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                raise ValueError(
+                    "egress.dns: addresses of resolvers (10.0.0.53), or the one word 'profile'"
+                ) from None
+            if address.is_loopback or address.is_unspecified or address.is_multicast or address.is_link_local:
+                raise ValueError(f"egress.dns: {address} is not the address of a resolver inside the engagement")
+            if str(address) not in out:
+                out.append(str(address))
+        if len(out) > 3:
+            raise ValueError("egress.dns: three resolvers at most (a resolver file takes no more)")
+        return out
 
     @model_validator(mode="after")
     def _chain(self) -> EgressConfig:
+        if self.dns == ["profile"] and (not self.chain or self.chain[-1].type != "wireguard"):
+            raise ValueError("egress.dns: 'profile' needs a chain whose last hop is WireGuard (its profile's DNS = line)")
         if not self.chain:
             return self
         if len(self.chain) > 4:
