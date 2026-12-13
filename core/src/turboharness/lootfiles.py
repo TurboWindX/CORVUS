@@ -53,6 +53,7 @@ import re
 import struct
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from typing import BinaryIO
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -74,14 +75,17 @@ class FileStoreError(ValueError):
 
 
 def _nonce(prefix: bytes, index: int) -> bytes:
+    """The AES-GCM nonce for chunk `index`: the file's 8-byte prefix followed by the index as 4 bytes."""
     return prefix + struct.pack(">I", index)
 
 
 def _aad(item_id: str, index: int, last: bool) -> bytes:
+    """Additional authenticated data for a chunk: domain, item id, index, and whether it is the last."""
     return AAD_DOMAIN + b"\0" + item_id.encode("ascii") + struct.pack(">QB", index, 1 if last else 0)
 
 
 def _check_id(item_id: str) -> str:
+    """Validate an item id and return it; raises FileStoreError when it is not letters, digits and dashes."""
     if not _ID.match(item_id or ""):
         raise FileStoreError("an item's id: letters, digits and dashes only")
     return item_id
@@ -94,10 +98,12 @@ class FileStore:
     of an engagement."""
 
     def __init__(self, directory: Path, key: Callable[[], bytes]) -> None:
+        """Open the store over `directory`; `key` returns the depot key used to seal and open files."""
         self.directory = Path(directory)
         self._key = key
 
     def _path(self, item_id: str) -> Path:
+        """The sealed file's path for an id, under the subdirectory named by the id's last two characters."""
         item_id = _check_id(item_id)
         return self.directory / item_id[-2:] / f"{item_id}.blob"
 
@@ -151,7 +157,10 @@ class FileStore:
         return {"size": total, "sha256": digest.hexdigest(), "chunks": count}
 
     @staticmethod
-    def _write(out, aead: AESGCM, prefix: bytes, item_id: str, block: bytes, index: int, *, last: bool) -> None:
+    def _write(
+        out: BinaryIO, aead: AESGCM, prefix: bytes, item_id: str, block: bytes, index: int, *, last: bool
+    ) -> None:
+        """Seal one chunk with its nonce and AAD, then write its length and ciphertext to `out`."""
         sealed = aead.encrypt(_nonce(prefix, index), block, _aad(item_id, index, last))
         out.write(_LENGTH.pack(len(sealed)))
         out.write(sealed)
@@ -176,6 +185,7 @@ class FileStore:
         return self._chunks(item_id, size, sha256)
 
     def _chunks(self, item_id: str, size: int, sha256: str = "") -> Iterator[bytes]:
+        """Yield the plain chunks of a sealed file after checking its header, every chunk, its end and digests."""
         path = self._path(item_id)
         try:
             stored = open(path, "rb")
@@ -219,6 +229,7 @@ class FileStore:
 
     @staticmethod
     def _open(aead: AESGCM, prefix: bytes, item_id: str, index: int, body: bytes, *, last: bool) -> bytes:
+        """Open one chunk with its nonce and AAD; raises FileStoreError when the chunk does not authenticate."""
         try:
             return aead.decrypt(_nonce(prefix, index), body, _aad(item_id, index, last))
         except Exception as exc:  # the library's own error (InvalidTag): its text says nothing we want
@@ -227,6 +238,7 @@ class FileStore:
     # -- housekeeping ----------------------------------------------------------------------
 
     def exists(self, item_id: str) -> bool:
+        """Whether a sealed file for the id is on disk."""
         with contextlib.suppress(FileStoreError):
             return self._path(item_id).is_file()
         return False
@@ -248,6 +260,7 @@ class FileStore:
         return sum(path.stat().st_size for path in self._blobs())
 
     def ids(self) -> list[str]:
+        """The ids of the sealed files present, sorted."""
         return sorted(path.stem for path in self._blobs())
 
     def leftovers(self) -> list[Path]:
@@ -257,6 +270,7 @@ class FileStore:
         return sorted(path for path in self.directory.glob("*/*.part") if path.is_file())
 
     def _blobs(self) -> list[Path]:
+        """Every sealed file under the directory that has a valid id name."""
         if not self.directory.is_dir():
             return []
         return [path for path in self.directory.glob("*/*.blob") if _ID.match(path.stem or "") and path.is_file()]

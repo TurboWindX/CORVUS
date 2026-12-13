@@ -75,6 +75,8 @@ _CRYPT = (("$1$", "md5crypt"), ("$5$", "sha256crypt"), ("$6$", "sha512crypt"), (
 
 @dataclass
 class Parsed:
+    """One loot record a parser recognised. Fields are filled as the parser found them."""
+
     kind: str  # password | hash | key | ticket | certificate | token | file | share | other
     value: str = ""
     account: str = ""
@@ -126,6 +128,7 @@ def identify_hash(value: str) -> tuple[str, str, str]:
 
 
 def hashcat_mode(hash_type: str) -> int | None:
+    """The hashcat mode for a hash type, or None when hashcat has no mode for it."""
     return HASH_TYPES.get(hash_type, (None, ""))[0]
 
 
@@ -157,6 +160,7 @@ _SECTIONS = (
 
 
 def _account_tags(user: str) -> list[str]:
+    """Tags for an account name: machine for a `$` name (also before `_historyN`), history for a history row."""
     tags = []
     if user.endswith("$") or _HISTORY.sub("", user).endswith("$"):
         tags.append("machine")
@@ -229,6 +233,7 @@ def _dump_line(text: str, section: str, marker: str, cleartext: bool) -> list[Pa
 
 
 def _section_of(header: str, current: str) -> str:
+    """The secretsdump section named by a `[*]` header, or current when the header names none."""
     low = header.lower()
     if "dumping" in low or "grabbed" in low:
         for needle, name in _SECTIONS:
@@ -239,6 +244,7 @@ def _section_of(header: str, current: str) -> str:
 
 
 def parse_secretsdump(text: str, cleartext: bool = True) -> list[Parsed]:
+    """Parse secretsdump-style output; returns one Parsed per recognised record with its 1-based line."""
     out, section, marker = [], "", ""
     for number, raw in enumerate(text.splitlines(), 1):
         line = _ANSI.sub("", raw).strip()
@@ -284,6 +290,7 @@ _NXC_TAIL = re.compile(r"\s+(?:\((?:Pwn3d!|admin|Guest)\)|(?:Linux|Windows)?\s*-
 
 
 def parse_netexec(text: str) -> list[Parsed]:
+    """Parse NetExec output; returns Parsed records for working sessions and for hashes or passwords per host."""
     out, section = [], {}
     for number, raw in enumerate(text.splitlines(), 1):
         match = _NXC.search(_ANSI.sub("", raw).rstrip())
@@ -342,11 +349,23 @@ _UNC_HOST = re.compile(r"^\\\\([^\\]+)\\")
 
 
 def _unc_host(path: str) -> list[str]:
+    """The host part of a UNC path as a one-element list, or an empty list when the path is not UNC."""
     match = _UNC_HOST.match(path)
     return [match.group(1)] if match else []
 
 
-def _snaffler_file(triage, rule, access, matched, size, modified, path, context, who) -> Parsed:
+def _snaffler_file(
+    triage: str,
+    rule: str,
+    access: str,
+    matched: str,
+    size: str,
+    modified: str,
+    path: str,
+    context: str,
+    who: str,
+) -> Parsed:
+    """Build a Parsed file record from the fields of a Snaffler File line; value is the context, label the path."""
     path = path.replace("#_as_#", " (as ") + (")" if "#_as_#" in path else "")
     return Parsed(
         "file",
@@ -360,6 +379,7 @@ def _snaffler_file(triage, rule, access, matched, size, modified, path, context,
 
 
 def parse_snaffler(text: str) -> list[Parsed]:
+    """Parse Snaffler plain, TSV or JSON-log output; returns Parsed records for files, shares and directories."""
     lines = text.splitlines()
     if text.lstrip().startswith("{"):  # JSON log: {"entries": [{"message": "<the plain line>"}, ...]}
         try:
@@ -416,11 +436,13 @@ _CERTIPY_FILE = re.compile(
 
 
 def _split_upn(who: str) -> tuple[str, str]:
+    """Split user@realm at the first @; returns (account, realm), with realm empty when there is no @."""
     account, _, realm = who.partition("@")
     return account, realm
 
 
 def parse_certipy(text: str) -> list[Parsed]:
+    """Parse Certipy output; returns Parsed records for recovered NT hashes and for saved files."""
     out, principal = [], ""
     for number, raw in enumerate(text.splitlines(), 1):
         line = _ANSI.sub("", raw)
@@ -445,6 +467,7 @@ def parse_certipy(text: str) -> list[Parsed]:
 # -- entry point ------------------------------------------------------------
 
 def detect(text: str) -> str:
+    """Name the parser that fits the text: snaffler, certipy, netexec, secretsdump or hashes."""
     sample = "\n".join(text.splitlines()[:400])
     if re.search(r"\[(File|Share|Dir)\][ \t]+\{?\w+", sample) and "@" in sample:
         return "snaffler"
