@@ -4870,3 +4870,14 @@ table.scope td {
   min-width: 220px;
   background: var(--bg);
 }
+
+.lab-tab { display: grid; gap: 16px; max-width: 1080px; }
+.lab-panel { min-width: 0; margin: 0; padding: 18px; border: 1px solid var(--line); background: var(--panel); }
+.lab-panel legend { padding: 0 6px; font-weight: 600; }
+.lab-fields { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+.lab-panel label { display: grid; gap: 5px; color: var(--muted); }
+.lab-panel input, .lab-panel select { min-width: 0; }
+.lab-panel code { overflow-wrap: anywhere; }
+.lab-panel table { width: 100%; margin-bottom: 16px; }
+.lab-actions { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.lab-cert { background: var(--panel-soft); padding: 12px; margin-bottom: 12px; }

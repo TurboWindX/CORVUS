@@ -422,6 +422,22 @@ export interface Engagement {
   scope: Record<string, { cidrs: string[]; domains: string[] }>;
 }
 
+export interface LabConfig {
+  base_url: string;
+  user_id: string;
+  cert_sha256: string;
+  has_api_key: boolean;
+}
+
+export interface LabRange {
+  testing: boolean;
+  vms: { name: string; ip: string | null; os: string | null; poweredOn: boolean | null; proxmoxID: number }[];
+}
+
+export interface LabSnapshots {
+  snapshots: { name: string; vmid: number; vmname: string }[];
+}
+
 export interface NetworkInfo {
   vantage: {
     id: string;

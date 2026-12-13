@@ -12,6 +12,7 @@ import { EvidenceTab } from "./EvidenceTab";
 import { FindingsTab } from "./FindingsTab";
 import { collectLeftOpen } from "./leftopen";
 import { LeftOpenTab } from "./LeftOpenTab";
+import { LabTab } from "./LabTab";
 import { BrandMark, CollapseIcon, NavIcon } from "./NavIcons";
 import { deriveNavIndicators, NavIndicator } from "./navstatus";
 import { NetworkTab } from "./NetworkTab";
@@ -37,6 +38,7 @@ const TABS = [
   "Scope",
   "Assistant",
   "Network",
+  "Lab",
   "Autonomy",
 ] as const;
 type Tab = (typeof TABS)[number];
@@ -47,7 +49,7 @@ const NAV_GROUPS: { label: string; items: readonly Tab[] }[] = [
   { label: "Intel & Loot", items: ["Paths", "Depot", "Cracking"] },
   { label: "Audit", items: ["Coverage", "Advisories", "Findings", "Evidence"] },
 ];
-const FOOTER_TABS: readonly Tab[] = ["Scope", "Assistant", "Network", "Autonomy"];
+const FOOTER_TABS: readonly Tab[] = ["Scope", "Assistant", "Network", "Lab", "Autonomy"];
 const PAGE_SUBTITLE: Partial<Record<Tab, string>> = {
   Plans: "Approval queue and execution history across every playbook",
   Relay: "Live NTLM relay listeners, coercions, and captured writes",
@@ -583,6 +585,7 @@ export function App() {
                     )}
                     {tab === "Assistant" && <AssistantTab act={act} signedIn={signedIn} />}
                     {tab === "Network" && <NetworkTab scope={engagement.data?.scope} act={act} signedIn={signedIn} />}
+                    {tab === "Lab" && <LabTab signedIn={signedIn} engagementKind={engagement.data?.kind} />}
                     {tab === "Autonomy" && <AutonomyTab act={act} signedIn={signedIn} engagement={engagement.data} />}
                     {tab === "Evidence" && <EvidenceTab act={act} signedIn={signedIn} />}
                   </TabBoundary>

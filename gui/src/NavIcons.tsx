@@ -41,6 +41,11 @@ export function CollapseIcon({ collapsed }: { collapsed: boolean }) {
 }
 
 const ICONS: Record<string, () => ReactElement> = {
+  Lab: () => (
+    <svg {...base}>
+      <path d="M9 3h6m-5 0v6L4 19a1.3 1.3 0 0 0 1.1 2h13.8a1.3 1.3 0 0 0 1.1-2L14 9V3M7 15h10" />
+    </svg>
+  ),
   Workspace: () => (
     <svg {...base}>
       <rect x="3" y="3" width="8" height="8" rx="1.5" />
