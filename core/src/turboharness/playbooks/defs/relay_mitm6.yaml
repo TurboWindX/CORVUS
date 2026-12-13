@@ -1,0 +1,36 @@
+# Relay scenarios are not run through PlaybookEngine steps (a relay is a persistent listener, not a
+# one-shot plan); this def exists so the id "relay:mitm6" is a LOADABLE playbook that an autonomy
+# mandate can list (and that the "relay" umbrella entry covers). steps is empty by design.
+id: "relay:mitm6"
+title: "mitm6: DHCPv6 / WPAD poisoning feeding the relay"
+description: >
+  Poison DHCPv6 and Router Advertisements on the approved segment, answering DNS for explicit
+  domains so Windows hosts resolve WPAD to us and authenticate to the relay listener run beside it.
+  The poisoning is active network state: it is in Left open until relay_stop or the kill switch,
+  and its leases expire within five minutes after the process ends.
+action_class: intrusive
+tradecraft:
+  when: >
+    When a relay listener is already up (or will be) and the victims are Windows hosts whose
+    IPv6 is enabled with DHCPv6: the default configuration lets mitm6 answer DHCPv6, become their
+    DNS server, and answer only the domains named here. Victims then resolve WPAD to the attacker
+    and send it NTLM; ntlmrelayx -6 -wh wpad captures and relays it. The reference pairs it with
+    responder or a relay of its own; here it is one scenario and the relay is a second session.
+  prerequisites:
+    - "`targets`: the victim addresses/ranges the poisoning is approved for (one to sixty-four, in scope). mitm6 itself cannot filter by IP: this is the approved segment, and the gate's interface is the one its egress lock names."
+    - "`mitm6_domains`: one to eight explicit DNS domains it may answer (the -d allowlist). A wildcard, an empty list or an IP is refused."
+    - "`listener_ip`: an address on the runner's target-side interface (mitm6 -4/-6 sends from it). `timeout_s` (default 600, 30..3600) bounds the poisoning."
+    - "A relay listener beside it: scenario smb_dump/ldap_* with `-6` and a WPAD host is the tool's own pair; in this harness run the relay session, then this one. Only one mitm6 at a time; it conflicts with responder_poison (both answer names)."
+  selection:
+    - "`scenario` is `mitm6`; `relay_target` is optional and, when given, is the host mitm6 impersonates for Kerberos DNS relay (-r). No other scenario option is accepted."
+    - "The domains are an ALLOWLIST, not a discovery list: name the AD domains whose WPAD queries are to be answered, and nothing else."
+    - "Bounded life: the runner wraps it in `timeout timeout_s`; relay_stop and the kill switch kill it sooner. Do not rely on the timeout for cleanup."
+  chain:
+    - "Run the relay listener first (`relay_start` with smb_dump or ldap_*), then this session. Victims authenticate to the relay listener; its own `relay_stop` collects the loot."
+    - "`relay_status` says whether it is still poisoning (`poisoning`) and whether it has answered anything (`landed`)."
+  cautions:
+    - "Poisoning is segment-wide at layer 2 even though the victims were approved as ranges; say so in the report. The gate's egress interface is the fence: nothing is sent outside it."
+    - "It changes IPv6/DNS behaviour on hosts: leases and cached answers clear within minutes of the stop, but a host that relied on the rogue DNS is briefly affected. Prefer a bounded `timeout_s` on sensitive networks."
+    - "It does not steal or relay anything itself: with no relay listener beside it, it only breaks name resolution for the named domains until it stops."
+    - "Nothing here has been run against a real Windows segment: the argv is verified from mitm6's help/source, and this file is the first wiring."
+steps: []

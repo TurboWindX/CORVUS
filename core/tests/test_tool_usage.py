@@ -59,7 +59,7 @@ USES = {
     "spray": ["nxc smb", "nxc ldap", "nxc winrm", "nxc mssql"],
     "gpp": ["nxc smb"], "spider": ["nxc smb"], "dcsync": ["nxc smb"],
     "lsass": ["nxc smb"], "dpapi": ["nxc smb"], "nopac": ["nxc smb"], "zerologon": ["nxc smb"],
-    "relay": ["nxc smb", "ntlmrelayx.py", "krbrelayx.py"],
+    "relay": ["nxc smb", "ntlmrelayx.py", "krbrelayx.py", "mitm6"],
     "responder": ["Responder.py"],
     "ticketer": ["ticketer.py"], "trust_abuse": ["raiseChild.py"],
     "secretsdump": ["nxc smb", "secretsdump.py"],  # both routes the recipe lists

@@ -335,3 +335,45 @@ def test_krbrelayx_parser_reads_the_principals_and_saved_names_and_keeps_no_byte
     assert parsed["saved"] == ["DC01$@CORP.LOCAL_krbtgt@CORP.LOCAL.ccache"]
     assert "Ciphertext integrity failed" in parsed["error"]
     assert relay.ticket_name_parts("DC01$@CORP.LOCAL_krbtgt@CORP.LOCAL.ccache") == ("DC01$", "CORP.LOCAL")
+
+
+# -- mitm6: DHCPv6/WPAD poisoning that feeds the relay -----------------------------------------
+
+def _mitm6(**kw):
+    base = dict(scenario=relay.Scenario.mitm6, listener_ip="10.0.0.99",
+                targets=["10.0.0.0/24"], mitm6_domains=["corp.example"], timeout_s=120)
+    base.update(kw)
+    return relay.RelayStartSpec(**base)
+
+
+def test_mitm6_argv_answers_only_the_named_domains_on_the_gated_interface():
+    argv = relay.build_mitm6_argv(_mitm6(relay_target="10.0.0.5"), interface="eth1")
+    assert argv == ["timeout", "120", "mitm6", "-i", "eth1", "-v", "-4", "10.0.0.99",
+                    "-d", "corp.example", "-l", "corp.example", "-r", "10.0.0.5"]
+    assert relay.build_mitm6_argv(_mitm6(relay_target=""), interface="eth1")[-2:-1] == ["-l"]
+    assert "mitm6" in relay.render_mitm6_command(_mitm6(), interface="eth1")
+
+
+def test_mitm6_is_a_poisoner_with_no_relay_uri():
+    spec = _mitm6()
+    with pytest.raises(ValueError, match="no relay target URI"):
+        spec.target_uri()
+    with pytest.raises(ValueError, match="own builders"):
+        relay.build_relay_argv(spec, output_base="/w/loot")
+    assert spec.action_class() == relay.ACTION_CLASS
+
+
+def test_mitm6_refuses_wildcards_unscoped_or_empty_domains_and_other_options():
+    for over in ({"mitm6_domains": []}, {"mitm6_domains": ["*"]}, {"mitm6_domains": ["corp"]},
+                 {"mitm6_domains": ["10.0.0.1"]}, {"mitm6_domains": ["corp.example", "CORP.EXAMPLE"]},
+                 {"mitm6_domains": [f"d{n}.example" for n in range(9)]},
+                 {"targets": []}, {"names": ["WPAD"]}, {"wpad": True},
+                 {"pivot_id": "pivot-1"}, {"command": "whoami"}):
+        with pytest.raises(ValueError):
+            _mitm6(**over)
+    with pytest.raises(ValueError, match="option of scenario mitm6"):
+        relay.RelayStartSpec(relay_target="10.0.0.5", scenario=relay.Scenario.smb_dump,
+                             listener_ip="10.0.0.99", mitm6_domains=["corp.example"])
+    with pytest.raises(ValueError, match="krbrelayx or mitm6"):
+        relay.RelayStartSpec(relay_target="10.0.0.5", scenario=relay.Scenario.smb_dump,
+                             listener_ip="10.0.0.99", timeout_s=60)

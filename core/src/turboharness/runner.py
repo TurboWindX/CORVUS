@@ -2550,6 +2550,10 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                            "LAPS passwords" in rec["stdout"], "gMSA passwords" in rec["stdout"],
                            "Executing SQL:" in rec["stdout"], "DONE - attack finished" in rec["stdout"]]),
         }
+        if rec.get("scenario") == relay.Scenario.mitm6.value:
+            status["poisoning"] = rec["status"] == "listening"
+            status["landed"] = status["landed"] or any(
+                marker in rec["stdout"] for marker in ("Sent spoofed reply", "Sent SOA reply"))
         if rec.get("scenario") == "krbrelayx":
             # principals and services only: the ticket bytes are never read for a status poll
             caught = relay.parse_krbrelayx(rec["stdout"])
@@ -3105,7 +3109,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     def _relay_targets(req: relay.RelayStartSpec) -> list[str]:
         """The addresses checked before a listener comes up: a relay's target; a Responder
         session's targets, which may be ranges (each written back as a strict network: no host bits)."""
-        if responder.is_responder(req.scenario.value):
+        if responder.is_responder(req.scenario.value) or req.scenario is relay.Scenario.mitm6:
             out = []
             for target in req.targets:
                 try:
@@ -3161,8 +3165,12 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         if len([r for r in relays.values() if r["status"] == "listening"]) >= settings.max_parallel_jobs:
             raise HTTPException(429, "too many listeners running")
         mode = responder.mode_of(request.scenario.value)
-        if mode or any(responder.is_responder(str(r.get("scenario"))) and r["status"] == "listening"
-                       for r in relays.values()):
+        mitm6 = request.scenario is relay.Scenario.mitm6
+        if mitm6 and any(str(r.get("scenario")) == relay.Scenario.mitm6.value and r["status"] == "listening"
+                         for r in relays.values()):
+            raise HTTPException(409, "an mitm6 poisoning session is already up: stop it first. Nothing was started.")
+        if not mitm6 and (mode or any(responder.is_responder(str(r.get("scenario"))) and r["status"] == "listening"
+                                      for r in relays.values())):
             taken = _responder_ports_taken(mode or "")
             if taken:
                 raise HTTPException(409, taken + ". Nothing was started.")
@@ -3188,6 +3196,12 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             except (OSError, ValueError) as exc:
                 _shred(workdir)
                 raise HTTPException(507, f"Responder could not be prepared: {exc}") from exc
+        elif mitm6:
+            try:
+                argv = relay.build_mitm6_argv(request, interface=egress["interface"])
+            except ValueError as exc:
+                _shred(workdir)
+                raise HTTPException(409, str(exc)) from exc
         else:
             argv = relay.build_relay_argv(request, output_base=str(workdir / "loot"))
         try:

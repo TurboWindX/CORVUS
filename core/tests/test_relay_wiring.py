@@ -495,3 +495,40 @@ def test_a_relay_behind_a_perch_needs_an_active_pivot_in_its_cidrs(settings, run
     c.harness.pivots.get(pid).status = __import__("turboharness.pivot_models", fromlist=["PivotStatus"]).PivotStatus.active
     outside = c.post("/api/relay", json={**body, "pivot_listen_addr": "10.9.9.9"}, headers=_h(c))
     assert outside.status_code == 422 and "outside pivot" in outside.text
+
+
+# -- mitm6: governed poisoning feeding the relay -------------------------------------------------
+
+def test_mitm6_poisoning_is_gated_bounded_and_closed_on_stop(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    body = {"scenario": "mitm6", "listener_ip": "10.213.77.2",
+            "targets": ["10.213.77.0/24"], "mitm6_domains": ["corp.example"], "timeout_s": 120}
+    session = c.post("/api/relay", json=body, headers=_h(c))
+    assert session.status_code == 200, session.text
+    session = session.json()
+    assert session["status"] == "pending_approval" and session["playbook"] == "relay:mitm6"
+    assert runner.relay_specs == {}
+    sid = session["id"]
+    assert c.post(f"/api/relay/{sid}/approve", headers=_h(c)).status_code == 200
+    started = next(spec for spec in runner.relay_specs.values() if spec.scenario.value == "mitm6")
+    assert started.targets and all(t.startswith("10.213.77.") for t in started.targets)
+    assert started.mitm6_domains == ["corp.example"]
+    assert started.timeout_s == 120
+    got = c.get(f"/api/relay/{sid}").json()
+    assert [ch["kind"] for ch in got["changes"]] == ["mitm6_poison"]
+    assert not got["changes"][0]["reverted"]          # Left open while it poisons
+    stopped = c.post(f"/api/relay/{sid}/stop", headers=_h(c)).json()
+    assert stopped["status"] == "stopped" and stopped["changes"][0]["reverted"] is True
+
+
+def test_mitm6_refuses_a_wildcard_or_an_out_of_scope_segment(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    base = {"scenario": "mitm6", "listener_ip": "10.213.77.2", "targets": ["10.213.77.0/24"],
+            "mitm6_domains": ["corp.example"], "timeout_s": 120}
+    wildcard = c.post("/api/relay", json={**base, "mitm6_domains": ["*"]}, headers=_h(c))
+    assert wildcard.status_code == 422
+    outside = c.post("/api/relay", json={**base, "targets": ["192.0.2.0/24"]}, headers=_h(c))
+    assert outside.status_code == 200 and outside.json()["status"] == "blocked"
+    assert runner.relay_specs == {}

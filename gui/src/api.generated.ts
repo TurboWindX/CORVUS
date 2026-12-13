@@ -84,6 +84,7 @@ export interface RelayStartSpec {
   pivot_id: string;
   pivot_listen_addr: string;
   pivot_listen_port: number;
+  mitm6_domains: string[];
   account: string | null;
   salt: string | null;
   timeout_s: number;
@@ -94,7 +95,7 @@ export type RelayStatus = "pending_approval" | "listening" | "stopped" | "blocke
 
 export type RetestVerdict = "reproduced" | "fixed" | "inconclusive";
 
-export type Scenario = "smb_dump" | "smb_exec" | "ldap_rbcd" | "ldap_shadowcred" | "ldap_dump" | "adcs_esc8" | "mssql_query" | "sccm_policies" | "sccm_dp" | "krbrelayx" | "responder_listen" | "responder_capture" | "responder_poison";
+export type Scenario = "smb_dump" | "smb_exec" | "ldap_rbcd" | "ldap_shadowcred" | "ldap_dump" | "adcs_esc8" | "mssql_query" | "sccm_policies" | "sccm_dp" | "krbrelayx" | "mitm6" | "responder_listen" | "responder_capture" | "responder_poison";
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 

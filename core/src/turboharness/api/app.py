@@ -791,6 +791,7 @@ class RelayStartBody(BaseModel):
     pivot_id: str | None = None
     pivot_listen_addr: str | None = None
     pivot_listen_port: int | None = None
+    mitm6_domains: list[str] | None = None   # mitm6: explicit domains it may answer (no wildcard)
 
 
 class CoerceBody(BaseModel):
@@ -1838,7 +1839,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         credential of ours is used — a relay steals the victim's."""
         options: dict = {}
         for name in ("template", "escalate_user", "add_computer",
-                     "shadow_target", "command", "query", "targets", "names"):
+                     "shadow_target", "command", "query", "targets", "names", "mitm6_domains"):
             value = getattr(body, name)
             if value:
                 options[name] = value

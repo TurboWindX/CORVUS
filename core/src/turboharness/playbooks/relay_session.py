@@ -66,7 +66,11 @@ def _secret_kwargs(revealed: dict) -> dict:
 def _binds_ports(scenario: Scenario) -> bool:
     """Whether a scenario's listener binds the ports only one process can hold at a time (445, 80,
     443, 389, 88 ...): every NTLM relay, and Responder in capture or poison mode. Responder's
-    listen mode binds three UDP ports and nothing else, so it fits beside any other listener."""
+    listen mode binds three UDP ports and nothing else, so it fits beside any other listener.
+    mitm6 spoofs DHCPv6/DNS with raw packets (it binds no target service port): it is meant to run
+    beside a relay, and only another poisoner conflicts with it."""
+    if scenario is Scenario.mitm6:
+        return False
     return scenario not in RESPONDER_SCENARIOS or scenario is not Scenario.responder_listen
 
 
@@ -78,6 +82,11 @@ def _conflict(relay_store, session: RelaySession) -> str:
     for other in relay_store.live():
         if other.id == session.id:
             continue
+        if session.scenario is Scenario.mitm6 and other.scenario is Scenario.mitm6:
+            return f"the poisoning session {other.id} is already up: stop it first (one mitm6 at a time)"
+        if {session.scenario, other.scenario} == {Scenario.mitm6, Scenario.responder_poison}:
+            return (f"the listener {other.id} ({other.scenario.value}) already answers name requests on "
+                    "this segment: stop it before starting mitm6")
         if (session.scenario in RESPONDER_SCENARIOS and other.scenario in RESPONDER_SCENARIOS) or (
                 _binds_ports(session.scenario) and _binds_ports(other.scenario)):
             return (f"the listener {other.id} ({other.scenario.value}) is up and holds what this one "
@@ -93,9 +102,9 @@ async def _bring_up(engine, relay_store, session: RelaySession, approver: str) -
     if why:
         raise PlaybookError(why)
     spec = session.start_spec
-    if session.scenario in RESPONDER_SCENARIOS:
+    if session.scenario in RESPONDER_SCENARIOS or session.scenario is Scenario.mitm6:
         # only what the scope policy allowed is ever handed to the runner: for a poisoning
-        # session that list IS the one it answers
+        # session that list IS the segment it is approved for
         spec = spec.model_copy(update={"targets": list(session.targets)})
     if session.scenario is Scenario.krbrelayx:
         # The delegating account's Kerberos key is revealed only now, for this call: it is not on
@@ -112,6 +121,16 @@ async def _bring_up(engine, relay_store, session: RelaySession, approver: str) -
     else:
         info = await engine.runner.relay_start(spec)
     session.runner_sid = info.get("id", "")
+    if spec.scenario is Scenario.mitm6:
+        # Active network state: as long as it poisons, hosts on the segment are answered by us.
+        # Left open shows it until relay_stop (or the kill switch) ends it; the leases expire within
+        # five minutes of the process ending, which is mitm6's own design.
+        session.changes.append(ChangeRecord(
+            kind="mitm6_poison",
+            object=", ".join(spec.mitm6_domains),
+            value=", ".join(spec.targets)[:200],
+            revert_hint="relay_stop ends the poisoning; the DHCPv6 leases expire within five minutes",
+        ))
     if spec.pivot_id:
         # The listener is up on the runner; now put a forwarder on the Perch so a coerced host on
         # the segmented subnet reaches it. The gate re-checks the address, the port and the
@@ -197,7 +216,12 @@ async def start_relay(
         if timeout_s is not None:
             options["timeout_s"] = timeout_s
     elif credential_id or account or salt or timeout_s is not None:
-        raise PlaybookError("credential_id, account, salt and timeout_s are options of scenario krbrelayx")
+        if scen is Scenario.mitm6 and credential_id is None and account is None and salt is None:
+            # the poisoner's bounded life; it uses no credential of ours
+            if timeout_s is not None:
+                options["timeout_s"] = int(timeout_s)
+        else:
+            raise PlaybookError("credential_id, account, salt and timeout_s are options of scenario krbrelayx")
     if pivot_id or pivot_listen_addr or pivot_listen_port is not None:
         # a relay behind a Perch: the forwarder is a ligolo listener_add on an ACTIVE pivot, and the
         # address victims are coerced toward is one of that pivot's allowed addresses.
@@ -234,7 +258,7 @@ async def start_relay(
 
     scope_engine = engine._scope()
     action_class = spec.action_class()
-    if scen in RESPONDER_SCENARIOS:
+    if scen in RESPONDER_SCENARIOS or scen is Scenario.mitm6:
         partitions = []
         for target in spec.targets:
             try:
@@ -264,8 +288,10 @@ async def start_relay(
         session.status = RelayStatus.blocked
         session.note = (f"The scope policy does not allow this Responder session for {requested}."
                         if scen in RESPONDER_SCENARIOS else
+                        f"The scope policy does not allow poisoning {requested} with mitm6."
+                        if scen is Scenario.mitm6 else
                         f"The scope policy does not allow a relay to {requested}.")
-    elif scen in RESPONDER_SCENARIOS:
+    elif scen in RESPONDER_SCENARIOS or scen is Scenario.mitm6:
         dropped = [p.target for p in partitions if not p.networks(Verdict.allow) + p.networks(Verdict.ask)]
         if dropped:
             # said on the session, so that nobody reads a trimmed list as the one that was asked for
@@ -663,6 +689,14 @@ async def refresh(engine, relay_store, session: RelaySession) -> dict:
     return live
 
 
+def _close_mitm6(session: RelaySession) -> None:
+    """The poisoning process is down (stopped, timed out, or killed): the network state it made is
+    gone, so its Left-open entry is closed. mitm6's leases expire within five minutes by design."""
+    for change in session.changes:
+        if change.kind == "mitm6_poison" and not change.reverted:
+            change.reverted = True
+
+
 async def _remove_pivot_listener(engine, session: RelaySession, operator: str) -> bool:
     """Take the listener_add this session made off its Perch. A failure is LOUD: the change stays
     open in Left open with its revert hint, and the session note says so. Returns whether it is
@@ -722,6 +756,7 @@ async def stop_relay(engine, relay_store, session_id: str, operator: str = "oper
         # The Perch forwarder is taken off even if the runner would not answer: with no relay
         # behind it, an inbound coercion lands nowhere, and it must not outlive the session.
         await _remove_pivot_listener(engine, session, operator)
+        _close_mitm6(session)
     summary = _ingest(engine, session, payload)
     session.status = RelayStatus.stopped
     if payload.get("lost"):
@@ -749,6 +784,7 @@ async def stop_all(engine, relay_store, runner) -> list[str]:
             except Exception:  # a dead/unreachable runner must not stop us tearing the rest down
                 payload = {}
         await _remove_pivot_listener(engine, session, "kill-switch")
+        _close_mitm6(session)
         _ingest(engine, session, payload)
         session.status = RelayStatus.stopped
         session.note = (session.note + " | stopped by kill switch").strip(" |")

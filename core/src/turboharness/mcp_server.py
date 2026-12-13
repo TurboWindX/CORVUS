@@ -1395,16 +1395,18 @@ def build_mcp(
                           account: str | None = None, credential_id: str | None = None,
                           salt: str | None = None, timeout_s: int | None = None,
                           pivot_id: str | None = None, pivot_listen_addr: str | None = None,
-                          pivot_listen_port: int | None = None) -> dict:
+                          pivot_listen_port: int | None = None,
+                          mitm6_domains: list[str] | None = None) -> dict:
         """Start an NTLM relay listener: capture a coerced auth and replay it as the victim
-        (T1557/T1187). INTRUSIVE, PERSISTENT until relay_stop; listener start and each coercion are
-        separate gated acts. Except krbrelayx (the delegating account's key), no credential of ours.
+        (T1557/T1187). INTRUSIVE, PERSISTENT until relay_stop; start and coercion are separately
+        gated. Except krbrelayx, no credential of ours.
 
         scenario: smb_dump, smb_exec (command), ldap_rbcd (add_computer or escalate_user),
         ldap_shadowcred (shadow_target), ldap_dump, adcs_esc8 (template), mssql_query (query),
         sccm_policies, sccm_dp. krbrelayx captures delegated TGTs: relay_target is the DC; give
         account, credential_id, salt for a password, timeout_s. Responder scenarios take targets, not
-        relay_target: responder_listen, responder_capture, responder_poison.
+        relay_target: responder_listen, responder_capture, responder_poison. mitm6: targets = victim
+        ranges, mitm6_domains = DNS allowlist, timeout_s bounds; it poisons, it does not relay.
 
         relay_target: relay TO host; listener_ip: local bind/victim target. Behind a Perch: pivot_id,
         pivot_listen_addr (inside its CIDRs), optional pivot_listen_port. Writes record a revertible
@@ -1420,6 +1422,8 @@ def build_mcp(
             options["targets"] = targets
         if names is not None:
             options["names"] = names
+        if mitm6_domains is not None:
+            options["mitm6_domains"] = mitm6_domains
         if wpad:
             options["wpad"] = True
         try:
@@ -1453,10 +1457,8 @@ def build_mcp(
 
     @tool
     async def relay_stop(session_id: str) -> dict:
-        """Tear a relay listener down and ingest its loot: dumped hashes and minted certificates go
-        to the depot (loot_list), AD writes (RBCD, shadow credentials) are recorded as revertable
-        ChangeRecords, and the runner shreds its loot files. Always stop a listener when done -- an
-        idle one keeps catching and relaying auth."""
+        """Tear a listener down and ingest its loot: hashes/certs to the depot, AD writes as
+        revertible ChangeRecords; the runner shreds. Always stop an idle listener."""
         try:
             session = await relay_session.stop_relay(harness.playbooks, harness.relays, session_id,
                                                      operator="brain")

@@ -1234,6 +1234,41 @@
    ],
    "ok": true
   },
+  "mitm6": {
+   "flags": [
+    "--blacklist",
+    "--blocklist",
+    "--debug",
+    "--domain",
+    "--help",
+    "--host-allowlist",
+    "--host-blacklist",
+    "--host-blocklist",
+    "--host-whitelist",
+    "--ignore-nofqdn",
+    "--interface",
+    "--ipv4",
+    "--ipv6",
+    "--localdomain",
+    "--mac",
+    "--no-ra",
+    "--relay",
+    "--verbose",
+    "-a",
+    "-b",
+    "-d",
+    "-h",
+    "-ha",
+    "-hb",
+    "-hw",
+    "-i",
+    "-l",
+    "-m",
+    "-r",
+    "-v"
+   ],
+   "ok": true
+  },
   "mqtt_check.py": {
    "flags": [
     "--help",

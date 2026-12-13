@@ -197,6 +197,19 @@ RUN for name in addspn.py dnstool.py krbrelayx.py renameMachine.py; do \
     && for name in addspn.py dnstool.py krbrelayx.py renameMachine.py; do \
          "$name" --help >/dev/null || { echo "krbrelayx script does not answer --help: $name" >&2; exit 1; }; \
        done
+# mitm6 (dirkjanm): DHCPv6 / Router Advertisement poisoning and the WPAD DNS answers that make
+# victims authenticate to the relay listener beside it. Isolated venv, pinned release, a PATH
+# wrapper; the build asks it for its help (it imports scapy, twisted and netifaces, which is what
+# the check is for) and runs nothing against a network.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev python3-dev \
+    && python3 -m venv /opt/mitm6 \
+    && /opt/mitm6/bin/pip install --no-cache-dir mitm6==0.3.0 \
+    && apt-get purge -y --auto-remove gcc libc6-dev python3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '#!/bin/sh\nexec /opt/mitm6/bin/python /opt/mitm6/bin/mitm6 "$@"\n' > /usr/local/bin/mitm6 \
+    && chmod +x /usr/local/bin/mitm6 \
+    && mitm6 --help >/dev/null
 # adidnsdump (dirkjanm): a domain's DNS records read over LDAP by any authenticated user. It is the
 # lab author's own step for the records (NetExec's enum_dns needs an administrator login there and
 # reads over WMI). One file over impacket, ldap3 and ldap3-ad-auth, which the venv above has.

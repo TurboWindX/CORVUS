@@ -41,7 +41,7 @@ CERTIPY_SUBCOMMANDS = ["find", "req", "auth", "account", "ca", "template", "forg
 # What the harness starts. The exit status reflects these only: of the seventy impacket examples,
 # a few nobody uses do not answer --help (kintercept.py, ping.py, sniff.py, ...), and they are
 # recorded as unreadable without failing the run.
-REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "krbrelayx.py", "ticketer.py", "raiseChild.py",
+REQUIRED = ["nmap", "hashcat", "bloodhound-ce-python", "ntlmrelayx.py", "krbrelayx.py", "mitm6", "ticketer.py", "raiseChild.py",
             "findDelegation.py", "rbcd.py", "getST.py", "getTGT.py", "dacledit.py", "owneredit.py",
             "changepasswd.py", "psexec.py", "wmiexec.py", "atexec.py", "smbexec.py", "dcomexec.py",
             "Responder.py", "shareclass.py", "pullfile.py"]
@@ -134,7 +134,9 @@ def main() -> int:
                        ("krbrelayx.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/krbrelayx.py", "--help"]),
                        # krbrelayx's SPN and AD-DNS writers, the delegation addspn/dnstool operations
                        ("addspn.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/addspn.py", "--help"]),
-                       ("dnstool.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/dnstool.py", "--help"])):
+                       ("dnstool.py", ["/opt/impacket/bin/python", "/opt/krbrelayx/dnstool.py", "--help"]),
+                       # mitm6 in its own venv, what the relay:mitm6 poisoner runs
+                       ("mitm6", ["mitm6", "--help"])):
         # hashcat ends its --help with the status -1, like everything it does; the help is on the
         # standard output either way.
         code, text = run(argv)
