@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 import turboharness.runner as runner_module
@@ -51,12 +53,13 @@ def test_candidate_is_masked_in_argv_and_command():
 # -- the GUARD, enforced in the runner (the safety-critical test) ------------------------------
 
 class _FakeProc:
-    def __init__(self, stdout_text: str):
+    def __init__(self, stdout_text: str, stderr_text: str = ""):
         self.returncode = 0
         self._out = stdout_text.encode("utf-8")
+        self._err = stderr_text.encode("utf-8")
 
     async def communicate(self):
-        return self._out, b""
+        return self._out, self._err
 
     def kill(self):  # pragma: no cover - timeout path not exercised here
         pass
@@ -65,12 +68,17 @@ class _FakeProc:
         return 0
 
 
-def _runner_with_exec(settings, monkeypatch, passpol_text: str, spray_text: str) -> tuple[TestClient, list]:
+def _runner_with_exec(settings, monkeypatch, passpol_text: str, spray_text: str, *,
+                      policy_exit=0, spray_stderr="") -> tuple[TestClient, list]:
     calls: list[list[str]] = []
 
     async def fake_exec(*argv, **kwargs):
         calls.append(list(argv))
-        return _FakeProc(passpol_text if "--pass-pol" in argv else spray_text)
+        if "--pass-pol" in argv:
+            proc = _FakeProc(passpol_text)
+            proc.returncode = policy_exit
+            return proc
+        return _FakeProc(spray_text, spray_stderr)
 
     monkeypatch.setattr(runner_module.asyncio, "create_subprocess_exec", fake_exec)
     locked = {"locked": True, "selected": "10.213.77.0/24", "interface": "eth1", "problem": "", "generation": 1}
@@ -116,6 +124,23 @@ def test_guard_blocks_spray_when_policy_is_unreadable(settings, monkeypatch):
     assert not any("--continue-on-success" in call for call in calls)
 
 
+@pytest.mark.parametrize(("report", "code"), [
+    ("Account Lockout Threshold: None available", 0),
+    ("Account Lockout Threshold: 5?", 0),
+    ("Account Lockout Threshold: 5000", 0),
+    ("Account Lockout Threshold:\n5", 0),
+    ("Account Lockout Threshold: 5\nAccount Lockout Threshold: 1", 0),
+    ("Account Lockout Threshold: unknown\nAccount Lockout Threshold: 5", 0),
+    ("Account Lockout Threshold: 5", 1),
+])
+def test_failed_or_ambiguous_policy_never_sends_a_credential(settings, monkeypatch, report, code):
+    client, calls = _runner_with_exec(settings, monkeypatch, report, "", policy_exit=code)
+    result = _run(client)
+    assert result["status"] == "failed" and "Nothing was sprayed" in result["stderr"]
+    assert len(calls) == 1 and "--pass-pol" in calls[0]
+    assert BODY["password"] not in repr((calls, result))
+
+
 def test_guard_allows_spray_when_threshold_is_safe(settings, monkeypatch):
     c, calls = _runner_with_exec(settings, monkeypatch, "Account Lockout Threshold: 5", HIT)
     state = _run(c)
@@ -124,6 +149,26 @@ def test_guard_allows_spray_when_threshold_is_safe(settings, monkeypatch):
     assert any("--pass-pol" in call for call in calls)
     assert any("--continue-on-success" in call for call in calls)
     assert "Spring2026!" not in state["argv"]  # the job never stores the candidate
+
+
+@pytest.mark.parametrize("credential", [
+    {"password": "private-spray-candidate"},
+    {"nt_hash": "a1" * 16, "lm_hash": "b2" * 16},
+])
+def test_runner_redacts_credential_before_truncating_stderr(settings, monkeypatch, credential):
+    forms = list(credential.values())
+    if "nt_hash" in credential:
+        forms += [value.upper() for value in credential.values()]
+    diagnostic = " ".join(forms) + "x" * 3988
+    client, _ = _runner_with_exec(settings, monkeypatch, "Account Lockout Threshold: 5", HIT,
+                                  spray_stderr=diagnostic)
+    body = {k: v for k, v in BODY.items() if k != "password"}
+    result = _run(client, {**body, **credential})
+    assert result["status"] == "done"
+    expected = diagnostic
+    for value in forms:
+        expected = expected.replace(value, "********")
+    assert result["stderr"] == expected[-4000:]
 
 
 # -- the acting path end to end ----------------------------------------------------------------

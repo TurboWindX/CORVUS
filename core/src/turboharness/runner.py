@@ -509,7 +509,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         return None
 
     async def _exec(job: dict, argv: list[str], *, workdir: Path, stdin_text: str | None = None,
-                    no_timeout: bool = False, on_line=None) -> str | None:
+                    no_timeout: bool = False, on_line=None, redact: set[str] | None = None) -> str | None:
         """Run one child inside the job's workspace, under the job's proc-tracking and timeout, and
         capture stdout as text. Returns the stdout, or None having set the job failed (could not
         start, or timed out).
@@ -536,7 +536,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as exc:
-            job.update(status="failed", stderr=f"could not start tool: {exc}")
+            diagnostic = f"could not start tool: {exc}"
+            job.update(status="failed", stderr=_star(diagnostic, redact) if redact else diagnostic)
             return None
         procs[job["id"]] = proc
         if job["status"] == "cancelled":
@@ -561,11 +562,13 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         job["returncode"] = proc.returncode
         # stderr may quote target names, so keep only the tail; it is never a result. (It may also
         # echo a secret; the core stars the revealed secret out of any error text it records.)
-        job["stderr"] = (err or b"").decode("utf-8", errors="replace")[-4000:]
+        diagnostic = (err or b"").decode("utf-8", errors="replace")
+        # Redact before truncating: the boundary may otherwise split a credential.
+        job["stderr"] = (_star(diagnostic, redact) if redact else diagnostic)[-4000:]
         return (out or b"").decode("utf-8", errors="replace")
 
     async def _exec_nxc(job: dict, argv: list[str], *, workdir: Path,
-                        stdin_text: str | None = None) -> str | None:
+                        stdin_text: str | None = None, redact: set[str] | None = None) -> str | None:
         """_exec for a NetExec run, with one more way to fail.
 
         When it cannot connect, NetExec exits 0 and says nothing about the target: it reports
@@ -580,7 +583,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         twenty lines that are about NetExec itself. What counts is whether anything remains once
         they are taken out: a host that answers always prints something of its own -- its
         description, or the login's success or refusal."""
-        out = await _exec(job, argv, workdir=workdir, stdin_text=stdin_text)
+        out = await _exec(job, argv, workdir=workdir, stdin_text=stdin_text, redact=redact)
         if out is not None and len(argv) > 2 and argv[1] == "smb":
             # what NetExec said about the host before it tried anything: kept on the job whatever
             # becomes of the run, for the core to keep on the host's record
@@ -1029,26 +1032,28 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         """Password spray behind a structural lockout guard. Authenticated as no-one yet: the
         candidate secret is in the argv (masked on the job), tried once against each account.
 
-        THE GUARD, enforced here and nowhere above: before any spray, read the domain lockout
-        policy and refuse the whole job — spraying nothing — unless a single attempt per account
-        is provably within budget. This sits below approval on purpose (like the egress floor):
-        a mandate that auto-approves the intrusive class still cannot skip it, because it is not
-        a pre-run check in the plan, it is the runner declining to send the packets."""
+        Every approval path reaches the domain-threshold precheck. A passing policy read
+        cannot establish the remaining attempts for any individual account."""
+        secrets = {value for value in (req.password, req.nt_hash, req.lm_hash) if value}
+        for digest in (req.nt_hash, req.lm_hash):
+            if digest:
+                secrets.update((digest.lower(), digest.upper()))
         try:
             # Guard step 1: read the account-lockout policy (anonymous bind, no secret).
             pol = await _exec_nxc(job, spray.passpol_argv(req), workdir=workdir)
             if pol is None:
                 return  # _exec already failed the job (could not start / timed out)
-            threshold = spray.parse_pass_pol(pol)
+            if job["status"] == "cancelled":
+                return
+            threshold = spray.parse_pass_pol(pol) if job.get("returncode") == 0 else None
             ok, reason = spray.safe_to_spray(threshold)
             if not ok:
                 job.update(status="failed", valid=[], stderr=f"lockout guard: {reason}. Nothing was sprayed.")
                 return
             job["guard"] = reason  # record WHY the spray was allowed, for the evidence trail
-            # Guard passed: one attempt per account is within budget. Spray.
             userfile = workdir / "users.txt"
             userfile.write_text("\n".join(req.users) + "\n", encoding="utf-8")
-            out = await _exec_nxc(job, spray.build_argv(req, userfile=str(userfile)), workdir=workdir)
+            out = await _exec_nxc(job, spray.build_argv(req, userfile=str(userfile)), workdir=workdir, redact=secrets)
             if out is None:
                 return
             valid = spray.parse_spray(out)
@@ -1059,7 +1064,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             if job["status"] == "done" and (broke := _egress_broke(lock, after)):
                 job.update(status="failed", valid=[], stderr=broke + "Result discarded; run it again.")
         except Exception as exc:
-            job.update(status="failed", valid=[], stderr=job.get("stderr") or f"spray failed: {exc}")
+            job.update(status="failed", valid=[], stderr=_star(job.get("stderr") or f"spray failed: {exc}", secrets))
         finally:
             procs.pop(job["id"], None)
             _shred(workdir)

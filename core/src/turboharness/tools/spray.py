@@ -6,11 +6,9 @@ per-account lockout. That last part is the danger: spray a password that is one 
 from an account's lockout threshold and you lock real users out. So this module is built
 guard-first.
 
-THE GUARD (hard gate, enforced in the runner, not here): before any spray the runner reads the
-domain's account-lockout policy and refuses the whole job — spraying nothing — unless a single
-attempt per account is provably within budget. The parsing and the budget rule live here
-(parse_pass_pol, safe_to_spray); the runner calls them as a precondition that cannot be skipped.
-A policy it cannot read is treated as unsafe: no proof of headroom, no spray.
+Before any candidate is sent, the runner requires a successful domain-policy read and a
+threshold that passes safe_to_spray. A missing, malformed or contradictory field fails
+the entire job. The check has no per-account state and cannot establish remaining attempts.
 
 Like the other tool modules this is DATA, not free-form: the request model is the allowlist,
 every flag is a field, the runner execs the argument vector with no shell. The candidate password
@@ -35,10 +33,8 @@ ACTION_CLASS = ActionClass.intrusive
 MAX_USERS = 20000  # a spray userlist is bounded; refuse an unbounded list
 MAX_VALID = 20000
 
-# A single spray run sends exactly one attempt per account. The guard permits it only when the
-# lockout threshold leaves at least this many attempts of headroom beyond that one — so a pre-
-# existing bad-password count on an account still does not tip it into lockout from this run.
-# A threshold of 0 means lockout is disabled (unlimited attempts): always safe.
+# This check uses the reported domain threshold. It cannot establish an individual
+# account's remaining attempts or account for failures from previous jobs.
 SPRAY_ATTEMPTS_PER_RUN = 1
 LOCKOUT_SAFETY_MARGIN = 1  # require threshold >= attempts + margin, i.e. >= 2
 
@@ -59,7 +55,8 @@ _HIT = re.compile(r"\[\+\]\s+([^\\\s]+)\\([^\s:]{1,256}):", re.I)
 
 # `nxc ... --pass-pol` prints the account-lockout policy. The threshold line is what the guard
 # needs; NetExec renders a disabled threshold as "None".
-_LOCKOUT = re.compile(r"Account\s+Lockout\s+Threshold\s*:\s*(\d+|None)", re.I)
+_LOCKOUT = re.compile(r"\bAccount[ \t]+Lockout[ \t]+Threshold\b", re.I)
+_THRESHOLD_VALUE = re.compile(r"[ \t]*:[ \t]*([0-9]{1,3}|None)[ \t]*", re.I)
 
 
 class Protocol(str, Enum):
@@ -241,27 +238,29 @@ def render_command(req: SprayRequest) -> str:
 
 
 def parse_pass_pol(text: str) -> int | None:
-    """The lockout threshold from `--pass-pol` output: an int (0 == lockout disabled), or None
-    when no threshold line is present (policy unreadable — the guard treats that as unsafe)."""
-    match = _LOCKOUT.search(text)
-    if not match:
-        return None
-    token = match.group(1)
-    return 0 if token.lower() == "none" else int(token)
+    """Require a complete threshold field and agreement across all reported values."""
+    threshold = None
+    for line in text.splitlines():
+        label = _LOCKOUT.search(line)
+        if label is None:
+            continue
+        field = _THRESHOLD_VALUE.fullmatch(line, label.end())
+        if field is None:
+            return None
+        token = field.group(1)
+        value = 0 if token.lower() == "none" else int(token)
+        if threshold is not None and value != threshold:
+            return None
+        threshold = value
+    return threshold
 
 
 def safe_to_spray(threshold: int | None) -> tuple[bool, str]:
-    """The guard's budget rule. Returns (ok, reason). A single spray run is one attempt per
-    account; it is safe only when lockout is disabled, or the threshold leaves headroom beyond
-    that one attempt (>= attempts + margin). An unreadable policy (None) is never safe.
+    """Return the domain-threshold precheck verdict and reason.
 
-    KNOWN LIMITATION (guard robustness, tracked for a hardening pass): this proves the DOMAIN
-    threshold leaves room for one attempt, assuming every target account is at badPwdCount 0. An
-    account ALREADY near its limit (threshold-1, from a prior spray, a user's own typos, or
-    another tool) can still be locked by this run's one attempt while this rule reports "safe".
-    Safe for fresh lab accounts; against a live client the robust form reads each account's
-    badPwdCount (LDAP) and sprays only those with badPwdCount + attempts < threshold, skipping the
-    near-limit ones. This per-run budget then stays as the floor beneath that per-account check."""
+    A passing verdict assumes no prior failures. An account one failure from lockout
+    can still be locked by this job. P1-2 tracks the missing per-account protection.
+    """
     if threshold is None:
         return False, "could not read the account-lockout policy; refusing to spray without proof of headroom"
     if threshold == 0:
