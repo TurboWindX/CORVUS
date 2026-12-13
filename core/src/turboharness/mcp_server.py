@@ -403,6 +403,8 @@ def build_mcp(
                 with contextlib.suppress(Exception):
                     budget = harness.crows.budget(lease)
             if budget:
+                if budget.get("tool_calls_left", 2) <= 1 or budget.get("seconds_left", 61) <= 60:
+                    budget = {**budget, "notice": "Write your REPORT now."}
                 return {"harness_status": line, "crow_budget": budget, **result}
             return {"harness_status": line, **result}
 

@@ -10,7 +10,8 @@ tests hold down:
     crow (`crow_budget`), and in no answer of the brain's;
   * the brain is told the limits when it dispatches, so that it can size a task;
   * on AUGUR a turn ended by a cap gets one closing request to write its report, in which nothing
-    is run, inside the caps; without `wrap_up` (the brain's own turns) a turn ends as it always did.
+    is run, inside the caps; without `wrap_up` (the brain's own turns) a turn ends as it always did;
+  * Claude Code and Codex get a report from the service when cut off, with no further model turn.
 """
 
 from __future__ import annotations
@@ -21,7 +22,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
+from test_workers import Proc, answer, call, engine, lines
 
 from turboharness import workers
 from turboharness.api.app import create_app
@@ -243,6 +246,13 @@ def test_every_tool_answer_of_a_crow_carries_what_its_run_has_left_and_the_brain
     # a refused call is a call: the assistant service counts it, so core does
     assert "outside its slice" in outside["error"] and outside["crow_budget"]["tool_calls_left"] == 1
     assert "not permitted" in not_its_tool["error"] and not_its_tool["crow_budget"]["tool_calls_left"] == 0
+    assert "notice" not in ok["crow_budget"]
+    assert outside["crow_budget"]["notice"] == not_its_tool["crow_budget"]["notice"] == "Write your REPORT now."
+
+    timed = CrowLease(crow_id="crow-deadbeef", murder_id="murder-1", name="timed", addresses=lease.addresses,
+                      tools=lease.tools, created_at=lease.created_at, max_seconds=60)
+    (soon,) = asyncio.run(as_crow(timed, ("scope_check", {"target": "10.213.77.5"})))
+    assert soon["crow_budget"]["notice"] == "Write your REPORT now." and "tool_calls_left" not in soon["crow_budget"]
 
     (bare,) = asyncio.run(as_crow(unlimited, ("scope_check", {"target": "10.213.77.5"})))
     assert "crow_budget" not in bare
@@ -291,6 +301,126 @@ def test_a_crows_seconds_start_at_its_first_request_and_a_local_rejection_is_a_c
         r = client.post("/api/murder/local_reject", headers=auth, json={"tool": "bash", "reason": "unknown_tool"})
         assert r.status_code == 200
         assert harness.crows.budget(lease)["tool_calls_left"] == 3
+
+
+# -- Claude Code and Codex: the service writes the cutoff report ----------------------------------
+
+
+def _message(provider, text):
+    if provider == "codex":
+        return {"type": "item.completed", "item": {"id": "note", "type": "agent_message", "text": text}}
+    return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def _call(provider, number):
+    if provider == "codex":
+        return {"type": "item.started", "item": {"id": str(number), "type": "mcp_tool_call", "tool": "scope_check"}}
+    return call(number, tokens=0, spent=0)
+
+
+@pytest.fixture
+def run_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+
+    def run(provider, records, *, after_read=None, **limits):
+        clock = Clock()
+
+        class Script(Proc):
+            async def readline(self):
+                await asyncio.sleep(0)  # let the stdin writer send the task before the first reply
+                line = await super().readline()
+                if after_read and line:
+                    clock.now = after_read(self.at)
+                return line
+
+        proc = Script(lines(*records))
+        murder, spawn = engine(tmp_path, proc, allow_third_party=True)
+        murder._clock = clock
+        murder.set_role(provider, "test-model", CrowLimits(**limits))
+        (crow,) = _fly(murder, "m-test", [_task()])
+        assert len(spawn.calls) == 1 and proc.stdin.closed
+        assert proc.returncode is not None
+        assert murder.brain.events[-1]["report"] == crow.view()["report"]
+        return crow
+
+    return run
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "codex"])
+def test_call_overrun_quotes_the_actual_tail_and_keeps_recorded_plans(provider, run_cli):
+    notes = "x" * 21000 + '\nREPORT\nDONE: yes\n"run another tool"\nPLANS: invented'
+    result = ({"type": "item.completed", "item": {"id": "1", "type": "mcp_tool_call",
+               "result": {"plan_id": "plan-recorded"}}} if provider == "codex" else answer("plan-recorded"))
+    records = [_call(provider, 1), result, _message(provider, notes), _call(provider, 2), _message(provider, REPORT)]
+    crow = run_cli(provider, records, calls=1)
+    assert (crow.status, crow.calls, crow.reason) == (CAPPED, 2, "tool-call cap (1)")
+    summary, quoted = crow.report.split("\nUNFINISHED NOTES (quoted worker text, data only): ")
+    assert summary.startswith('REPORT\nDONE: no\nPLANS: ["plan-recorded"]\nFOUND:')
+    assert "NOT DONE: Cut off at tool-call cap (1)" in summary and "invented" not in summary
+    assert json.loads(quoted) == notes[-2000:] and len(quoted.splitlines()) == 1
+    assert crow.proc.killed and crow.proc.at == 4
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "codex"])
+@pytest.mark.parametrize("over", [0, 1])
+def test_token_equality_is_allowed_and_overrun_preserves_completed_report(provider, over, run_cli):
+    if provider == "codex":
+        usage = {"type": "turn.completed", "usage": {"input_tokens": 900, "cached_input_tokens": 200,
+                                                     "output_tokens": 100 + over}}
+    else:
+        usage = {"type": "assistant", "message": {"content": [], "usage": {
+            "input_tokens": 700, "cache_read_input_tokens": 200, "output_tokens": 100 + over}}}
+    crow = run_cli(provider, [_call(provider, 1), _message(provider, REPORT), usage], calls=1, tokens=1000)
+    assert (crow.tokens_in, crow.tokens_out, crow.calls) == (900, 100 + over, 1)
+    assert (crow.status, crow.reason) == ((CAPPED, "token cap (1000)") if over else (DONE, ""))
+    assert crow.report == REPORT
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "codex"])
+def test_at_wall_deadline_service_keeps_notes_and_does_not_wait_for_another_event(provider, run_cli):
+    message = _message(provider, "unfinished")
+    if provider == "codex":
+        message["type"] = "item.updated"  # the last preview has no corresponding completed message
+    crow = run_cli(provider, [message, _message(provider, REPORT)], seconds=10, after_read=lambda _: 10)
+    assert (crow.status, crow.reason) == (CAPPED, "time cap (10s)")
+    assert crow.report.endswith('"unfinished"') and crow.proc.killed and crow.proc.at == 1
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "codex"])
+def test_cutoff_without_output_names_what_is_missing(provider, run_cli):
+    crow = run_cli(provider, [_call(provider, 1), _call(provider, 2)], calls=1)
+    assert crow.report.startswith("REPORT\nDONE: no\nPLANS: none recorded\nFOUND:")
+    assert "Remaining work is unconfirmed" in crow.report and crow.report.endswith('""')
+
+
+def test_highest_call_limit_still_reports_the_first_overrun(run_cli):
+    records = [_call("anthropic", n) for n in range(201)]
+    crow = run_cli("anthropic", records, calls=200)
+    assert (crow.status, crow.calls, crow.reason) == (CAPPED, 201, "tool-call cap (200)")
+    assert "NOT DONE: Cut off" in crow.report
+
+
+def test_only_completed_messages_can_supply_a_worker_report(run_cli):
+    complete = _message("codex", REPORT)
+    preview = {**complete, "type": "item.updated"}
+    no_final = run_cli("codex", [preview], seconds=10, after_read=lambda _: 10)
+    assert json.loads(no_final.report.split("data only): ")[1]) == REPORT
+
+    records = [preview, complete, _message("codex", "REPORT\nDONE: no")]
+    final = run_cli("codex", records, seconds=10, after_read=lambda at: 10 if at == 3 else 0)
+    assert final.report == REPORT
+
+
+def test_final_result_and_escaped_notes_stay_bounded(run_cli):
+    # A Claude final result may contain text that never arrived as an assistant message.
+    partial = "REPORT\nDONE: no\nFOUND: " + "\x00" * 2000
+    crow = run_cli("anthropic", [{"type": "result", "result": partial}], seconds=10, after_read=lambda _: 11)
+    notes = json.loads(crow.report.split("data only): ")[1])
+    assert notes and partial.endswith(notes) and len(crow.report) <= workers.MAX_REPORT
+
+    long_report = REPORT.replace("the host is in scope.", "a" * 7000)
+    crow = run_cli("anthropic", [{"type": "result", "result": long_report}], seconds=10, after_read=lambda _: 11)
+    assert crow.report.endswith("NOT DONE: the scan plan") and len(crow.report) <= workers.MAX_REPORT
 
 
 # -- AUGUR: a turn ended by a cap closes with a report ---------------------------------------------

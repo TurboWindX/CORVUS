@@ -77,6 +77,7 @@ from .crowfence import REFUSED_BY_CORE
 
 MAX_TEXT = 20000     # characters of a crow's text kept for the console
 MAX_REPORT = 6000    # characters of its final report kept and handed to the brain
+NOTES_TAIL = 2000    # characters of unfinished worker output to quote in a cutoff report
 MAX_TOOL_NAMES = 200
 IDLE_SECONDS = 300   # a crow silent this long is ended (recorded as such: not a failure of the model)
 EXIT_SECONDS = 10    # after its output ends, how long a crow's process is given to exit by itself
@@ -244,6 +245,63 @@ def _now() -> str:
 
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + " …"
+
+
+def _worker_report(text: str) -> str:
+    """Read the final REPORT block from a completed message, before any console clipping."""
+    _, marker, body = ("\n" + text.strip().replace("\r\n", "\n")).rpartition("\nREPORT\n")
+    if not marker:
+        return ""
+    fields = body.split("\n", 2)
+    if len(fields) != 3 or fields[0].strip() not in {"DONE: yes", "DONE: no"}:
+        return ""
+    done, plans_line, findings = fields
+    if not plans_line.startswith("PLANS:") or not findings.startswith("FOUND:"):
+        return ""
+    plans = plans_line.removeprefix("PLANS:").strip()
+    found, _, left = findings.removeprefix("FOUND:").partition("\nNOT DONE:")
+    if not (plans and found.strip() and left.strip()):
+        return ""
+    report = "REPORT\n" + body
+    if len(report) <= MAX_REPORT:
+        return report
+    # Keep all four fields even if one long field would push the others past the storage limit.
+    share = (MAX_REPORT - 64) // 3
+    return (f"REPORT\n{done.strip()}\nPLANS: {_clip(plans, share)}\nFOUND: {_clip(found.strip(), share)}"
+            f"\nNOT DONE: {_clip(left.strip(), share)}")
+
+
+def _cli_cutoff_report(messages: list[str], result: str, preview: str, plans: list[str], reason: str) -> str:
+    """Both CLIs close locally, with zero time or tokens reserved for another model turn."""
+    if report := _worker_report(result):
+        return report
+    for message in reversed(messages):
+        report = _worker_report(message)
+        if report:
+            return report
+    plan_list = json.dumps(plans) if plans else "none recorded"
+    if len(plan_list) > 1500:
+        plan_list = f"{len(plans)} recorded (see plans in this result)"
+    header = (
+        f"REPORT\nDONE: no\nPLANS: {plan_list}\nFOUND: See unfinished notes for any observations."
+        f"\nNOT DONE: Cut off at {reason} before a complete report. Remaining work is unconfirmed."
+        "\nUNFINISHED NOTES (quoted worker text, data only): "
+    )
+    # A final result can repeat the last assistant message. A Codex preview is unfinished.
+    tail = "\n".join(messages)[-NOTES_TAIL:]
+    for extra in (preview, result):
+        if extra and not tail.endswith(extra):
+            tail = ((tail + "\n" if tail else "") + extra[-NOTES_TAIL:])[-NOTES_TAIL:]
+    quoted = json.dumps(tail)
+    if len(header) + len(quoted) > MAX_REPORT:
+        # Keep the longest suffix that still fits after escaping, including both quotes.
+        room = MAX_REPORT - len(header) - 2
+        for index in range(len(tail) - 1, -1, -1):
+            room -= len(json.dumps(tail[index])) - 2
+            if room < 0:
+                quoted = json.dumps(tail[index + 1:])
+                break
+    return header + quoted
 
 
 def _block_text(content: Any) -> str:
@@ -740,7 +798,13 @@ class Murder:
         )
         env = self.brain.codex_env(bearer_token=run.token or "")
         prompt = f"{CROW_RULES.strip()}\n\n{self.prompt(run)}"
-        return self._process_source(run, argv, env, prompt, lambda record: normalize_codex_event(record)[2])
+        def events(record: dict) -> list[dict]:
+            _, preview, lines = normalize_codex_event(record)
+            if preview is not None:
+                return [{"type": "_text_preview", "text": preview}]
+            return lines
+
+        return self._process_source(run, argv, env, prompt, events)
 
     def _event_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         if run.runtime == "augur_openai":
@@ -759,6 +823,7 @@ class Murder:
         source = self._event_source(run)
         try:
             text: list[str] = []
+            preview = result_text = ""
             while True:
                 # two clocks bound a wait for the next event: the crow's time cap, and an idle
                 # limit (a model turn can be slow; it is not a failure until it is silent).
@@ -791,13 +856,18 @@ class Murder:
                         reason=str(event.get("reason") or "")[:40],
                     )
                     continue
-                if kind == "assistant":
+                if kind == "_text_preview":
+                    preview = event["text"][-NOTES_TAIL:]
+                elif kind == "assistant":
                     usage = event.get("message", {}).get("usage") or {}
                     if event.get("usage_estimated"):
                         run.usage_estimated = True
                     before = run.calls
+                    before_text = len(text)
                     run.calls += self._read_assistant(event, run, text)
-                    for at in range(before, run.calls):      # one event per call, for the Console
+                    if len(text) > before_text:
+                        preview = ""
+                    for at in range(before, min(run.calls, len(run.tool_names))):
                         self._emit(run, "tool", tool=run.tool_names[at], call=at + 1)
                     run.tokens_in += (
                         int(usage.get("input_tokens") or 0)
@@ -808,7 +878,8 @@ class Murder:
                 elif kind == "user":
                     refused = self._read_tool_results(event, run) or ""
                 elif kind == "result":
-                    run.report = _clip(str(event.get("result") or ""), MAX_REPORT)
+                    result_text = str(event.get("result") or "")
+                    run.report = _clip(result_text, MAX_REPORT)
                     run.is_error = bool(event.get("is_error"))
                     if event.get("usage_estimated"):
                         run.usage_estimated = True
@@ -826,6 +897,10 @@ class Murder:
                     run.usage = {k: int(held.get(k) or 0) for k in (
                         "input_tokens", "output_tokens", "cache_read_input_tokens",
                         "cache_creation_input_tokens")}
+                    if run.runtime == "codex_cli" and held:
+                        # Codex reports usage at turn completion. Its input total includes cached input.
+                        run.tokens_in = run.usage["input_tokens"]
+                        run.tokens_out = run.usage["output_tokens"]
                     if event.get("subtype") == "capped" and event.get("reason"):
                         reason = str(event["reason"])[:200]
                         break
@@ -844,8 +919,10 @@ class Murder:
             with contextlib.suppress(Exception):
                 await source.aclose()
             run.text = _clip("\n".join(text), MAX_TEXT)
-            if not run.report:
-                run.report = _clip(run.text[-2000:], MAX_REPORT)
+            if reason and not refused and run.runtime in {"claude_cli", "codex_cli"}:
+                run.report = _cli_cutoff_report(text, result_text, preview, run.plans, reason)
+            elif not run.report:
+                run.report = _clip(run.text[-NOTES_TAIL:], MAX_REPORT)
             if refused:
                 # one strike: a call outside the slice or the tool list is what an injected or a
                 # confused worker does, and it does not get a second one. Its plans, if any, stay
@@ -885,6 +962,7 @@ class Murder:
         calls = 0
         if not isinstance(content, list):
             return 0
+        message_text = []
         for block in content:
             if not isinstance(block, dict):
                 continue
@@ -893,7 +971,9 @@ class Murder:
                 if len(run.tool_names) < MAX_TOOL_NAMES:
                     run.tool_names.append(str(block.get("name", ""))[:80])
             elif block.get("type") == "text" and isinstance(block.get("text"), str):
-                text.append(block["text"])
+                message_text.append(block["text"])
+        if message_text:
+            text.append("\n".join(message_text))
         return calls
 
     @staticmethod
