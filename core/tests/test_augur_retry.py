@@ -31,7 +31,18 @@ from turboharness.augur import (
     reset_wire_cache,
     run_turn,
 )
-from turboharness.augur.retry import NO_RETRY, Attempts, RetryPolicy, retry_after_seconds
+from turboharness.augur.retry import (
+    MIN_TIMEOUT_S,
+    NO_RETRY,
+    TRANSIENT_STATUSES,
+    Attempts,
+    RetryPolicy,
+    Transient,
+    describe,
+    retry_after_seconds,
+    status_is_transient,
+    worth_another_attempt,
+)
 
 PUBLIC = "93.184.216.34"
 OTHER_PUBLIC = "93.184.216.35"
@@ -764,3 +775,182 @@ def test_the_key_goes_only_to_the_pinned_address_and_into_no_error(rig: Rig) -> 
     assert API_KEY not in str(failure.value)
     header = "x-api-key" if rig.name == "anthropic" else "authorization"
     assert all(API_KEY in r.headers[header] and r.url.host == PUBLIC for r in endpoint.requests)
+
+
+# ------------------------------------------------------------- policy and classification
+
+
+def test_the_policy_defaults_and_no_retry() -> None:
+    policy = RetryPolicy()
+    assert policy.attempts == 4
+    assert policy.base_delay_s == 1.0
+    assert policy.max_delay_s == 20.0
+    assert policy.max_retry_after_s == 60.0
+    assert policy.statuses is TRANSIENT_STATUSES
+    assert TRANSIENT_STATUSES == frozenset({429, 500, 502, 503, 529})
+    assert NO_RETRY.attempts == 1
+
+
+def test_a_transient_failure_carries_what_the_endpoint_asked_for() -> None:
+    plain = Transient("try later")
+    assert str(plain) == "try later" and plain.retry_after is None
+
+    asked = Transient("slow down", retry_after=3.5)
+    assert str(asked) == "slow down" and asked.retry_after == 3.5
+
+
+def test_status_is_transient_only_for_what_the_policy_lists() -> None:
+    policy = RetryPolicy()
+    for code in (429, 500, 502, 503, 529):
+        assert status_is_transient(policy, code, httpx.Headers()) is True
+    for code in (200, 400, 401, 403, 404, 504):
+        assert status_is_transient(policy, code, {}) is False
+
+    assert status_is_transient(policy, 503, {"x-should-retry": "false"}) is False
+    assert status_is_transient(policy, 503, {"x-should-retry": " FALSE "}) is False
+    assert status_is_transient(policy, 503, {"x-should-retry": "true"}) is True
+
+    narrowed = RetryPolicy(statuses=frozenset({529}))
+    assert status_is_transient(narrowed, 503, {}) is False
+    assert status_is_transient(narrowed, 529, {}) is True
+
+
+def test_only_transport_errors_before_a_response_are_worth_another_attempt() -> None:
+    for error in (
+        httpx.ConnectError("refused"),
+        httpx.ConnectTimeout(""),
+        httpx.WriteError("broken pipe"),
+        httpx.WriteTimeout(""),
+        httpx.ReadError("reset"),
+        httpx.RemoteProtocolError("gone"),
+    ):
+        assert worth_another_attempt(error) is True, type(error).__name__
+
+    for error in (
+        httpx.ReadTimeout("slow"),
+        httpx.PoolTimeout(""),
+        httpx.LocalProtocolError("bad"),
+        ValueError("not a transport"),
+        ssl.SSLCertVerificationError("certificate verify failed"),
+    ):
+        assert worth_another_attempt(error) is False, type(error).__name__
+
+    # a certificate error reached through a connection error is still the same on every attempt
+    assert worth_another_attempt(_bad_certificate()) is False
+
+
+def test_describe_names_the_kind_and_keeps_its_text() -> None:
+    assert describe(httpx.ConnectError("refused")) == "ConnectError: refused"
+    assert describe(httpx.ConnectError("")) == "ConnectError"
+    assert describe(httpx.ConnectError("   ")) == "ConnectError"
+
+
+# -------------------------------------------------------------------------- Attempts
+
+
+def test_attempts_counts_and_reports_what_is_left() -> None:
+    clock = Clock()
+    attempts = Attempts(RetryPolicy(attempts=3), clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    assert attempts.made == 0 and attempts.left() is None
+    attempts.begin()
+    assert attempts.made == 1 and attempts.left() is None
+
+    limited = Attempts(RetryPolicy(), budget_s=10.0, clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    assert limited.left() == 10.0
+    clock.now = 4.0
+    assert limited.left() == 6.0
+
+    # a budget that is already spent (or negative) leaves no time at all
+    spent = Attempts(RetryPolicy(), budget_s=-5.0, clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    assert spent.left() == 0.0
+
+
+def test_the_delay_doubles_to_its_ceiling_and_jitter_stays_in_the_upper_half() -> None:
+    clock = Clock()
+
+    def delays(rand: float) -> list[float]:
+        attempts = Attempts(
+            RetryPolicy(base_delay_s=1.0, max_delay_s=5.0),
+            clock=clock,
+            sleep=clock.sleep,
+            rand=lambda: rand,
+        )
+        out = []
+        for _ in range(5):
+            attempts.begin()
+            out.append(attempts.delay())
+        return out
+
+    assert delays(0.0) == [0.5, 1.0, 2.0, 2.5, 2.5]
+    assert delays(1.0) == [1.0, 2.0, 4.0, 5.0, 5.0]
+
+
+def test_a_requested_wait_is_never_shortened_by_the_backoff() -> None:
+    clock = Clock()
+
+    def attempt_wait(rand: float, retry_after: float) -> float:
+        attempts = Attempts(
+            RetryPolicy(base_delay_s=1.0, max_delay_s=20.0),
+            clock=clock,
+            sleep=clock.sleep,
+            rand=lambda: rand,
+        )
+        attempts.begin()
+        return attempts.delay(retry_after)
+
+    assert attempt_wait(0.0, 7.0) == 7.0  # the backoff of 0.5 is shorter
+    assert attempt_wait(1.0, 7.0) == 8.0  # jitter is added to it, never taken from it
+
+
+def test_wait_stops_at_the_attempt_count_the_ceiling_and_the_clock() -> None:
+    clock = Clock()
+    one = Attempts(RetryPolicy(attempts=1), clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    one.begin()
+    assert asyncio.run(one.wait()) is False
+    assert one.stopped == "no attempts left"
+
+    asked = Attempts(RetryPolicy(max_retry_after_s=60.0), clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    asked.begin()
+    assert asyncio.run(asked.wait(retry_after=61.0)) is False
+    assert "asked for a wait" in asked.stopped
+
+    short = Attempts(RetryPolicy(attempts=3), budget_s=1.0, clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    short.begin()
+    assert asyncio.run(short.wait(retry_after=1.0)) is False
+    assert short.stopped == "the turn has no time left for it"
+
+    roomy = Attempts(RetryPolicy(attempts=3), budget_s=10.0, clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    roomy.begin()
+    assert asyncio.run(roomy.wait()) is True
+    assert clock.slept == [0.5]
+
+
+def test_the_suffix_says_how_many_attempts_or_why_there_were_no_more() -> None:
+    clock = Clock()
+    first = Attempts(RetryPolicy(), clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    assert first.suffix() == ""
+    first.begin()
+    assert first.suffix() == ""
+    first.begin()
+    assert first.suffix() == " (after 2 attempts)"
+
+    stopped = Attempts(RetryPolicy(attempts=1), clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    stopped.begin()
+    asyncio.run(stopped.wait())
+    assert stopped.suffix() == ""  # running out of attempts is not worth saying
+
+    slow = Attempts(RetryPolicy(), clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    slow.begin()
+    asyncio.run(slow.wait(retry_after=120.0))
+    assert slow.suffix() == " (not tried again: the endpoint asked for a wait of 120s)"
+
+
+def test_a_later_attempt_never_has_a_timeout_below_the_floor() -> None:
+    clock = Clock()
+    attempts = Attempts(RetryPolicy(), budget_s=6.0, clock=clock, sleep=clock.sleep, rand=lambda: 0.0)
+    assert attempts.timeout(300.0).read == 300.0  # the first attempt is the caller's request
+    clock.now = 5.5
+    attempts.begin()
+    attempts.begin()
+    assert attempts.left() == 0.5
+    assert attempts.timeout(300.0).read == MIN_TIMEOUT_S

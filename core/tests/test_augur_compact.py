@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from turboharness.augur import (
     estimate_history_bytes,
     hard_compact,
@@ -86,3 +88,51 @@ def test_sanitize_for_provider_switch_strips_thinking_blocks_only() -> None:
     assert "thinking_blocks" not in cleaned[1]
     assert cleaned[1]["tool_calls"] == history[1]["tool_calls"]
     assert "thinking_blocks" in history[1]  # original not mutated
+
+
+def test_estimate_history_bytes_counts_utf8_bytes_of_the_serialized_history() -> None:
+    assert estimate_history_bytes([]) == 0
+
+    history = [{"role": "user", "content": "héllo"}]
+    expected = len(json.dumps(history, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert estimate_history_bytes(history) == expected
+    # JSON framing and the multi-byte character both count; this is not the character count
+    assert estimate_history_bytes(history) > len("héllo")
+
+
+def test_split_turns_empty_single_and_leading_messages() -> None:
+    assert split_turns([]) == []
+
+    one = [{"role": "user", "content": "hi"}]
+    assert split_turns(one) == [one]
+
+    # a system message is not part of any turn; a leading non-user message stays in turn 0
+    leading = [
+        {"role": "system", "content": "rules"},
+        {"role": "assistant", "content": "orphan"},
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "two"},
+    ]
+    assert split_turns(leading) == [
+        [{"role": "assistant", "content": "orphan"}],
+        [{"role": "user", "content": "one"}, {"role": "assistant", "content": "answer"}],
+        [{"role": "user", "content": "two"}],
+    ]
+
+
+def test_sanitize_for_provider_switch_on_empty_and_clean_histories() -> None:
+    assert sanitize_for_provider_switch([]) == []
+
+    history = [{"role": "user", "content": "hi"}]
+    cleaned = sanitize_for_provider_switch(history)
+    assert cleaned == history
+    assert cleaned is not history and cleaned[0] is not history[0]
+
+
+def test_compaction_of_an_empty_history_returns_it_untouched() -> None:
+    history: list[dict] = []
+    assert micro_compact(history, threshold_bytes=0) == (history, 0)
+    assert micro_compact(history, threshold_bytes=0)[0] is history
+    assert hard_compact(history, max_bytes=0, deterministic_brief="state") == (history, 0)
+    assert hard_compact(history, max_bytes=0)[0] is history
