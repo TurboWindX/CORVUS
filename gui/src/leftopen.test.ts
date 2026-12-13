@@ -289,4 +289,43 @@ describe("collectLeftOpen", () => {
     expect(open[0].refId).toBe("pivot-1");
     expect(open[0].what).toContain("/tmp/agent");
   });
+
+  it("keeps a plugin run open until its own cleanup ran cleanly with the same targets and arguments", () => {
+    const run = { plugin_id: "probe", targets: ["10.0.0.10", "10.0.0.11"], arguments: { port: 8443, label: "a" } };
+    const opened = makePlan({
+      id: "plan-run",
+      kind: "plugin",
+      created: "2026-12-12T10:00:00Z",
+      acting: { ...run, cleanup: false },
+      result: { left_open: true, ok: true },
+      note: "Left open: plugin probe declares a cleanup run.",
+    });
+    const cleanup = (id: string, acting: Record<string, unknown>, result: Record<string, unknown>) =>
+      makePlan({ id, kind: "plugin", created: "2026-12-12T11:00:00Z", acting: { ...run, cleanup: true, ...acting }, result });
+
+    const alone = collectLeftOpen([opened], []);
+    expect(alone.open).toHaveLength(1);
+    expect(alone.open[0].what).toBe("what plugin probe left on 10.0.0.10, 10.0.0.11");
+    expect(alone.open[0].howToClose).toContain("cleanup run");
+
+    // not closed by: a cleanup that failed, one for other arguments, other targets, or another plugin
+    for (const other of [
+      cleanup("c-failed", {}, { cleanup: true, ok: false }),
+      cleanup("c-args", { arguments: { port: 22, label: "a" } }, { cleanup: true, ok: true }),
+      cleanup("c-targets", { targets: ["10.0.0.10"] }, { cleanup: true, ok: true }),
+      cleanup("c-plugin", { plugin_id: "other" }, { cleanup: true, ok: true }),
+    ]) {
+      expect(collectLeftOpen([opened, other], []).open).toHaveLength(1);
+    }
+
+    // closed by its cleanup, whatever order the targets and arguments were written in
+    const closing = cleanup("c-ok", { targets: ["10.0.0.11", "10.0.0.10"], arguments: { label: "a", port: 8443 } }, { cleanup: true, ok: true });
+    const { open, closed } = collectLeftOpen([opened, closing], []);
+    expect(open).toHaveLength(0);
+    expect(closed[0].closedBy?.planId).toBe("c-ok");
+
+    // one cleanup closes one run: a second run of the same stays open
+    const again = makePlan({ ...opened, id: "plan-run-2", kind: "plugin", acting: { ...run, cleanup: false }, result: { left_open: true, ok: true } });
+    expect(collectLeftOpen([opened, again, closing], []).open).toHaveLength(1);
+  });
 });

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hmac
 import ipaddress
 import json
 import os
@@ -16,6 +17,7 @@ import re
 import secrets
 import shutil
 import signal
+import sys
 import tempfile
 import time
 import uuid
@@ -28,8 +30,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import plugins
 from .egress import classify_target_routes, route_problems
 from .engagements import resolve_engagement_dir
+from .playbooks.acting_plugin import PluginRequest, invocations as plugin_invocations
 from .policy.scope import ActionClass, ScopeEngine, Verdict, load_scope
 from .settings import Settings
 from .pivot_ssh import KeyscanRequest, keyscan_argv, parse_keyscan
@@ -192,6 +196,27 @@ async def _stream(proc: asyncio.subprocess.Process, on_line) -> tuple[bytes, byt
 
     out, err, _ = await asyncio.gather(stdout(), stderr(), proc.wait())
     return out, err
+
+
+# What the runner keeps of one stream of one plugin run. A plugin is somebody else's program: it
+# may print without end, and the rest is read and dropped so that it is never left blocked on a
+# full pipe. And how long the runner goes on reading after the plugin has ended: something the
+# plugin started may still hold its output open, and the job does not wait for that.
+PLUGIN_OUTPUT_CAP = 512 * 1024
+PLUGIN_DRAIN_S = 5.0
+
+
+async def _read_capped(stream, kept: bytearray, cap: int) -> bool:
+    """Read a stream to its end into `kept`, keeping at most `cap` bytes. Returns whether more
+    came than was kept. `kept` is the caller's, so what was read is there even if this is
+    cancelled part-way (a run that timed out still shows what it printed)."""
+    cut = False
+    while chunk := await stream.read(65536):
+        room = cap - len(kept)
+        if room > 0:
+            kept += chunk[:room]
+        cut = cut or len(chunk) > room
+    return cut
 
 
 def kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -1237,6 +1262,99 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             procs.pop(job["id"], None)
             _shred(workdir)
             job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    async def run_plugin(job: dict, workdir: Path, req: PluginRequest, plugin: plugins.Plugin,
+                         runs: list[tuple[str | None, list[str]]], lock: dict) -> None:
+        """Run a verified plugin: its entrypoint and the rendered tokens, one process for each run,
+        never through a shell. The depot secret goes into the one environment variable the plugin
+        named and nowhere else, and every form of it is starred out of what the plugin printed.
+
+        A run that fails or times out does not fail the job: the runs so far come back with how
+        each ended, because a plugin that got as far as starting may have changed something, and
+        the core has to hear of it to keep it on the left-open list. Only a job in which nothing
+        ran at all (the entrypoint could not be started, or the plugin changed before its first
+        run) ends failed."""
+        secrets = web.secret_forms(req.secret or "")
+        secret_env = {plugin.secret_env: req.secret} if plugin.secret_env and req.secret else {}
+        limit = min(plugin.timeout_s, settings.job_timeout_s)
+        done: list[dict] = []
+        try:
+            for target, argv in runs:
+                if job["status"] == "cancelled":
+                    break
+                command = plugin.command(argv)
+                if os.name == "nt" and plugin.entrypoint_path.suffix.lower() == ".py":
+                    command = [sys.executable, *command]  # no interpreter line on Windows (a development host)
+                row = {"target": target, "returncode": None, "stdout": "", "stderr": "",
+                       "truncated": False, "timed_out": False, "error": None}
+                try:
+                    # Verified once more, at the last moment before each start: a plan for many
+                    # targets runs for a while, and every one of its runs starts the files that
+                    # were approved or does not start.
+                    await asyncio.to_thread(plugins.verify_plugin, plugin)
+                except plugins.PluginError as exc:
+                    row["error"] = f"not started: {exc}"
+                    done.append(row)
+                    break
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *command,
+                        cwd=str(workdir),
+                        env={**tool_env(workdir), **secret_env},
+                        start_new_session=True,  # a process group of its own: a timeout stops what it started too
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except OSError as exc:
+                    row["error"] = ("could not start the entrypoint (it must be executable and begin with an "
+                                    f"interpreter line): {exc.strerror or type(exc).__name__}")
+                    done.append(row)
+                    break
+                procs[job["id"]] = proc
+                out, err = bytearray(), bytearray()
+                # Both streams are read while the plugin runs, so it never blocks on a full pipe.
+                readers = [asyncio.ensure_future(_read_capped(proc.stdout, out, PLUGIN_OUTPUT_CAP)),
+                           asyncio.ensure_future(_read_capped(proc.stderr, err, PLUGIN_OUTPUT_CAP))]
+                try:
+                    try:
+                        await asyncio.wait_for(proc.wait(), limit)
+                        row["returncode"] = proc.returncode
+                    except asyncio.TimeoutError:
+                        kill_process_group(proc)
+                        await proc.wait()
+                        row.update(timed_out=True, error=f"timed out after {limit} s")
+                    read, unread = await asyncio.wait(readers, timeout=PLUGIN_DRAIN_S)
+                    row["truncated"] = bool(unread) or any(
+                        task.exception() is None and task.result() for task in read)
+                except BaseException:
+                    kill_process_group(proc)  # the job itself was stopped: nothing it started stays
+                    raise
+                finally:
+                    for task in readers:
+                        task.cancel()
+                    procs.pop(job["id"], None)
+                row["stdout"] = web.scrub(bytes(out).decode("utf-8", errors="replace"), secrets)
+                row["stderr"] = web.scrub(bytes(err).decode("utf-8", errors="replace"), secrets)
+                done.append(row)
+                if row["timed_out"]:
+                    break  # the runs after a hung one are not started
+            if done and all(row["returncode"] is None and not row["timed_out"] for row in done):
+                job.update(status="failed", plugin={}, stderr=done[0]["error"] or "the plugin did not start")
+                return
+            job["plugin"] = {"plugin_id": plugin.id, "version": plugin.version, "digest": plugin.digest,
+                             "output_mode": plugin.output_mode, "cleanup": req.cleanup, "runs": done}
+            if job["status"] != "cancelled":
+                job["status"] = "done"
+            after = await gate()
+            if job["status"] == "done" and (broke := _egress_broke(lock, after)):
+                left = ("" if req.cleanup or plugin.cleanup_argv_template is None else
+                        " The plugin did run: what it left on the target is NOT tracked. Run its cleanup "
+                        "(run_plugin, the same targets and arguments, cleanup true).")
+                job.update(status="failed", plugin={}, stderr=broke + "Result discarded; run it again." + left)
+        except Exception as exc:  # noqa: BLE001 -- a job failure is the job's, never a wedge
+            job.update(status="failed", plugin={},
+                       stderr=web.scrub(f"plugin {plugin.id} failed: {type(exc).__name__}: {exc}", secrets))
 
     async def run_trust_abuse(job: dict, workdir: Path, req: trust_abuse.TrustAbuseRequest, lock: dict) -> None:
         """Child-to-forest escalation (raiseChild.py dump path). Authenticated with a child DA login
@@ -3062,6 +3180,46 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                              read=request.action_class() is not ActionClass.intrusive)
         return _start("web", web.render_command(request).split(" "),
                       lambda job, wd: run_web(job, wd, request, egress))
+
+    @app.post("/plugin")
+    async def create_plugin(request: PluginRequest) -> dict:
+        """Run one plugin. The runner trusts nothing the core sent: it reads and verifies the plugin
+        itself, starts nothing whose manifest is not the one the plan was approved with, applies
+        the engagement's trust rule again (an approval withdrawn since the plan was made is
+        withdrawn here), and renders the command from its own copy."""
+        if settings.plugins_dir is None or not settings.plugins_dir.is_dir():
+            raise HTTPException(409, "no plugin directory is configured on the runner (TH_PLUGINS_DIR). Nothing was sent.")
+        engagement = resolve_engagement_dir(settings)
+        try:
+            plugin = plugins.load_plugin(plugins.plugin_dir(settings.plugins_dir, request.plugin_id))
+            if not hmac.compare_digest(plugin.digest, request.expected_digest):
+                raise HTTPException(
+                    409, f"plugin {plugin.id} changed since this plan was made: its manifest is now "
+                    f"{plugin.digest[:12]}..., the plan was approved for {request.expected_digest[:12]}.... Nothing was sent.")
+            plugins.check_trust(plugin, load_scope(engagement / "scope.yaml").kind,
+                                plugins.load_approved(engagement / plugins.APPROVED_NAME))
+            if plugin.action_class is not request.action_class:
+                raise HTTPException(409, f"plugin {plugin.id} is {plugin.action_class.value}, and the plan was "
+                                    f"approved as {request.action_class.value}. Nothing was sent.")
+            if request.secret and not plugin.secret_env:
+                raise HTTPException(409, f"plugin {plugin.id} takes no secret (it declares no secret_env). Nothing was sent.")
+            targets = []
+            for target in request.targets:
+                try:
+                    ipaddress.ip_network(target, strict=False)
+                except ValueError:
+                    raise HTTPException(409, "plugin targets are addresses or networks, so scope and egress can be "
+                                        "checked. Nothing was sent.") from None
+                targets.append(target)
+            runs = plugin_invocations(plugin, request.arguments, targets, cleanup=request.cleanup)
+        except plugins.PluginTrustError as exc:
+            raise HTTPException(403, f"{exc} Nothing was sent.") from None
+        except plugins.PluginError as exc:
+            raise HTTPException(409, f"{exc}. Nothing was sent.") from None
+        egress = await _gate(targets, plugin.action_class,
+                             read=plugin.action_class not in (ActionClass.intrusive, ActionClass.destructive))
+        return _start("plugin", [f"plugin:{plugin.id}", *runs[0][1]],
+                      lambda job, wd: run_plugin(job, wd, request, plugin, runs, egress), initial={})
 
     @app.post("/trust_abuse")
     async def create_trust_abuse(request: trust_abuse.TrustAbuseRequest) -> dict:

@@ -192,6 +192,11 @@ class Plugin:
         """True when the template names a single target: one run for each target of the plan."""
         return _uses(self.argv_template, "target")
 
+    @property
+    def cleanup_per_target(self) -> bool:
+        """The same for the cleanup template: one cleanup run for each target."""
+        return _uses(self.cleanup_argv_template, "target")
+
     def command(self, argv: Sequence[str]) -> list[str]:
         """The full argument vector of a run: the entrypoint, then the rendered tokens."""
         return [str(self.entrypoint_path), *argv]
@@ -299,6 +304,21 @@ def _json_object(raw: bytes, what: str) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- paths and bytes
+
+
+def check_plugin_id(value: object) -> str:
+    """A plugin id as a caller may send it: the slug and nothing else. Returns it; raises
+    `PluginFormatError`. Check an id with this before it becomes part of a path."""
+    if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+        raise PluginFormatError(f"{_show(value)} is not a plugin id "
+                                "(lower-case letters, digits, '-', '_'; 1 to 48 characters)")
+    return value
+
+
+def plugin_dir(root: str | os.PathLike, plugin_id: object) -> Path:
+    """Where the plugin with this id lives under `root`. The id is checked first, so what comes
+    back is always a direct child of `root`."""
+    return Path(root) / check_plugin_id(plugin_id)
 
 
 def check_relpath(value: object) -> str:

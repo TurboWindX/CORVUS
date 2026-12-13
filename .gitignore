@@ -18,6 +18,10 @@ gui/dist/
 *.ccache
 *.kdbx
 
+# Out-of-tree plugins are the operator's own. Only the contract's README is tracked.
+/plugins/*
+!/plugins/README.md
+
 # Local offline mirror of The Hacker Recipes (GPL-3.0, its own license). Kept as a local clone that
 # can be `git pull`ed, not vendored into this repo (license/redistribution is an open item; see the
 # tracked README in that dir). The markdown still ships into the core image via COPY core/src.

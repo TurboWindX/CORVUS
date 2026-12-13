@@ -6,6 +6,7 @@ import contextlib
 import ipaddress
 import re
 
+from . import plugins as plugin_sdk
 from .auth import OperatorAuth
 from .autonomy import AutonomyService
 from .coverage import _covers, coverage_report
@@ -119,6 +120,9 @@ class Harness:
         # acting plans that reach the gate (a relay's Perch forwarder) use these, like runner/depot
         self.playbooks.gate = self.gate
         self.playbooks.pivots = self.pivots
+        self.playbooks.plugins_dir = self.settings.plugins_dir
+        # beside scope.yaml, where the runner reads it too: it applies the same trust rule itself
+        self.playbooks.approved_plugins_path = self.scope_path.parent / plugin_sdk.APPROVED_NAME
         self.intel = IntelService(self.intel_cache, self.dir)
         # Per-engagement crow token registry (switching engagements revokes any stale leases).
         if hasattr(self, "crows"):

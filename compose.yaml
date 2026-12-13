@@ -22,10 +22,14 @@ services:
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
       TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
       TH_ASSISTANT_URL: http://10.213.251.3:8792
+      # Out-of-tree plugins (plugins/README.md). Read-only here and in the runner: the core lists
+      # and verifies them, the runner verifies them again and is the only one that starts one.
+      TH_PLUGINS_DIR: /plugins
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements
       - th-data:/data
+      - ${TH_PLUGINS:-./plugins}:/plugins:ro
       - th-gate-ctl:/run/corvus-gate
       - th-pivot-ctl:/run/corvus-pivot
     ports:
@@ -169,10 +173,12 @@ services:
       # Where a job holds a file it pulled off a share (or kept) until the core has sealed it
       # into the depot: on disk, in the clear, for as long as that takes and no longer.
       TH_FILE_HOLD_DIR: /var/lib/th-files
+      TH_PLUGINS_DIR: /plugins
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements:ro
       - th-runner-files:/var/lib/th-files
+      - ${TH_PLUGINS:-./plugins}:/plugins:ro
     cap_drop: [ALL]
     cap_add: [NET_RAW]
     # No network of its own: it shares the gate's, and starts only once the lock is in place.

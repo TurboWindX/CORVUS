@@ -14,6 +14,7 @@ class Settings(BaseModel):
     lock_scope: bool = False
     data_dir: Path = Path("data")
     gui_dir: Path | None = None
+    plugins_dir: Path | None = None
 
     bind: str = "127.0.0.1"
     port: int = 8787
@@ -58,6 +59,7 @@ class Settings(BaseModel):
             "TH_ENGAGEMENTS_DIR": "engagements_dir",
             "TH_DATA_DIR": "data_dir",
             "TH_GUI_DIR": "gui_dir",
+            "TH_PLUGINS_DIR": "plugins_dir",
             "TH_BIND": "bind",
             "TH_PORT": "port",
             "TH_RUNNER_URL": "runner_url",

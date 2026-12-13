@@ -19,6 +19,7 @@ type MatchKey =
   | { kind: "delegation"; delegateTo: string; delegateFrom: string }
   | { kind: "addcomputer"; computer: string }
   | { kind: "mssql"; op: string; host: string; linkedServer: string }
+  | { kind: "plugin"; pluginId: string; run: string }
   | { kind: "other" };
 
 const DACL_INVERSES = new Set(["remove_rights", "restore_ownership", "remove_group_member"]);
@@ -38,6 +39,19 @@ function norm(value: unknown): string {
 
 function normComputer(value: unknown): string {
   return norm(value).replace(/\$+$/, "");
+}
+
+/**
+ * What one plugin run was run with, as one string: its targets and its arguments, whatever order
+ * they were written in. A cleanup closes a run only when it was given the same.
+ */
+function pluginRun(acting: Record<string, unknown>): string {
+  const targets = Array.isArray(acting.targets) ? acting.targets.map((t) => norm(t)).sort() : [];
+  const given = acting.arguments && typeof acting.arguments === "object" ? (acting.arguments as Record<string, unknown>) : {};
+  const args = Object.keys(given)
+    .sort()
+    .map((name) => [name, given[name]]);
+  return JSON.stringify([targets, args]);
 }
 
 function timestamp(iso: string): number {
@@ -109,6 +123,15 @@ function describePlanWrite(plan: Plan, step: Step): { what: string; key: MatchKe
     };
   }
 
+  if (plan.kind === "plugin") {
+    const pluginId = str(acting.plugin_id);
+    const targets = Array.isArray(acting.targets) ? acting.targets.map((t) => str(t)).filter(Boolean) : [];
+    return {
+      what: `what plugin ${pluginId || "?"} left on ${targets.join(", ") || plan.targets.join(", ")}`,
+      key: pluginId ? { kind: "plugin", pluginId, run: pluginRun(acting) } : { kind: "other" },
+    };
+  }
+
   const fallback =
     changeKind || changeObject ? `${changeKind || op || plan.kind} on ${changeObject}` : op || plan.kind;
   return { what: fallback.trim(), key: { kind: "other" } };
@@ -159,6 +182,12 @@ function closingMatchScore(plan: Plan, step: Step, key: MatchKey): number {
       return linked !== "" && linked === key.linkedServer ? 2 : 0;
     }
     return 2;
+  }
+
+  if (key.kind === "plugin" && plan.kind === "plugin") {
+    // the plugin's own cleanup run, ended cleanly, with the targets and arguments of the run it closes
+    if (acting.cleanup !== true || r.ok !== true) return 0;
+    return str(acting.plugin_id) === key.pluginId && pluginRun(acting) === key.run ? 2 : 0;
   }
 
   return 0;

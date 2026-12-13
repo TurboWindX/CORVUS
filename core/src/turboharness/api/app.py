@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .. import __version__
+from .. import __version__, plugins as plugin_sdk
 from ..auth import AuthError
 from ..autonomy import AutonomyError, MandateRequest
 from ..depot import DepotError
@@ -62,6 +62,9 @@ from ..playbooks.acting_crack import create_crack
 from ..playbooks.acting_fileread import create_read_files
 from ..playbooks.acting_snaffle import create_snaffle
 from ..playbooks.acting_web import create_web  # noqa: F401 -- registers the web acting descriptor
+from ..playbooks.acting_plugin import (
+    approved_path as approved_plugins_path, create_plugin_plan, list_plugins as list_custom_plugins,
+)
 from ..playbooks.acting_pullfile import create_pullfile
 from ..pivot_models import DEFAULT_PIVOT_PORT
 from ..playbooks.acting_resolve import create_resolve
@@ -79,6 +82,16 @@ class OutputBody(BaseModel):
 
 class KillBody(BaseModel):
     engaged: bool
+
+
+class PluginPlanBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plugin_id: str = Field(max_length=64)
+    targets: list[str] = Field(max_length=64)
+    arguments: dict[str, object] | None = None
+    credential_id: str | None = Field(default=None, max_length=64)
+    cleanup: bool = False
 
 
 class PivotProposeBody(BaseModel):
@@ -2802,6 +2815,59 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     )
     app.state.lab = lab_service
     app.include_router(build_lab_router(lambda: app.state.lab, operator))
+
+    # -- out-of-tree plugins: the catalog, the operator's approval of a manifest digest, and a plan ---
+
+    @app.get("/api/plugins")
+    async def get_plugins() -> dict:
+        return list_custom_plugins(harness.playbooks)
+
+    @app.post("/api/plugins/{plugin_id}/approve")
+    async def approve_custom_plugin(plugin_id: str, who: str = Depends(operator)) -> dict:
+        """Approve the plugin as it is on disk now: its manifest digest is what is recorded, so
+        any later change to any of its files needs a new approval."""
+        root = harness.settings.plugins_dir
+        if root is None or not root.is_dir():
+            raise HTTPException(409, "no plugin directory is configured (TH_PLUGINS_DIR)")
+        try:
+            plugin = plugin_sdk.load_plugin(plugin_sdk.plugin_dir(root, plugin_id))
+            approved = plugin_sdk.approve_plugin(approved_plugins_path(harness.playbooks), plugin, approved_by=who)
+        except plugin_sdk.PluginError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(409, f"the approval could not be written beside the engagement's scope: {exc.strerror or exc}") from None
+        harness.evidence.append(
+            "plugin_approved",
+            {"plugin_id": plugin.id, "version": plugin.version, "digest": plugin.digest,
+             "action_class": plugin.action_class.value},
+            operator=who,
+        )
+        return {"approved": approved[plugin.digest], "digest": plugin.digest, **list_custom_plugins(harness.playbooks)}
+
+    @app.post("/api/plugins/{plugin_id}/revoke")
+    async def revoke_custom_plugin(plugin_id: str, who: str = Depends(operator)) -> dict:
+        """Withdraw the approval of every digest of this plugin. It need not be on disk any more."""
+        try:
+            plugin_sdk.check_plugin_id(plugin_id)
+            removed = plugin_sdk.revoke_plugin(approved_plugins_path(harness.playbooks), plugin_id=plugin_id)
+        except plugin_sdk.PluginError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError as exc:
+            raise HTTPException(409, f"the approval could not be withdrawn: {exc.strerror or exc}") from None
+        if removed:
+            harness.evidence.append("plugin_revoked", {"plugin_id": plugin_id, "digests": removed}, operator=who)
+        return {"revoked": removed, **list_custom_plugins(harness.playbooks)}
+
+    @app.post("/api/plans/plugin")
+    async def propose_plugin_plan(body: PluginPlanBody, who: str = Depends(operator)) -> dict:
+        try:
+            plan = create_plugin_plan(
+                harness.playbooks, body.plugin_id, body.targets, body.arguments,
+                credential_id=body.credential_id, cleanup=body.cleanup, requested_by=who,
+            )
+        except PlaybookError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return plan.model_dump(mode="json")
 
     # MCP endpoint for the brain, served at /mcp on the same port.
     app.router.routes.extend(mcp_app.routes)

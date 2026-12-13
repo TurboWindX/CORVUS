@@ -1252,3 +1252,29 @@ def test_many_approvals_at_once_lose_none(tmp_path):
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(lambda plugin: plugins.approve_plugin(path, plugin), loaded))
     assert set(plugins.load_approved(path)) == {plugin.digest for plugin in loaded}
+
+
+# --------------------------------------------------------------------------- ids sent by a caller
+
+
+@pytest.mark.parametrize("value", ["../banner", "banner/..", "banner/../banner", "a/b", "a\\b", "/abs", "C:banner",
+                                   "Banner", "", ".", "..", "banner ", "banner" + NUL, None, 7, ["banner"]])
+def test_an_id_that_is_not_a_slug_never_becomes_a_path(tmp_path, value):
+    with pytest.raises(PluginFormatError, match="not a plugin id"):
+        plugins.check_plugin_id(value)
+    with pytest.raises(PluginFormatError, match="not a plugin id"):
+        plugins.plugin_dir(tmp_path, value)
+
+
+def test_a_slug_gives_a_direct_child_of_the_root(tmp_path):
+    assert plugins.check_plugin_id("web-probe_2") == "web-probe_2"
+    assert plugins.plugin_dir(tmp_path, "banner") == tmp_path / "banner"
+    assert plugins.load_plugin(plugins.plugin_dir(build(tmp_path).parent, "banner")).id == "banner"
+
+
+def test_the_cleanup_template_says_for_itself_whether_it_runs_for_each_target(tmp_path):
+    each = load(tmp_path / "a", playbook={"cleanup_argv_template": ["--undo", "{target}"]})
+    once = load(tmp_path / "b", playbook={"cleanup_argv_template": ["--undo-all", "{targets_csv}"]})
+    none = load(tmp_path / "c")
+    assert (each.cleanup_per_target, once.cleanup_per_target, none.cleanup_per_target) == (True, False, False)
+    assert once.per_target is True  # the run is per target; its cleanup is one run for all

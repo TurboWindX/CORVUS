@@ -104,6 +104,8 @@ class FakeRunner:
         self.responder_live: dict[str, dict] = {}
         self.krb_starts: list = []               # krbrelayx listener requests (the key request model)
         self.webs: list = []                     # web inspection requests
+        self.plugins: list = []                  # plugin requests
+        self.plugin_result: dict | None = None   # what the next plugin job answers, when a test sets it
         self.cert_auths: list = []
         self.mssqls: list = []
         self.gettgts: list = []
@@ -685,6 +687,18 @@ Stopped: Wed Dec  9 00:37:10 2026
                     "auth_schemes": ["negotiate"], "sso_redirect": None, "security_headers": {},
                     "tls": None, "redirects": [], "blocked_redirects": [], "truncated": False,
                     "body_snippet": "<title>Admin Portal</title>"}]}
+
+    async def run_plugin(self, request) -> dict:
+        self.plugins.append(request)
+        if self.plugin_result is not None:
+            return self.plugin_result
+        return {
+            "plugin_id": request.plugin_id, "version": "1.0.0", "digest": request.expected_digest,
+            "output_mode": "text", "cleanup": request.cleanup,
+            "runs": [{"target": target, "returncode": 0, "stdout": f"ok:{request.plugin_id}:{target}\n",
+                      "stderr": "", "truncated": False, "timed_out": False, "error": None}
+                     for target in request.targets],
+        }
 
     async def relay_start(self, request) -> dict:
         sid = f"relay-fake{len(self.relay_specs)}"
