@@ -26,3 +26,6 @@ packages = ["src/turboharness"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "real_lockout: run against the lockout governor as it ships (see tests/conftest.py: roomy_lockout)",
+]

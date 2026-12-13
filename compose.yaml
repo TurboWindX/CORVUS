@@ -173,11 +173,14 @@ services:
       # Where a job holds a file it pulled off a share (or kept) until the core has sealed it
       # into the depot: on disk, in the clear, for as long as that takes and no longer.
       TH_FILE_HOLD_DIR: /var/lib/th-files
+      # the lockout governor's count of logins sent, per account: the runner's own, kept across restarts
+      TH_LEDGER_DIR: /var/lib/th-ledger
       TH_PLUGINS_DIR: /plugins
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements:ro
       - th-runner-files:/var/lib/th-files
+      - th-runner-ledger:/var/lib/th-ledger
       - ${TH_PLUGINS:-./plugins}:/plugins:ro
     cap_drop: [ALL]
     cap_add: [NET_RAW]
@@ -233,3 +236,4 @@ volumes:
   th-pivot-ctl: {}
   th-local-llm: {}
   th-runner-files: {}
+  th-runner-ledger: {}

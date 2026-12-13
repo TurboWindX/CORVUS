@@ -582,14 +582,15 @@ def build_mcp(
         """Password spray: ONE candidate password/NT hash (depot loot id) against MANY accounts
         (T1110.003). INTRUSIVE; writes nothing.
 
-        GUARD: the runner reads the domain lockout policy first and refuses unless one attempt per
-        account fits the budget (unreadable = unsafe); structural, below approval. It assumes
-        badPwdCount 0: an account already near lockout can still lock. Confirm on a live client.
+        GUARD, below approval: the runner counts logins already sent to each account in the
+        lockout window and sprays only accounts with room. The rest are skipped and named (result:
+        tried, skipped). No readable or declared policy: nothing is sent. Blind to wrong passwords
+        from users or other tools unless the directory can be read.
 
         dc_ip: DC's IP (policy target). domain: AD domain. users: sAMAccountNames.
         credential_id: depot loot id with the candidate password or NT hash. protocol: smb|ldap.
 
-        Approve (or a mandate); the lockout guard can still refuse. Auth successes land in the depot.
+        Approve (or a mandate); the guard may still skip accounts. Hits go to the depot.
         """
         try:
             plan = create_spray(harness.playbooks, dc_ip, domain, users, credential_id, protocol=protocol, requested_by="brain")

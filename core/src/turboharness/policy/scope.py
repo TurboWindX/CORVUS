@@ -303,6 +303,60 @@ class Authorization(BaseModel):
         return bool(self.purpose and self.authorized_by)
 
 
+class LockoutLimit(BaseModel):
+    """An account-lockout limit the operator declares, as the client gave it: how many wrong
+    passwords lock an account, and how long the domain keeps counting them.
+
+    It is for a domain whose policy the harness cannot read. Where the policy can be read too,
+    the stricter of the two applies (the lower threshold, the longer window). A declaration can
+    make the harness send less and never more: it cannot say that lockout is off (a threshold of
+    0). "Off" is believed only when the domain itself says so.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    threshold: int = Field(ge=1, le=999)
+    window_minutes: int = Field(ge=1, le=99999)
+
+
+class DomainLockout(LockoutLimit):
+    # The domain's short (NetBIOS) name, so a login given as SHORT\user is counted on this domain.
+    netbios: str | None = None
+
+    @field_validator("netbios")
+    @classmethod
+    def _short(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", value):
+            raise ValueError("netbios: the domain's short name, 15 characters at most")
+        return value
+
+
+class LockoutConfig(BaseModel):
+    """`lockout:` in scope.yaml. Read by the runner itself, from the file; no request carries it,
+    and no assistant tool writes it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domains: dict[str, DomainLockout] = Field(default_factory=dict)  # by DNS name
+    local_accounts: LockoutLimit | None = None  # accounts that live on one machine, and web logins by bare name
+
+    @field_validator("domains")
+    @classmethod
+    def _dns_names(cls, value: dict[str, DomainLockout]) -> dict[str, DomainLockout]:
+        out: dict[str, DomainLockout] = {}
+        for raw, entry in value.items():
+            name = str(raw).strip().rstrip(".").lower()
+            if "." not in name or not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", name):
+                raise ValueError(f"lockout.domains: {raw!r} is not a DNS domain name (corp.example)")
+            if name in out:
+                raise ValueError(f"lockout.domains: {name} is declared twice")
+            out[name] = entry
+        return out
+
+
 class ScopeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -315,6 +369,7 @@ class ScopeConfig(BaseModel):
     auth_dependency: TargetList = Field(default_factory=TargetList)
     third_party_infra: TargetList = Field(default_factory=TargetList)
     excluded: TargetList = Field(default_factory=TargetList)
+    lockout: LockoutConfig = Field(default_factory=LockoutConfig)
     matrix: dict[Tier, dict[ActionClass, Verdict]] = Field(default_factory=dict)
 
     @field_validator("engagement")

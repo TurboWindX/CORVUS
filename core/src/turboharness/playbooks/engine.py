@@ -654,6 +654,44 @@ class PlaybookEngine:
             with contextlib.suppress(Exception):
                 self.store.note_smb_hosts(facts, source=plan.id)
 
+    def _keep_lockout(self, runner, plan: Plan) -> None:
+        """What the runner's lockout governor decided for this plan's jobs goes into the evidence
+        log, whatever became of the plan: which limit applied and whether it was read from the
+        domain or declared, which accounts a login was sent to, which were skipped and why, which
+        logins were proven accepted. Names, counts and times only. It is the record a lost ledger
+        is rebuilt from. Never a reason for a plan to fail."""
+        drain = getattr(runner, "drain_lockout", None)
+        if drain is None:
+            return
+        try:
+            records = drain()
+            for record in records:
+                self.evidence.append("lockout", {"plan": plan.id, **record})
+            if records:  # the plan's ingest reads them: a spray that tried nothing says so
+                kept = self.__dict__.setdefault("lockout_records", {})
+                kept[plan.id] = records
+                for old in list(kept)[:-64]:
+                    del kept[old]
+        except Exception:  # noqa: BLE001
+            return
+
+    async def _seed_lockout(self, runner) -> None:
+        """A runner whose ledger is new lets no login through until it has been given the logins
+        on record. The core replays them from this engagement's evidence log. It can only add to
+        the runner's count. If this fails the runner still refuses, which is the safe end."""
+        state, seed = getattr(runner, "lockout_state", None), getattr(runner, "seed_lockout", None)
+        if state is None or seed is None:
+            return
+        try:
+            if (await state()).get("seeded"):
+                return
+            keys = ("job", "at", "kind", "sent", "accepted")
+            records = [{key: record["payload"][key] for key in keys if key in record["payload"]}
+                       for record in self.evidence.read() if record.get("kind") == "lockout"]
+            await seed([record for record in records if "job" in record and "at" in record])
+        except Exception:  # noqa: BLE001
+            return
+
     SERVED = ("pulled", "kept")  # a file row's status when the runner will hand the file over
 
     async def _take_files(self, plan: Plan, step: StepState, desc, raw):
@@ -797,7 +835,18 @@ class PlaybookEngine:
                 elif desc.reveal and getattr(spec, "credential_id", None):
                     revealed = self.depot.reveal([spec.credential_id], f"{plan.kind}:{plan.id}")[0]
                     secret = self._secret_kwargs(revealed)
-                request = desc.build_request(spec, **secret)
+                named: dict = {}
+                reader_id = getattr(spec, "reader_id", None)
+                if desc.reveal and reader_id and reader_id in self.depot.items:
+                    # A second login, for the lockout governor's read of the directory. Its secret
+                    # joins `secret` (so it is starred out of any error text); its account name is
+                    # a name, and is passed beside it.
+                    reader = self.depot.reveal([reader_id], f"{plan.kind}:{plan.id}")[0]
+                    keyword = self._secret_keyword(reader.get("kind"), reader.get("hash_type", ""))
+                    if keyword in ("password", "nt_hash"):
+                        secret[f"reader_{keyword}"] = str(reader.get("value", ""))
+                        named["reader_username"] = self.depot.items[reader_id].account
+                request = desc.build_request(spec, **secret, **named)
 
             # Hygiene, structural: whatever a tool's masking does, nothing that is about to be recorded
             # may contain the revealed secret -- the command, and the fields the tool itself adds to
@@ -834,6 +883,7 @@ class PlaybookEngine:
             # time on one the depot was always going to refuse. The depot's own check stays.
             if self.depot is not None and "file_budget_bytes" in getattr(type(request), "model_fields", ()):
                 request.file_budget_bytes = pullfile.file_budget(self.depot)
+            await self._seed_lockout(self.runner)
             try:
                 if desc.live is None:
                     raw = await desc.run(self.runner, request)
@@ -847,6 +897,7 @@ class PlaybookEngine:
             finally:
                 self.activity.pop(plan.id, None)
                 self._keep_host_facts(self.runner, plan)
+                self._keep_lockout(self.runner, plan)
 
             # A job that holds files (pulled off a share, or kept because a share rule hit them)
             # hands them over here, before the ingest reads the result: each is streamed from the
@@ -872,12 +923,15 @@ class PlaybookEngine:
                              "the tool did not say was refused: read this step's evidence "
                              "(evidence_search) before concluding.")
             step.status, step.finished = StepStatus.done, _now()
-            self.store.coverage.append(
-                CoverageEntry(
-                    check=desc.coverage_check, targets=list(plan.targets), ports=outcome.coverage_ports,
-                    profile="careful", plan=plan.id, step=step.id, at=step.finished,
+            if outcome.untested:
+                plan.note = ((getattr(plan, "note", "") + " | ").strip(" |") + outcome.untested)
+            else:
+                self.store.coverage.append(
+                    CoverageEntry(
+                        check=desc.coverage_check, targets=list(plan.targets), ports=outcome.coverage_ports,
+                        profile="careful", plan=plan.id, step=step.id, at=step.finished,
+                    )
                 )
-            )
             self._finish(plan, PlanStatus.done)
             self.store.save()
             self.evidence.append(

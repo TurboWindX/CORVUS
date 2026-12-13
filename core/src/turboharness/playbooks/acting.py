@@ -54,6 +54,9 @@ class IngestResult:
     evidence: dict = field(default_factory=dict)  # the step_finished payload: counts / accounts / ids only
     result: dict = field(default_factory=dict)    # step.result: what the GUI shows
     coverage_ports: str = ""                       # the coverage ledger's "ports" slot for this tool
+    # Set when the tool tried nothing (the lockout governor held every account back): why. The plan
+    # ends done and says so, and no coverage is recorded: what was not tried was not checked.
+    untested: str = ""
 
 
 # ingest(engine, plan, step, raw) -> IngestResult. engine is the PlaybookEngine, passed in

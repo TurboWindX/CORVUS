@@ -228,11 +228,46 @@ class HttpRunner:
         # runner); the engine drains it after each plan and keeps it on the host's records
         self.host_facts: list[dict] = []
         self._fact_keys: set[str] = set()     # a job is polled many times: the same fact once
+        # what the lockout governor decided for each job (limit, accounts sent, skipped, proven),
+        # by job id: the last view of a job wins, since proof arrives when the job ends
+        self.lockout: dict[str, dict] = {}
 
     def _client(self) -> httpx.AsyncClient:
         # one hook on every response: each job view passes through it, whatever method polls
         return httpx.AsyncClient(base_url=self.base_url, timeout=15.0,
-                                event_hooks={"response": [self._keep_host_facts]})
+                                event_hooks={"response": [self._keep_host_facts, self._keep_lockout]})
+
+    async def _keep_lockout(self, response: httpx.Response) -> None:
+        """The lockout governor's record of a job, carried on the job view, is kept whatever
+        becomes of the job: a login that was sent was sent, even if the job then failed."""
+        path = response.request.url.path
+        if response.status_code != 200 or "/jobs/" not in path or "/files/" in path:
+            return
+        try:
+            record = response.json().get("lockout")
+        except (ValueError, RuntimeError, AttributeError):
+            return
+        if isinstance(record, dict) and record.get("job") and len(self.lockout) < 4096:
+            self.lockout[str(record["job"])] = record
+
+    def drain_lockout(self) -> list[dict]:
+        """Take the lockout records gathered since the last call."""
+        records, self.lockout = list(self.lockout.values()), {}
+        return records
+
+    async def lockout_state(self) -> dict:
+        try:
+            async with httpx.AsyncClient(base_url=self.base_url, timeout=15.0) as client:
+                reply = await client.get("/lockout")
+                return reply.json() if reply.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            return {}
+
+    async def seed_lockout(self, records: list[dict]) -> dict:
+        """Replay the logins on record into a ledger that is new. It only ever adds."""
+        async with httpx.AsyncClient(base_url=self.base_url, timeout=60.0) as client:
+            reply = await client.post("/lockout/seed", json={"records": records, "complete": True})
+            return reply.json() if reply.status_code == 200 else {}
 
     async def _keep_host_facts(self, response: httpx.Response) -> None:
         """What NetExec said about a host (read off the run by the runner, carried on the job

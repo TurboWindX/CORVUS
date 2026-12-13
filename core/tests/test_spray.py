@@ -21,6 +21,9 @@ from turboharness.api import app as _app  # noqa: F401
 from test_api import PASSPHRASE, client, sign_in
 from test_mission import settle
 
+# The guard under test is the lockout governor as it ships: nothing about the policy is stood in.
+pytestmark = pytest.mark.real_lockout
+
 
 # -- the tool module ---------------------------------------------------------------------------
 

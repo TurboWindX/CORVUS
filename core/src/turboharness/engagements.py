@@ -136,6 +136,11 @@ def dump_scope_yaml(cfg: ScopeConfig) -> str:
             sub["domains"] = block["domains"]
         if sub:
             clean[tier] = sub
+    # the operator's declared lockout limits: written by hand, kept through every save
+    lockout = cfg.model_dump(mode="json", exclude_none=True)["lockout"]
+    lockout = {k: v for k, v in lockout.items() if v}
+    if lockout:
+        clean["lockout"] = lockout
     return yaml.safe_dump(clean, sort_keys=False, allow_unicode=True)
 
 
@@ -259,6 +264,12 @@ class EngagementManager:
         clean = dict(payload)
         if not clean.get("matrix"):
             clean.pop("matrix", None)
+        if "lockout" not in clean and not create:
+            # The scope form does not show the declared lockout limits. A save that does not
+            # mention them keeps the ones in the file: only a save that names them changes them.
+            with contextlib.suppress(Exception):
+                kept = load_scope(self._dir_for(str(clean.get("engagement"))) / "scope.yaml").lockout
+                clean["lockout"] = kept.model_dump(mode="json", exclude_none=True)
         try:
             cfg = ScopeConfig.model_validate(clean)
         except Exception as exc:

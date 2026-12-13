@@ -183,7 +183,7 @@ What acts (says in the plan what it changes):
 
 | Tool | What it does | Reverted in the same run? |
 |---|---|---|
-| `spray` | One password or hash against many accounts, behind a lockout guard that reads the domain policy first | nothing to revert |
+| `spray` | One password or hash against many accounts, behind the lockout governor: it counts the logins already sent to each account and sprays only the ones with room | nothing to revert |
 | `lsass` | Dumps LSASS memory on a host: logon credentials and cached Kerberos tickets | the dump stays on the target only until the tool deletes it; the copy on the runner is shredded |
 | `dpapi` | DPAPI-protected secrets (`mode=secrets`: browser logins, Credential Manager, SCCM) or crackable master-key hashes (`mode=masterkey_hash`) | nothing to revert |
 | `secretsdump` | Dumps a host's SAM (local account hashes, the machine account's among them), its LSA secrets (DPAPI system keys, service and autologon passwords) and its cached domain logons. `backend=nxc` (the default) or `backend=impacket`. With `impacket` on a domain controller it also dumps NTDS.DIT | NetExec's `regdump` reads the hives through the remote registry; `secdump` and the `impacket` backend save hives to the host's temp folder and remove them afterwards |
@@ -296,8 +296,15 @@ computer is registered, not that it is up.
 Follow the 6-step loop above (`resume_brief` -> `campaign`), proposing **one** plan at a time unless
 the operator asks otherwise. Call `playbook(id)` for a tool before its first use in an engagement.
 
-- **Lockout safety:** `spray` always reads the lockout policy first (one password across many
-  accounts, never many passwords against one account).
+- **Lockout safety:** every job that logs in passes the runner's lockout governor, not only
+  `spray`. It counts the logins already sent to each account inside the domain's lockout window,
+  across plans and restarts, and holds back an account that has no attempt to spare. A spray's
+  result says how many accounts were `tried` and how many `skipped`; a plan that tried none found
+  nothing because it looked at nothing, so do not read it as "no account uses this password", and
+  do not propose it again before the time its note gives. A plan refused with "lockout governor"
+  is not a fault to work around: say what it said and wait, or ask the operator. No tool, level or
+  mandate turns the governor off, and the limits an operator declares in `scope.yaml` are not
+  yours to set. Still one password across many accounts, never many passwords against one account.
 - **Revert & `left_open` sequences:**
   - Read `escalation_paths` after every change in what is held. Take the first route whose steps are
     all `automated: true`, propose its first step with its `arguments`, and re-check when it ends.

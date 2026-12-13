@@ -69,7 +69,20 @@ def _spray_ingest(engine, plan, step, valid_accounts) -> IngestResult:
     )
     safe = sorted(set(a for a in stored if a))
     body = {"valid": len(stored), "accounts": safe}
-    return IngestResult(evidence=dict(body), result=dict(body), coverage_ports="spray")
+    # What the runner's lockout governor let through, when it said (a real runner always does):
+    # how many accounts were tried and how many it held back. A spray in which none was tried
+    # found nothing because it looked at nothing, and must not read as "no account reuses it".
+    records = getattr(engine, "lockout_records", {}).get(plan.id) or []
+    untested = ""
+    if records:
+        tried = sum(len(record.get("sent") or []) for record in records)
+        skipped = [skip for record in records for skip in record.get("skipped") or []]
+        body.update(tried=tried, skipped=len(skipped))
+        if tried == 0 and skipped:
+            free = sorted(str(skip["free_at"]) for skip in skipped if skip.get("free_at"))
+            untested = (f"Nothing was sprayed: the lockout governor held back all {len(skipped)} accounts "
+                        f"({skipped[0].get('why')})." + (f" The first is free again at {free[0]}." if free else ""))
+    return IngestResult(evidence=dict(body), result=dict(body), coverage_ports="spray", untested=untested)
 
 
 acting.register(Acting(
@@ -90,6 +103,24 @@ acting.register(Acting(
     run=lambda runner, request: runner.run_spray(request),
     ingest=_spray_ingest,
 ))
+
+
+def _reader_for(engine, domain: str, candidate_id: str) -> str | None:
+    """A depot login already seen to work in this domain (a password or an NT hash, status valid),
+    for the runner's lockout governor to ask the directory what it counts against each account.
+    It is named on the plan by its depot id, revealed at run time, and never sprayed. None when
+    the depot holds no such login: the governor then goes by its own ledger alone."""
+    depot = getattr(engine, "depot", None)
+    wanted = domain.strip().rstrip(".").lower()
+    for item in list(getattr(depot, "items", {}).values()) if depot is not None else []:
+        if item.id == candidate_id or not item.account or getattr(item.status, "value", "") != "valid":
+            continue
+        if item.realm.strip().rstrip(".").lower() != wanted or item.account.endswith("$"):
+            continue
+        kind = getattr(item.kind, "value", "")
+        if kind == "password" or (kind == "hash" and item.hash_type == "nt"):
+            return item.id
+    return None
 
 
 def create_spray(
@@ -116,6 +147,7 @@ def create_spray(
         spec = spray.SpraySpec(
             domain=domain, domain_controller=domain_controller_ip,
             protocol=spray.Protocol(protocol), users=users, credential_id=credential_id,
+            reader_id=_reader_for(engine, domain, credential_id),
         )
     except ValueError as exc:
         raise PlaybookError(str(exc)) from exc

@@ -417,7 +417,9 @@ def test_the_child_gets_the_tool_environment_and_the_one_secret_variable(setting
     monkeypatch.setenv("TH_MCP_TOKEN", "runner-own-secret")
     monkeypatch.setenv("HTTPS_PROXY", "http://attacker:8080")
     c, digest = _runner_app(settings, tmp_path)
-    state = _finish(c, _body(digest, secret=SECRET))
+    state = _finish(c, _body(digest, secret=SECRET, secret_account="svc_plugin", secret_domain="corp.example"))
+    # the plugin's login is the operator's program's to make; the governor counted it all the same
+    assert state["lockout"]["sent"] == [["domain:corp.example", "svc_plugin"]]
     run = state["plugin"]["runs"][0]
     seen = json.loads(run["stdout"])
     assert seen["token"] == "********"  # it had the secret, and the runner starred it out of the answer
@@ -425,6 +427,15 @@ def test_the_child_gets_the_tool_environment_and_the_one_secret_variable(setting
     assert not [name for name in seen["env"] if name.startswith("TH_") or name == "HTTPS_PROXY"]
     assert {"HOME", "TMPDIR", "PATH"} <= set(seen["env"])
     assert not Path(seen["cwd"]).exists()  # the job's own workspace, gone with the job
+
+
+def test_a_plugin_handed_a_secret_without_its_account_is_refused(settings, tmp_path):
+    """The lockout governor cannot count a login it cannot name, so the plugin is not started."""
+    c, digest = _runner_app(settings, tmp_path)
+    with c:
+        answer = c.post("/plugin", json=_body(digest, secret=SECRET))
+    assert answer.status_code == 409 and "lockout governor" in answer.text and "Nothing was sent" in answer.text
+    assert SECRET not in answer.text
 
 
 def test_the_cleanup_run_uses_the_cleanup_template(settings, tmp_path):

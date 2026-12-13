@@ -131,6 +131,9 @@ class WebSpec(BaseModel):
     auth_name: str | None = None
     username: str | None = None
     credential_id: str | None = None
+    # Domains whose directory holds an account of this (bare) user name. HTTP Basic is often
+    # backed by the domain, so the lockout governor counts the login there as well as on the host.
+    directory_domains: list[str] = Field(default_factory=list, max_length=16)
     allowed_networks: list[str] = Field(default_factory=list, max_length=256)
     timeout_s: int = Field(default=TIMEOUT_S, ge=1, le=30)
 

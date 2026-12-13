@@ -150,6 +150,26 @@ acting.register(Acting(
 ))
 
 
+def _directory_domains(engine, auth, username) -> list[str]:
+    """For HTTP Basic with a bare user name: the domains whose collected directory holds an account
+    of that name. The runner's lockout governor counts the login on each of them, because a web
+    server's Basic authentication is often the domain's. A name that carries its own domain
+    (DOM\\user, user@dom) needs no help; nothing collected, nothing added."""
+    name = str(username or "").strip().lower()
+    directory = getattr(engine, "directory", None)
+    if str(auth).strip().lower() != "basic" or not name or "\\" in name or "@" in name or directory is None:
+        return []
+    domains: list[str] = []
+    try:
+        for sid in getattr(directory, "_by_sam", {}).get(name, []):
+            domain = directory.domain_of(sid)
+            if domain and "." in domain and domain not in domains:
+                domains.append(domain)
+    except Exception:  # noqa: BLE001 -- a hint: without it the login is still counted on the host
+        return []
+    return domains[:16]
+
+
 def create_web(
     engine,
     mode: str,
@@ -198,6 +218,7 @@ def create_web(
             paths=list(paths or []), url=url, method=method, headers=dict(headers or {}),
             body=body, auth=auth, auth_name=auth_name, username=username,
             credential_id=credential_id, timeout_s=timeout_s,
+            directory_domains=_directory_domains(engine, auth, username),
         )
     except ValueError as exc:
         raise PlaybookError(str(exc).replace("Value error, ", "")) from exc

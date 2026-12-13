@@ -71,6 +71,10 @@ class PluginRequest(BaseModel):
     action_class: ActionClass
     cleanup: bool = False
     secret: str | None = None
+    # Whose secret it is: the lockout governor counts the plugin's login against this account.
+    # A plugin handed a secret without them is refused by the runner.
+    secret_account: str | None = Field(default=None, max_length=256)
+    secret_domain: str | None = Field(default=None, max_length=253)
     command: str = Field(default="", max_length=MAX_COMMAND_CHARS)  # for display; never run
 
     @field_validator("secret")
@@ -93,6 +97,8 @@ class PluginSpec(BaseModel):
     targets: list[str] = Field(default_factory=list, max_length=MAX_TARGETS)
     arguments: dict[str, Any] = Field(default_factory=dict)
     credential_id: str | None = None
+    secret_account: str | None = None  # the depot item's account and realm: names, kept on the plan
+    secret_domain: str | None = None
     action_class: ActionClass
     cleanup: bool = False
     has_cleanup: bool = False
@@ -104,7 +110,9 @@ class PluginSpec(BaseModel):
     def to_request(self, *, secret: str | None = None) -> PluginRequest:
         return PluginRequest(plugin_id=self.plugin_id, expected_digest=self.digest, targets=list(self.targets),
                              arguments=dict(self.arguments), action_class=self.action_class,
-                             cleanup=self.cleanup, secret=secret, command=self.command)
+                             cleanup=self.cleanup, secret=secret, command=self.command,
+                             secret_account=self.secret_account if secret else None,
+                             secret_domain=self.secret_domain if secret else None)
 
 
 def invocations(plugin: plugins.Plugin, arguments: dict[str, Any] | None, targets: list[str], *,
@@ -133,6 +141,15 @@ def display_command(plugin: plugins.Plugin, runs: list[tuple[str | None, list[st
     if len(text) + len(more) > MAX_COMMAND_CHARS:
         text = text[: MAX_COMMAND_CHARS - len(more) - 4] + " ..."
     return text + more
+
+
+def _whose(engine, credential_id: str | None) -> dict:
+    """The account and realm of the depot item a plugin is given, for the lockout governor."""
+    depot = getattr(engine, "depot", None)
+    item = getattr(depot, "items", {}).get(credential_id) if depot is not None and credential_id else None
+    if item is None or not item.account:
+        return {}
+    return {"secret_account": item.account, "secret_domain": item.realm or None}
 
 
 def _build_request(spec: PluginSpec, **secret) -> PluginRequest:
@@ -378,6 +395,7 @@ def create_plugin_plan(
     spec = PluginSpec(
         plugin_id=plugin.id, version=plugin.version, digest=plugin.digest, trust=trust.trust,
         targets=run_targets, arguments=values, credential_id=credential_id,
+        **_whose(engine, credential_id),
         action_class=plugin.action_class, cleanup=cleanup,
         has_cleanup=plugin.cleanup_argv_template is not None, secret_env=plugin.secret_env,
         output_mode=plugin.output_mode, timeout_s=plugin.timeout_s, command=command,

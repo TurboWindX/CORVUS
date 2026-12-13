@@ -29,8 +29,9 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
-from . import plugins
+from . import lockout, lockout_read, plugins
 from .egress import classify_target_routes, route_problems
 from .engagements import resolve_engagement_dir
 from .playbooks.acting_plugin import PluginRequest, invocations as plugin_invocations
@@ -356,9 +357,31 @@ def _not_up(problem: str, pivot_states: dict) -> str:
     return problem
 
 
+def open_governor(settings: Settings) -> lockout.Governor:
+    """The lockout governor over the runner's own ledger file. The file is the runner's: the core
+    never writes it, and it outlives a restart of either. There is no setting that leaves the
+    governor out; a ledger that cannot be opened lets nothing through."""
+    directory = Path(os.environ.get("TH_LEDGER_DIR") or (settings.data_dir / "runner-ledger"))
+    return lockout.Governor(directory / lockout.LEDGER_NAME)
+
+
+class LedgerSeed(BaseModel):
+    """What the core replays from the evidence log into a ledger that is new: the logins earlier
+    jobs sent (job, time, kind, accounts). It can only add to the count."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[dict] = Field(default_factory=list, max_length=200000)
+    complete: bool = False
+
+
 def create_runner_app(settings: Settings | None = None, gate=None, routes=None) -> FastAPI:
     """gate / routes: async callables that replace the real lookups in tests."""
     settings = settings or Settings.from_env()
+    governor = open_governor(settings)
+    permits: dict[str, lockout.Decision] = {}   # a running job's leave to log in, by job id
+    proofs: dict[str, set[str]] = {}            # account names a running job saw accepted
+    waiting: set[str] = set()                   # jobs waiting their turn at a domain
 
     async def ask_gate() -> dict:
         nothing = {"locked": False, "selected": None, "interface": None}
@@ -584,6 +607,13 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         they are taken out: a host that answers always prints something of its own -- its
         description, or the login's success or refusal."""
         out = await _exec(job, argv, workdir=workdir, stdin_text=stdin_text, redact=redact)
+        if out is not None and job["id"] in permits:
+            # NetExec prints "[+] domain\\account:..." for a login the host accepted. That line is
+            # the proof the governor asks for before it stops counting a login.
+            # A session the host opened as Guest is not that account's login, and proves nothing.
+            proofs.setdefault(job["id"], set()).update(
+                found.group(2).lower() for line in out.splitlines() if "(guest)" not in line.lower()
+                for found in spray.ACCEPTED_LOGIN.finditer(line))
         if out is not None and len(argv) > 2 and argv[1] == "smb":
             # what NetExec said about the host before it tried anything: kept on the job whatever
             # becomes of the run, for the core to keep on the host's record
@@ -1032,25 +1062,27 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         """Password spray behind a structural lockout guard. Authenticated as no-one yet: the
         candidate secret is in the argv (masked on the job), tried once against each account.
 
-        Every approval path reaches the domain-threshold precheck. A passing policy read
-        cannot establish the remaining attempts for any individual account."""
+        The lockout governor runs first, for this job as for every job that logs in: it reads
+        the domain's policy, counts what has already been sent to each account, and hands this
+        job the accounts that still have room. The rest are skipped and named on the job."""
         secrets = {value for value in (req.password, req.nt_hash, req.lm_hash) if value}
         for digest in (req.nt_hash, req.lm_hash):
             if digest:
                 secrets.update((digest.lower(), digest.upper()))
         try:
-            # Guard step 1: read the account-lockout policy (anonymous bind, no secret).
-            pol = await _exec_nxc(job, spray.passpol_argv(req), workdir=workdir)
-            if pol is None:
-                return  # _exec already failed the job (could not start / timed out)
-            if job["status"] == "cancelled":
+            # The governor ran before this, in the job's supervisor: it read the policy, judged
+            # each account against the ledger and wrote down the ones that may be tried. Only
+            # those are sprayed. No permit means the governor did not run, and nothing is sent.
+            permit = permits.get(job["id"])
+            if permit is None:
+                job.update(status="failed", valid=[], stderr="lockout guard: no permit for this job. Nothing was sprayed.")
                 return
-            threshold = spray.parse_pass_pol(pol) if job.get("returncode") == 0 else None
-            ok, reason = spray.safe_to_spray(threshold)
-            if not ok:
-                job.update(status="failed", valid=[], stderr=f"lockout guard: {reason}. Nothing was sprayed.")
+            allowed = {account.name for account in permit.sent}
+            users = [user for user in req.users if user.lower() in allowed]
+            if not users:
+                job.update(status="failed", valid=[], stderr="lockout guard: no account has room. Nothing was sprayed.")
                 return
-            job["guard"] = reason  # record WHY the spray was allowed, for the evidence trail
+            req = req.model_copy(update={"users": users})
             userfile = workdir / "users.txt"
             userfile.write_text("\n".join(req.users) + "\n", encoding="utf-8")
             out = await _exec_nxc(job, spray.build_argv(req, userfile=str(userfile)), workdir=workdir, redact=secrets)
@@ -2894,7 +2926,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         if cap and sum(1 for j in jobs.values() if j["status"] == "running") >= settings.max_parallel_jobs:
             raise HTTPException(429, "too many jobs running")
         if not egress:
-            return {}
+            return {"_targets": list(targets)}
         egress = await gate()
         interface = egress.get("interface")
         if not egress.get("locked") or egress.get("problem") or not interface:
@@ -2920,7 +2952,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             wrong = [_not_up(problem, states) for problem in wrong]
             more = f" (and {len(wrong) - 5} more)" if len(wrong) > 5 else ""
             raise HTTPException(409, f"egress lock: {'; '.join(wrong[:5])}{more}. Nothing was sent.")
-        return {**egress, "_matched_interfaces": sorted(matched)}
+        return {**egress, "_matched_interfaces": sorted(matched), "_targets": list(targets)}
 
     def _write_ccache(workdir: Path, ccache_b64: str) -> None:
         """The job's ticket, as the file tool_env names in KRB5CCNAME: inside the workspace, so that
@@ -2937,9 +2969,167 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         path.write_bytes(raw)
         path.chmod(0o600)
 
-    def _start(result_key: str, argv: list[str], steps, *, initial=None, memory: bool = False,
-               extra: dict | None = None, ticket: str | None = None) -> dict:
+    def _declared() -> lockout.Declared:
+        """The lockout limits the operator declared, read from the engagement's scope file by the
+        runner itself. No request carries them."""
+        return lockout.Declared.from_scope(load_scope(resolve_engagement_dir(settings) / "scope.yaml").lockout)
+
+    def _login(request) -> lockout.Login | None:
+        """Who the request logs in as, or None when it logs in as nobody. A request that holds a
+        login's secret and does not say whose is refused here, before a job exists."""
+        try:
+            return lockout.login_of(request, _declared())
+        except lockout.LockoutError as exc:
+            raise HTTPException(409, f"lockout governor: {exc}. Nothing was sent.") from None
+
+    async def _read_policy(job: dict, workdir: Path, scope: str, login: lockout.Login) -> lockout.Limit | None:
+        """Ask the domain controller the request names for its lockout policy, over an anonymous
+        session. A read that failed, or that is not complete and consistent, is no read."""
+        probe = {"id": job["id"], "status": "running", "stderr": ""}
+        try:
+            argv = spray.passpol_argv_for(login.protocol, login.read_from, scope[len(lockout.DOMAIN):])
+        except ValueError:
+            return None
+        out = await _exec_nxc(probe, argv, workdir=workdir)
+        if "host_facts" in probe:
+            job["host_facts"] = probe["host_facts"]
+        if out is None or probe.get("returncode") != 0 or job["status"] != "running":
+            return None
+        threshold = spray.parse_pass_pol(out)
+        if threshold is None:
+            return None
+        # A window that could not be read is taken to be the longest a domain can set.
+        window = lockout.parse_window(out) or lockout.MAX_WINDOW_S
+        governor.ledger.remember_limit(scope, threshold, window, str(login.read_from))
+        return lockout.Limit(threshold, window, "read")
+
+    async def _read_counts(job: dict, workdir: Path, scope: str, login: lockout.Login,
+                           limit: lockout.Limit) -> lockout.Limit:
+        """Read, with a login that is known to work, what the domain itself counts against each
+        account (badPwdCount, lockoutTime) and its policy as the directory holds it. The reader's
+        own login is counted like any other. Anything that goes wrong here leaves the ledger as
+        the only word, which is where it started."""
+        reader = login.reader
+        if reader is None and login.own is not None and len(login.accounts) == 1 \
+                and governor.ledger.proven(login.accounts[0]):
+            reader = login.own  # the job's own login, once this ledger has seen it accepted
+        if reader is None:
+            return limit
+        account = lockout.Account(scope, reader["username"].lower())
+        permit = governor.ledger.reserve(f"{job['id']}:read", [account], reader["kind"], {scope: limit})
+        if not permit.sent:
+            return limit
+        names = [a.name for a in login.accounts if a.scope == scope]
+        probe = {"id": job["id"], "status": "running", "stderr": ""}
+        out = await _exec(probe, lockout_read.argv(), workdir=workdir, redact=set(login.secrets) | reader["secrets"],
+                          stdin_text=lockout_read.question(str(login.read_from), scope[len(lockout.DOMAIN):], reader, names))
+        answer = lockout_read.parse(out) if out is not None and probe.get("returncode") == 0 else None
+        if answer is None or job["status"] != "running":
+            return limit
+        governor.ledger.accept(permit, [account])  # the directory answered: the login was accepted
+        for name, (bad, locked) in answer.accounts.items():
+            governor.ledger.observe(lockout.Account(scope, name), bad, locked)
+        if answer.threshold is not None and answer.window_s is not None:
+            governor.ledger.remember_limit(scope, answer.threshold, answer.window_s, str(login.read_from))
+            read = lockout.Limit(answer.threshold, answer.window_s, "read")
+            return lockout.strictest(read, _declared().for_scope(scope)) or limit
+        return limit
+
+    async def _admit(job: dict, workdir: Path, login: lockout.Login, checked: set[str]) -> lockout.Decision:
+        """Find the limit for each place the job logs in to, then let the ledger choose.
+
+        The limit is the stricter of what the domain says and what the operator declared. The
+        domain is asked only at the address the request names as its controller, and only if the
+        gate checked that address for this job. Nothing known and nothing declared: no limit, and
+        the ledger skips every account of that scope."""
+        governor.ledger.must_be_seeded()
+        declared = _declared()
+        limits: dict[str, lockout.Limit | None] = {}
+        reasons: dict[str, str] = {}
+        for scope in login.scopes:
+            read = governor.ledger.read_limit(scope)
+            can_ask = scope.startswith(lockout.DOMAIN) and login.read_from is not None and str(login.read_from) in checked
+            if read is None and can_ask:
+                read = await _read_policy(job, workdir, scope, login)
+            limit = lockout.strictest(read, declared.for_scope(scope))
+            where = scope.split(":", 1)[1]
+            if limit is None:
+                reasons[scope] = (f"could not read the account-lockout policy of {where}, and scope.yaml declares "
+                                  "none; refusing to send without proof of headroom")
+            elif limit.threshold and limit.threshold - lockout.MARGIN < 1:
+                reasons[scope] = (f"the lockout threshold of {where} is {limit.threshold}: one wrong password "
+                                  "would leave no attempt to spare")
+                limit = None
+            elif can_ask and (login.reader is not None or read is None):
+                # A spray that was given a reader asks the directory about its accounts every
+                # time. Any other job asks only to learn a policy the anonymous read did not give.
+                limit = await _read_counts(job, workdir, scope, login, limit)
+            limits[scope] = limit
+        return governor.ledger.reserve(job["id"], login.accounts, login.kind, limits, reasons)
+
+    # A result that only an accepted login can have produced: data read back over the session.
+    # A tool whose result is not listed here keeps counting unless NetExec itself said "[+]".
+    _PROOF_BY_RESULT = ("hashes", "zip_b64", "findings", "creds")
+
+    def _governed(login: lockout.Login, steps, checked: set[str], result_key: str):
+        """Wrap a job's coroutine in the governor: wait for the domain's turn, be admitted, run,
+        and say afterwards which logins were proven. This is the only way a job that logs in is
+        started, so there is no tool that can leave it out."""
+        async def governed(job: dict, workdir: Path) -> None:
+            nothing = "Nothing was sprayed." if login.many else "Nothing was sent."
+            guard = "lockout guard" if login.many else "lockout governor"
+            waiting.add(job["id"])
+            try:
+                async with governor.turn(login.scopes):
+                    waiting.discard(job["id"])
+                    if job["status"] != "running":
+                        return
+                    try:
+                        decision = await _admit(job, workdir, login, checked)
+                    except lockout.LockoutError as exc:
+                        job.update(status="failed", stderr=f"{guard}: {exc}. {nothing}")
+                        return
+                    job["lockout"] = decision.public()
+                    if job["status"] != "running":
+                        return
+                    if not decision.sent:
+                        whys = list(dict.fromkeys(skip["why"] for skip in decision.skipped))
+                        if login.many and decision.limits:
+                            # every account is at its limit: nothing was tried, which is a result
+                            job["guard"] = "every account was skipped: " + "; ".join(whys[:3])
+                            job["status"] = "done"
+                        else:
+                            job.update(status="failed", stderr=f"{guard}: {'; '.join(whys[:3])}. {nothing}")
+                        return
+                    if "guard" in job:
+                        job["guard"] = "; ".join(
+                            f"{scope.split(':', 1)[1]}: threshold {limit.threshold} ({limit.source})"
+                            for scope, limit in decision.limits.items())
+                    permits[job["id"]] = decision
+                    try:
+                        await steps(job, workdir)
+                    finally:
+                        permits.pop(job["id"], None)
+                        seen = proofs.pop(job["id"], set())
+                        if job["status"] == "done" and job.get(result_key) and result_key in _PROOF_BY_RESULT \
+                                and not login.many:
+                            seen |= {account.name for account in decision.sent}
+                        with contextlib.suppress(lockout.LockoutError):
+                            governor.ledger.accept(decision, [a for a in decision.sent if a.name in seen])
+                        job["lockout"] = decision.public()
+            finally:
+                waiting.discard(job["id"])
+                stderr = job.get("stderr")
+                if stderr and login.secrets:
+                    job["stderr"] = _star(stderr, set(login.secrets))
+        return governed
+
+    def _start(request, egress: dict, result_key: str, argv: list[str], steps, *, initial=None,
+               memory: bool = False, extra: dict | None = None, ticket: str | None = None) -> dict:
         """Register one job, give it a workspace of its own, and run it under supervision.
+
+        `request` is the request the job was made from. If it logs in, the job is run inside the
+        lockout governor: there is no argument that says otherwise, and no caller decides it.
 
         The supervisor is what makes two guarantees structural instead of per-tool:
           * the workspace is shredded when the job ends, however it ends -- no tool's own error
@@ -2957,6 +3147,9 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         `ticket` is a Kerberos credential cache (base64) the job logs in with: it is written into
         the workspace before anything starts, so that the first tool already finds KRB5CCNAME.
         """
+        login = _login(request)
+        if login is not None:
+            steps = _governed(login, steps, set(egress.get("_targets") or ()), result_key)
         _expire(jobs, settings.job_retention_s, set(holds))
         job_id = uuid.uuid4().hex[:12]
         try:
@@ -2989,42 +3182,42 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     @app.post("/collect")
     async def create_collection(request: sharphound.SharphoundRequest) -> dict:
         egress = await _gate(_collect_targets(request), request.action_class(), read=True)
-        return _start("zip_b64", sharphound.build_argv(request, mask=True),
+        return _start(request, egress, "zip_b64", sharphound.build_argv(request, mask=True),
                       lambda job, wd: run_collect(job, wd, request, egress), initial="",
                       ticket=request.ccache_b64)
 
     @app.post("/enum")
     async def create_enum(request: netexec.ReconSpec) -> dict:
         egress = await _gate(_enum_targets(request), request.action_class(), read=True)
-        return _start("users", netexec.build_argv(request, request.user_source),
+        return _start(request, egress, "users", netexec.build_argv(request, request.user_source),
                       lambda job, wd: run_enum(job, wd, request, egress),
                       initial=[], extra={"hashes": []})
 
     @app.post("/certipy")
     async def create_certipy(request: certipy.CertipyFindRequest) -> dict:
         egress = await _gate(_certipy_targets(request), request.action_class(), read=True)
-        return _start("findings", certipy.build_argv(request, mask=True),
+        return _start(request, egress, "findings", certipy.build_argv(request, mask=True),
                       lambda job, wd: run_certipy(job, wd, request, egress), initial=[],
                       ticket=request.ccache_b64)
 
     @app.post("/certipy_esc")
     async def create_certipy_esc(request: certipy.CertipyReqRequest) -> dict:
         egress = await _gate(_certipy_targets(request), request.action_class(), read=False)
-        return _start("esc", certipy.build_req_argv(request, mask=True),
+        return _start(request, egress, "esc", certipy.build_req_argv(request, mask=True),
                       lambda job, wd: run_certipy_esc(job, wd, request, egress), memory=True,
                       ticket=request.ccache_b64)
 
     @app.post("/certipy_adwrite")
     async def create_certipy_adwrite(request: certipy.CertipyAdWriteRequest) -> dict:
         egress = await _gate(_certipy_targets(request), request.action_class(), read=False)
-        return _start("adwrite", certipy.build_adwrite_setup_argv(request, mask=True),
+        return _start(request, egress, "adwrite", certipy.build_adwrite_setup_argv(request, mask=True),
                       lambda job, wd: run_certipy_adwrite(job, wd, request, egress), memory=True,
                       ticket=request.ccache_b64)
 
     @app.post("/kerberoast")
     async def create_kerberoast_job(request: kerberoast.KerberoastRequest) -> dict:
         egress = await _gate(_kerberoast_targets(request), request.action_class(), read=False)
-        return _start("hashes", kerberoast.build_argv(request, mask=True),
+        return _start(request, egress, "hashes", kerberoast.build_argv(request, mask=True),
                       lambda job, wd: run_kerberoast(job, wd, request, egress), initial=[],
                       ticket=request.ccache_b64)
 
@@ -3032,39 +3225,39 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     async def create_spray_job(request: spray.SprayRequest) -> dict:
         # The lockout guard is enforced inside run_spray, below this gate.
         egress = await _gate(_spray_targets(request), request.action_class(), read=False)
-        return _start("valid", spray.build_argv(request, userfile="users.txt", mask=True),
+        return _start(request, egress, "valid", spray.build_argv(request, userfile="users.txt", mask=True),
                       lambda job, wd: run_spray(job, wd, request, egress),
                       initial=[], extra={"guard": ""})
 
     @app.post("/gpp")
     async def create_gpp_job(request: gpp.GppRequest) -> dict:
         egress = await _gate(_gpp_targets(request), request.action_class(), read=True)
-        return _start("creds", gpp.build_argv(request, request.modules[0], mask=True),
+        return _start(request, egress, "creds", gpp.build_argv(request, request.modules[0], mask=True),
                       lambda job, wd: run_gpp(job, wd, request, egress), initial=[])
 
     @app.post("/spider")
     async def create_spider_job(request: spider.SpiderRequest) -> dict:
         egress = await _gate(_spider_targets(request), request.action_class(), read=True)
-        return _start("findings", spider.build_argv(request, output_folder="<out>", mask=True),
+        return _start(request, egress, "findings", spider.build_argv(request, output_folder="<out>", mask=True),
                       lambda job, wd: run_spider(job, wd, request, egress), initial=[])
 
     @app.post("/dcsync")
     async def create_dcsync_job(request: dcsync.DcsyncRequest) -> dict:
         egress = await _gate(_dcsync_targets(request), request.action_class(), read=False)
-        return _start("hashes", dcsync.build_argv(request, mask=True),
+        return _start(request, egress, "hashes", dcsync.build_argv(request, mask=True),
                       lambda job, wd: run_dcsync(job, wd, request, egress), initial=[])
 
     @app.post("/ldap_enum")
     async def create_ldap_enum(request: ldap_enum.LdapEnumRequest) -> dict:
         egress = await _gate(_ldap_enum_targets(request), request.action_class(), read=False)
-        return _start("ldap_enum", ldap_enum.build_argv(request, mask=True),
+        return _start(request, egress, "ldap_enum", ldap_enum.build_argv(request, mask=True),
                       lambda job, wd: run_ldap_enum(job, wd, request, egress),
                       ticket=request.ccache_b64)
 
     @app.post("/remote_exec")
     async def create_remote_exec(request: remote_exec.RemoteExecRequest) -> dict:
         egress = await _gate(_remote_exec_targets(request), request.action_class(), read=False)
-        return _start("remote_exec", remote_exec.build_argv(request, mask=True),
+        return _start(request, egress, "remote_exec", remote_exec.build_argv(request, mask=True),
                       lambda job, wd: run_remote_exec(job, wd, request, egress),
                       ticket=request.ccache_b64)
 
@@ -3072,46 +3265,46 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     async def create_delegation(request: delegation.DelegationRequest) -> dict:
         egress = await _gate(_delegation_targets(request), request.action_class(), read=False)
         argv = [delegation.BINARY[request.operation], *delegation.build_argv(request, mask=True)]
-        return _start("delegation", argv, lambda job, wd: run_delegation(job, wd, request, egress),
+        return _start(request, egress, "delegation", argv, lambda job, wd: run_delegation(job, wd, request, egress),
                       memory=True, ticket=request.ccache_b64)
 
     @app.post("/shadowcred")
     async def create_shadowcred(request: shadowcred.ShadowCredRequest) -> dict:
         egress = await _gate(_shadowcred_targets(request), request.action_class(), read=False)
-        return _start("shadowcred", shadowcred.build_add_argv(request, mask=True),
+        return _start(request, egress, "shadowcred", shadowcred.build_add_argv(request, mask=True),
                       lambda job, wd: run_shadowcred(job, wd, request, egress), memory=True,
                       ticket=request.ccache_b64)
 
     @app.post("/dacl")
     async def create_dacl(request: dacl.DaclRequest) -> dict:
         egress = await _gate(_dacl_targets(request), request.action_class(), read=False)
-        return _start("dacl", dacl.build_setup_argv(request, mask=True),
+        return _start(request, egress, "dacl", dacl.build_setup_argv(request, mask=True),
                       lambda job, wd: run_dacl(job, wd, request, egress))
 
     @app.post("/nxc_reads")
     async def create_nxc_reads(request: nxc_reads.NxcReadRequest) -> dict:
         egress = await _gate(_nxc_reads_targets(request), request.action_class(), read=False)
-        return _start("nxc_reads", nxc_reads.build_argv(request, mask=True),
+        return _start(request, egress, "nxc_reads", nxc_reads.build_argv(request, mask=True),
                       lambda job, wd: run_nxc_reads(job, wd, request, egress),
                       ticket=request.ccache_b64)
 
     @app.post("/gettgt")
     async def create_gettgt(request: gettgt.GetTgtRequest) -> dict:
         egress = await _gate(_gettgt_targets(request), request.action_class(), read=True)
-        return _start("gettgt", [gettgt.BINARY, *gettgt.build_argv(request, mask=True)],
+        return _start(request, egress, "gettgt", [gettgt.BINARY, *gettgt.build_argv(request, mask=True)],
                       lambda job, wd: run_gettgt(job, wd, request, egress))
 
     @app.post("/cert_auth")
     async def create_cert_auth(request: certlogin.CertLoginRequest) -> dict:
         egress = await _gate(_cert_auth_targets(request), request.action_class(), read=True)
-        return _start("cert_auth", certlogin.build_argv(request),
+        return _start(request, egress, "cert_auth", certlogin.build_argv(request),
                       lambda job, wd: run_cert_auth(job, wd, request, egress))
 
     @app.post("/mssql")
     async def create_mssql(request: mssql.MssqlRequest) -> dict:
         egress = await _gate(_mssql_targets(request), request.action_class(),
                              read=request.operation in mssql.READS)
-        return _start("mssql", mssql.build_argv(request, mask=True),
+        return _start(request, egress, "mssql", mssql.build_argv(request, mask=True),
                       lambda job, wd: run_mssql(job, wd, request, egress),
                       ticket=request.ccache_b64)
 
@@ -3121,25 +3314,25 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         NetExec run; the result is metadata only (which methods the victim was open to, how many
         succeeded): a coercion produces no secret."""
         egress = await _gate(_coerce_targets(request), request.action_class(), read=False)
-        return _start("coerce", relay.build_coerce_argv(request, mask=True),
+        return _start(request, egress, "coerce", relay.build_coerce_argv(request, mask=True),
                       lambda job, wd: run_coerce(job, wd, request, egress))
 
     @app.post("/dns_records")
     async def create_dns_records(request: dnsrecords.DnsRecordsRequest) -> dict:
         egress = await _gate(_dns_records_targets(request), request.action_class(), read=True)
-        return _start("dns_records", dnsrecords.build_dns_argv(request, mask=True),
+        return _start(request, egress, "dns_records", dnsrecords.build_dns_argv(request, mask=True),
                       lambda job, wd: run_dns_records(job, wd, request, egress))
 
     @app.post("/gpo_abuse")
     async def create_gpo_abuse(request: gpoabuse.GpoAbuseRequest) -> dict:
         egress = await _gate(_dns_records_targets(request), request.action_class(), read=False)
-        return _start("gpo_abuse", gpoabuse.build_gpo_argv(request, mask=True),
+        return _start(request, egress, "gpo_abuse", gpoabuse.build_gpo_argv(request, mask=True),
                       lambda job, wd: run_gpo_abuse(job, wd, request, egress))
 
     @app.post("/esc5")
     async def create_esc5(request: esc5.Esc5Request) -> dict:
         egress = await _gate(_esc5_targets(request), request.action_class(), read=False)
-        return _start("esc5", esc5.build_backup_argv(request, mask=True),
+        return _start(request, egress, "esc5", esc5.build_backup_argv(request, mask=True),
                       lambda job, wd: run_esc5(job, wd, request, egress), memory=True,
                       ticket=request.ccache_b64)
 
@@ -3147,33 +3340,33 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     async def create_ad_account(request: adaccount.AccountRequest) -> dict:
         egress = await _gate(_ad_account_targets(request), request.action_class(),
                              read=request.action in adaccount.READS)
-        return _start("ad_account", adaccount.build_argv(request, mask=True),
+        return _start(request, egress, "ad_account", adaccount.build_argv(request, mask=True),
                       lambda job, wd: run_ad_account(job, wd, request, egress),
                       ticket=request.ccache_b64)
 
     @app.post("/addcomputer")
     async def create_addcomputer(request: addcomputer.AddComputerRequest) -> dict:
         egress = await _gate(_addcomputer_targets(request), request.action_class(), read=False)
-        return _start("addcomputer", [addcomputer.BINARY, *addcomputer.build_argv(request, mask=True)],
+        return _start(request, egress, "addcomputer", [addcomputer.BINARY, *addcomputer.build_argv(request, mask=True)],
                       lambda job, wd: run_addcomputer(job, wd, request, egress))
 
     @app.post("/lsass")
     async def create_lsass(request: lsass.LsassRequest) -> dict:
         egress = await _gate(_lsass_targets(request), request.action_class(), read=False)
-        return _start("lsass", lsass.build_argv(request, mask=True),
+        return _start(request, egress, "lsass", lsass.build_argv(request, mask=True),
                       lambda job, wd: run_lsass(job, wd, request, egress), initial=[],
                       ticket=request.ccache_b64)
 
     @app.post("/dpapi")
     async def create_dpapi(request: dpapi.DpapiRequest) -> dict:
         egress = await _gate(_dpapi_targets(request), request.action_class(), read=False)
-        return _start("dpapi", dpapi.build_argv(request, mask=True),
+        return _start(request, egress, "dpapi", dpapi.build_argv(request, mask=True),
                       lambda job, wd: run_dpapi(job, wd, request, egress), initial=[])
 
     @app.post("/ticketer")
     async def create_ticketer_job(request: ticketer.TicketerRequest) -> dict:
         egress = await _gate(_ticketer_targets(request), request.action_class(), read=False)
-        return _start("ticketer", ticketer.build_argv(request, mask=True),
+        return _start(request, egress, "ticketer", ticketer.build_argv(request, mask=True),
                       lambda job, wd: run_ticketer(job, wd, request, egress), memory=True)
 
     @app.post("/web")
@@ -3183,7 +3376,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         request only, never in the job's displayed command, and is scrubbed from the result."""
         egress = await _gate(_web_targets(request), request.action_class(),
                              read=request.action_class() is not ActionClass.intrusive)
-        return _start("web", web.render_command(request).split(" "),
+        return _start(request, egress, "web", web.render_command(request).split(" "),
                       lambda job, wd: run_web(job, wd, request, egress))
 
     @app.post("/plugin")
@@ -3223,19 +3416,19 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             raise HTTPException(409, f"{exc}. Nothing was sent.") from None
         egress = await _gate(targets, plugin.action_class,
                              read=plugin.action_class not in (ActionClass.intrusive, ActionClass.destructive))
-        return _start("plugin", [f"plugin:{plugin.id}", *runs[0][1]],
+        return _start(request, egress, "plugin", [f"plugin:{plugin.id}", *runs[0][1]],
                       lambda job, wd: run_plugin(job, wd, request, plugin, runs, egress), initial={})
 
     @app.post("/trust_abuse")
     async def create_trust_abuse(request: trust_abuse.TrustAbuseRequest) -> dict:
         egress = await _gate(_trust_abuse_targets(request), request.action_class(), read=False)
-        return _start("trust_abuse", trust_abuse.build_argv(request, mask=True),
+        return _start(request, egress, "trust_abuse", trust_abuse.build_argv(request, mask=True),
                       lambda job, wd: run_trust_abuse(job, wd, request, egress), memory=True)
 
     @app.post("/resolve")
     async def create_resolve(request: resolver.ResolveRequest) -> dict:
         egress = await _gate(_resolve_targets(request), resolver.ACTION_CLASS, read=False)
-        return _start("resolve", resolver.build_argv(request),
+        return _start(request, egress, "resolve", resolver.build_argv(request),
                       lambda job, wd: run_resolve(job, wd, request, egress), initial={})
 
     @app.post("/fileread")
@@ -3243,7 +3436,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         # An authenticated read (auth_traverse): the scope policy must allow it outright.
         egress = await _gate(_fileread_targets(request), fileread.ACTION_CLASS, read=True)
         shown = fileread.build_argv(request, request.files[0], commands_path="<workspace>/cmds.txt", mask=True)
-        return _start("fileread", shown,
+        return _start(request, egress, "fileread", shown,
                       lambda job, wd: run_fileread(job, wd, request, egress),
                       initial={"host": request.host, "files": [], "records": [], "counts": {}, "credentials": 0,
                                "guest": False},
@@ -3253,7 +3446,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     async def create_keyscan(request: KeyscanRequest) -> dict:
         # A passive lookup: the scope policy must allow the host outright.
         egress = await _gate(_keyscan_targets(request), nmap.ACTION_CLASS, read=True)
-        return _start("keyscan", " ".join(keyscan_argv(request)),
+        return _start(request, egress, "keyscan", " ".join(keyscan_argv(request)),
                       lambda job, wd: run_keyscan(job, wd, request, egress), initial={"host_keys": []})
 
     @app.post("/snaffle")
@@ -3261,7 +3454,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         # An authenticated read (auth_traverse): the scope policy must allow it outright.
         # SMB and NFS alike are auth_traverse (the same files are exposed), read: allowed outright
         egress = await _gate(_snaffle_targets(request), request.action_class(), read=True)
-        return _start("snaffle", snaffle.render_command(request),
+        return _start(request, egress, "snaffle", snaffle.render_command(request),
                       lambda job, wd: run_snaffle(job, wd, request, egress),
                       initial={"hosts": request.hosts, "hits": [], "counts": {}, "total": 0, "eligible": 0,
                                "truncated": False, "stats": ""},
@@ -3271,7 +3464,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     async def create_pullfile(request: pullfile.PullRequest) -> dict:
         # An authenticated read (auth_traverse), as snaffle: nothing is written to the hosts.
         egress = await _gate(_pullfile_targets(request), request.action_class(), read=True)
-        return _start("pullfile", pullfile.render_command(request),
+        return _start(request, egress, "pullfile", pullfile.render_command(request),
                       lambda job, wd: run_pullfile(job, wd, request, egress),
                       initial={"hosts": request.login.hosts, "files": [], "pulled": 0, "bytes": 0, "refused": 0, "stats": ""},
                       ticket=request.login.ccache_b64)     # a ticket login: into the workspace, as KRB5CCNAME names
@@ -3279,7 +3472,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     @app.post("/secretsdump")
     async def create_secretsdump(request: secretsdump.SecretsDumpRequest) -> dict:
         egress = await _gate(_secretsdump_targets(request), request.action_class(), read=False)
-        return _start("secretsdump", secretsdump.build_argv(request, mask=True),
+        return _start(request, egress, "secretsdump", secretsdump.build_argv(request, mask=True),
                       lambda job, wd: run_secretsdump(job, wd, request, egress),
                       ticket=request.ccache_b64)
 
@@ -3288,24 +3481,24 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         # The scope policy's hard DENY on where the hashes came from, and nothing more: hashcat
         # sends no packet, so the egress lock is not its concern. One crack job at a time: two
         # would only split the same processors between them.
-        await _gate(_crack_targets(request), cracker.ACTION_CLASS, read=False, cap=False, egress=False)
+        egress = await _gate(_crack_targets(request), cracker.ACTION_CLASS, read=False, cap=False, egress=False)
         if problem := cracker.missing_files(request):
             raise HTTPException(409, problem)
         if any(j["status"] == "running" and "crack" in j for j in jobs.values()):
             raise HTTPException(409, "a crack job is already running; stop it first")
-        return _start("crack", cracker.render_commands(request),
+        return _start(request, egress, "crack", cracker.render_commands(request),
                       lambda job, wd: run_crack(job, wd, request), initial=cracker.new_result())
 
     @app.post("/nopac")
     async def create_nopac(request: nopac.NopacRequest) -> dict:
         egress = await _gate(_nopac_targets(request), request.action_class(), read=False)
-        return _start("nopac", nopac.build_argv(request, mask=True),
+        return _start(request, egress, "nopac", nopac.build_argv(request, mask=True),
                       lambda job, wd: run_nopac(job, wd, request, egress))
 
     @app.post("/zerologon")
     async def create_zerologon(request: zerologon.ZerologonRequest) -> dict:
         egress = await _gate(_zerologon_targets(request), request.action_class(), read=False)
-        return _start("zerologon", zerologon.build_argv(request, mask=True),
+        return _start(request, egress, "zerologon", zerologon.build_argv(request, mask=True),
                       lambda job, wd: run_zerologon(job, wd, request, egress))
 
     def _relay_targets(req: relay.RelayStartSpec) -> list[str]:
@@ -3495,18 +3688,31 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         rec = relays.get(sid)
         if rec is None or rec["status"] != "listening":
             raise HTTPException(409, "no live listener for this session")
-        await _gate(_coerce_targets(request), request.action_class(), read=False, cap=False)
+        egress = await _gate(_coerce_targets(request), request.action_class(), read=False, cap=False)
+        login = _login(request)
 
         job = {"id": f"coerce-{uuid.uuid4().hex[:8]}", "status": "running", "stderr": "", "returncode": None}
         try:
             workdir = _workspace(job["id"])
         except OSError as exc:
             raise HTTPException(507, f"could not create the coercion's workspace: {exc}")
-        try:
+        out = None
+
+        async def fire(job: dict, workdir: Path) -> None:
+            nonlocal out
             out = await _exec(job, relay.build_coerce_argv(request), workdir=workdir)
+
+        try:
+            # A coercion that logs in is not a job of the job table, and passes the same governor.
+            if login is None:
+                await fire(job, workdir)
+            else:
+                await _governed(login, fire, set(egress.get("_targets") or ()), "coerce")(job, workdir)
         finally:
             procs.pop(job["id"], None)
             _shred(workdir)
+        if out is None and str(job.get("stderr") or "").startswith("lockout governor"):
+            raise HTTPException(409, job["stderr"])
         if out is None:
             raise HTTPException(502, f"coercion did not run: {job.get('stderr') or 'failed to start'}")
         result = relay.parse_coerce(out)
@@ -3652,6 +3858,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             raise HTTPException(404, "unknown job")
         proc = procs.get(job_id)
         if proc is None:
+            if job_id in waiting and jobs[job_id]["status"] == "running":
+                jobs[job_id]["status"] = "cancelled"  # it has sent nothing; it will not start
             return {"killed": 0}
         jobs[job_id]["status"] = "cancelled"
         kill_process_group(proc)
@@ -3660,6 +3868,9 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
     @app.post("/cancel")
     async def cancel() -> dict:
         killed = 0
+        for job_id in list(waiting):
+            if job_id in jobs and jobs[job_id]["status"] == "running":
+                jobs[job_id]["status"] = "cancelled"
         for job_id, proc in list(procs.items()):
             jobs[job_id]["status"] = "cancelled"
             kill_process_group(proc)
@@ -3676,6 +3887,24 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 _shred(Path(rec["workdir"]))
                 rec["stdout"] = ""
         return {"killed": killed}
+
+    @app.get("/lockout")
+    async def lockout_state() -> dict:
+        """Whether the ledger can be read and has been told what went before."""
+        try:
+            return {"readable": True, "seeded": governor.ledger.seeded()}
+        except lockout.LockoutError as exc:
+            return {"readable": False, "seeded": False, "problem": str(exc)}
+
+    @app.post("/lockout/seed")
+    async def lockout_seed(seed: LedgerSeed) -> dict:
+        """Add the logins the evidence log has on record. It only adds: nothing a caller sends
+        here can lower a count or let a login through that the ledger would refuse."""
+        try:
+            return {"added": governor.ledger.seed(seed.records, complete=seed.complete),
+                    "seeded": governor.ledger.seeded()}
+        except lockout.LockoutError as exc:
+            raise HTTPException(409, f"lockout governor: {exc}") from None
 
     @app.get("/info")
     async def info() -> dict:

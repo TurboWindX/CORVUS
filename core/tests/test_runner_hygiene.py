@@ -158,7 +158,7 @@ def test_every_exec_call_names_its_workspace():
     assert [call for call in execs if any(kw.arg == "cwd" for kw in call.keywords)] == []
 
 
-NXC_RUNS = ("kerberoast.build_argv(req, outfile=", "spray.passpol_argv(req)", "spray.build_argv(req, userfile=",
+NXC_RUNS = ("kerberoast.build_argv(req, outfile=", "spray.build_argv(req, userfile=",
             "gpp.build_argv(req, module)", "spider.build_argv(req, output_folder=", "dcsync.build_argv(req)",
             "ldap_enum.build_argv(req)", "lsass.build_argv(req, workdir=", "dpapi.build_argv(req)",
             "nopac.build_argv(req)", "zerologon.build_argv(req)")
@@ -169,6 +169,8 @@ def test_every_netexec_run_goes_through_the_wrapper_that_fails_on_nothing_printe
     of these tools started with the plain _exec would again report it as a run that found nothing."""
     for builder in NXC_RUNS:
         assert RUNNER_SOURCE.count(f"await _exec_nxc(job, {builder}") == 1, builder
+    # the lockout governor's policy read is a NetExec run too, made on the job's behalf
+    assert RUNNER_SOURCE.count("await _exec_nxc(probe, argv, workdir=workdir)") == 1
 
 
 # -- the supervisor: how a job is allowed to end -------------------------------------------------
@@ -390,6 +392,7 @@ def test_an_lsass_job_is_confined_to_its_workspace(settings, monkeypatch):
     _assert_confined(spawns, 1)
 
 
+@pytest.mark.real_lockout  # the first step is the governor's policy read
 def test_both_steps_of_a_spray_run_in_the_workspace(settings, monkeypatch):
     def answer(argv, workdir):
         return "Account Lockout Threshold: 5\n" if "--pass-pol" in argv else "SMB  10.0.0.1  445  DC [+] corp\\bob:pw\n"

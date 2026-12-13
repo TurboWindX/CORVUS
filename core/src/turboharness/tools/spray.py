@@ -6,9 +6,17 @@ per-account lockout. That last part is the danger: spray a password that is one 
 from an account's lockout threshold and you lock real users out. So this module is built
 guard-first.
 
-Before any candidate is sent, the runner requires a successful domain-policy read and a
-threshold that passes safe_to_spray. A missing, malformed or contradictory field fails
-the entire job. The check has no per-account state and cannot establish remaining attempts.
+Before any candidate is sent, the runner's lockout governor (turboharness/lockout.py) decides
+which accounts may be tried. It needs a limit for the domain: the policy read from the domain
+controller (a missing, malformed or contradictory field is no read), a limit the operator declared
+in scope.yaml, or the stricter of the two. With neither, the whole job is refused. It then counts,
+per account, the logins this harness has already sent inside the observation window, across jobs
+and restarts, and sprays only the accounts that still have room; the others are skipped and named.
+One candidate per account per job stays the rule.
+
+What it cannot see: wrong passwords typed by the account's own user or sent by another tool,
+unless a reader login was given (reader_username) and the directory could be asked for its own
+count. Tested with fakes; not yet run against a real domain controller.
 
 Like the other tool modules this is DATA, not free-form: the request model is the allowlist,
 every flag is a field, the runner execs the argument vector with no shell. The candidate password
@@ -33,8 +41,8 @@ ACTION_CLASS = ActionClass.intrusive
 MAX_USERS = 20000  # a spray userlist is bounded; refuse an unbounded list
 MAX_VALID = 20000
 
-# This check uses the reported domain threshold. It cannot establish an individual
-# account's remaining attempts or account for failures from previous jobs.
+# The domain-wide floor: a threshold that leaves no spare attempt refuses the whole job. What
+# each account has left is the lockout governor's count, kept across jobs (lockout.py).
 SPRAY_ATTEMPTS_PER_RUN = 1
 LOCKOUT_SAFETY_MARGIN = 1  # require threshold >= attempts + margin, i.e. >= 2
 
@@ -55,6 +63,9 @@ _HIT = re.compile(r"\[\+\]\s+([^\\\s]+)\\([^\s:]{1,256}):", re.I)
 
 # `nxc ... --pass-pol` prints the account-lockout policy. The threshold line is what the guard
 # needs; NetExec renders a disabled threshold as "None".
+# NetExec's line for a login the host accepted: "[+] domain\\account:...". The governor reads it
+# as proof that a login it counted was not a wrong password.
+ACCEPTED_LOGIN = re.compile(r"\[\+\]\s+([^\\\s]+)\\([^\s:]{1,256}):", re.I)
 _LOCKOUT = re.compile(r"\bAccount[ \t]+Lockout[ \t]+Threshold\b", re.I)
 _THRESHOLD_VALUE = re.compile(r"[ \t]*:[ \t]*([0-9]{1,3}|None)[ \t]*", re.I)
 
@@ -78,6 +89,28 @@ class SprayRequest(BaseModel):
     password: str | None = None
     nt_hash: str | None = None
     lm_hash: str | None = None
+    # Optional: a login that is already known to work, for the lockout governor to ask the
+    # directory what it counts against each account before anything is sprayed. It is not sprayed.
+    reader_username: str | None = None
+    reader_password: str | None = None
+    reader_nt_hash: str | None = None
+
+    @field_validator("reader_username")
+    @classmethod
+    def _reader_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not _SAM.match(value):
+            raise ValueError("reader_username: a sAMAccountName")
+        return value
+
+    @field_validator("reader_password")
+    @classmethod
+    def _reader_secret(cls, value: str | None) -> str | None:
+        if value is not None and (_CONTROL.search(value) or not value):
+            raise ValueError("reader_password must not be empty or contain control characters")
+        return value
 
     @field_validator("domain")
     @classmethod
@@ -126,7 +159,7 @@ class SprayRequest(BaseModel):
             raise ValueError("password must not be empty or contain control characters")
         return value
 
-    @field_validator("nt_hash", "lm_hash")
+    @field_validator("nt_hash", "lm_hash", "reader_nt_hash")
     @classmethod
     def _nt(cls, value: str | None) -> str | None:
         if value is None:
@@ -142,6 +175,9 @@ class SprayRequest(BaseModel):
             raise ValueError("give exactly one of: password, nt_hash (the candidate to spray)")
         if self.lm_hash is not None and self.nt_hash is None:
             raise ValueError("lm_hash only pairs with nt_hash")
+        given = [self.reader_password is not None, self.reader_nt_hash is not None]
+        if self.reader_username is None and any(given) or self.reader_username is not None and sum(given) != 1:
+            raise ValueError("a reader is a reader_username with exactly one of reader_password, reader_nt_hash")
         return self
 
     def action_class(self) -> ActionClass:
@@ -166,6 +202,9 @@ class SpraySpec(BaseModel):
     protocol: Protocol = Protocol.smb
     users: list[str]
     credential_id: str  # depot item holding the candidate password or NT hash
+    # depot item of a login already seen to work in this domain: the lockout governor reads the
+    # directory's own count of wrong passwords with it before anything is sprayed. Never sprayed.
+    reader_id: str | None = None
 
     _domain = field_validator("domain")(SprayRequest._domain.__func__)
     _dc = field_validator("domain_controller")(SprayRequest._dc.__func__)
@@ -196,7 +235,14 @@ def passpol_argv(req: SprayRequest) -> list[str]:
     """The argument vector the guard runs FIRST: read the lockout policy over an anonymous
     session. No secret is involved (a null `-u '' -p ''` bind), so nothing is masked. If this
     returns nothing parseable, the runner refuses to spray."""
-    argv = ["nxc", req.protocol.value, req.domain_controller, "-u", "", "-p", "", "-d", req.domain, "--pass-pol"]
+    return passpol_argv_for(req.protocol.value, req.domain_controller, req.domain)
+
+
+def passpol_argv_for(protocol: str, domain_controller: str, domain: str) -> list[str]:
+    """The same read, for any job that logs in to a domain: the governor asks before every one."""
+    if protocol not in (Protocol.smb.value, Protocol.ldap.value):
+        protocol = Protocol.smb.value
+    argv = ["nxc", protocol, domain_controller, "-u", "", "-p", "", "-d", domain, "--pass-pol"]
     for arg in argv:
         if arg == "":
             continue  # the empty null-session user/password
@@ -256,11 +302,9 @@ def parse_pass_pol(text: str) -> int | None:
 
 
 def safe_to_spray(threshold: int | None) -> tuple[bool, str]:
-    """Return the domain-threshold precheck verdict and reason.
-
-    A passing verdict assumes no prior failures. An account one failure from lockout
-    can still be locked by this job. P1-2 tracks the missing per-account protection.
-    """
+    """The domain-wide floor, as a verdict and a reason: is there a threshold that leaves room
+    for one attempt at all? It says nothing about any one account. What each account has left is
+    counted by the lockout governor, which applies the same floor to every job that logs in."""
     if threshold is None:
         return False, "could not read the account-lockout policy; refusing to spray without proof of headroom"
     if threshold == 0:

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+import turboharness.runner as _runner_module
+from turboharness import lockout
 from turboharness.settings import Settings
 from turboharness.tools import cracker, ldap_enum
 from turboharness.tools.nmap import NmapMode, NmapRequest
@@ -803,6 +805,54 @@ Stopped: Wed Dec  9 00:37:10 2026
                 {"dst": "192.168.50.0/24", "dev": "eth2", "gateway": None},
             ],
         }
+
+
+class _RoomyLedger(lockout.Ledger):
+    """A ledger that has been told what went before, and holds a read, made a moment ago, in
+    which the domain said lockout is off. It still writes every login down."""
+
+    def seeded(self) -> bool:
+        return True
+
+    def read_limit(self, scope: str):
+        return lockout.Limit(0, 0, "read")
+
+
+class _AnyShortName(dict):
+    """Every short domain name is known, as if scope.yaml had declared it."""
+
+    def get(self, key, default=None):
+        return f"{key}.test"
+
+
+@pytest.fixture(autouse=True)
+def roomy_lockout(request, monkeypatch, tmp_path: Path):
+    """Most tests are not about the lockout governor. For them every runner is built over a real
+    ledger file whose domains all have room: the governor runs, counts and writes as it ships,
+    and lets every login through. These are stand-ins for two sources of facts (what the domain
+    said, what the operator declared), put in by the tests; the runner has no setting that does
+    this.
+
+    A test marked `real_lockout` gets the governor with nothing stood in: a real ledger that has
+    been seeded with no history, so the policy must be read or declared. With
+    `real_lockout(seeded=False)` the ledger is left new."""
+    marker = request.node.get_closest_marker("real_lockout")
+    path = tmp_path / "runner-ledger" / lockout.LEDGER_NAME
+
+    def open_governor(settings):
+        governor = lockout.Governor(path)
+        if marker is None:
+            governor.ledger.__class__ = _RoomyLedger
+        elif marker.kwargs.get("seeded", True):
+            governor.ledger.seed([], complete=True)
+        return governor
+
+    monkeypatch.setattr(_runner_module, "open_governor", open_governor)
+    if marker is None:
+        real = lockout.Declared.from_scope.__func__
+        monkeypatch.setattr(lockout.Declared, "from_scope", classmethod(
+            lambda cls, config: lockout.Declared(real(cls, config).domains, _AnyShortName(), real(cls, config).local)))
+    return path
 
 
 @pytest.fixture
