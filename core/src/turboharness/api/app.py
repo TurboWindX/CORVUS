@@ -76,6 +76,34 @@ from ..settings import Settings
 from ..tools.nmap import PortRange, Profile
 
 
+# The GUI is a plain Vite/React build: its scripts and stylesheets are same-origin files, it
+# talks only to /api on this origin, and its images are the files the build carries. Everything
+# else is shut off, inline scripts and styles included: React writes its style props through
+# CSSOM, which CSP does not treat as inline style, so no 'unsafe-inline' is needed.
+CONTENT_SECURITY_POLICY = "; ".join(
+    (
+        "default-src 'none'",
+        "script-src 'self'",
+        "style-src 'self'",
+        "img-src 'self'",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+        "object-src 'none'",
+    )
+)
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    # frame-ancestors is the CSP answer; X-Frame-Options is for browsers that predate it.
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 class OutputBody(BaseModel):
     text: str
 
@@ -903,6 +931,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                     media_type="application/json",
                 )
         return await call_next(request)
+
+    # Added last, so it is the outermost middleware: even a response the guards above refuse
+    # (an MCP 401, a rejected Host) leaves with the headers.
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        return response
 
     def operator(x_operator_token: str = Header(default="")) -> str:
         """Operator-only actions need a session from /api/login."""
