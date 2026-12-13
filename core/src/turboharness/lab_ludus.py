@@ -195,7 +195,85 @@ def _partial(data, done_key: str) -> dict:
     return {"ok": not errors, "done": len(done), "errors": errors}
 
 
-def check_config(text: str, templates: list[dict] | None = None) -> dict:
+_RANGE_ID_VAR = re.compile(r"\{\{\s*range_id\s*\}\}")
+
+
+def _shown(value, range_id: str = "", limit: int = 120) -> str:
+    """A name out of a range config, as it is shown: Ludus's `{{ range_id }}` filled in, cut to
+    a length, nothing unprintable. A config may come from a blueprint someone else wrote."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    text = _RANGE_ID_VAR.sub(range_id or "<range>", str(value))
+    return "".join(ch for ch in text if ch.isprintable())[:limit]
+
+
+def _small(value, top: int = 4096) -> int | None:
+    return value if type(value) is int and 0 < value < top else None
+
+
+def _os_of(vm: dict) -> str:
+    template = vm.get("template") if isinstance(vm.get("template"), str) else ""
+    for key, kind in (("windows", "windows"), ("macOS", "macos"), ("linux", "linux")):
+        if vm.get(key) not in (None, False):
+            return "kali" if kind == "linux" and "kali" in template.lower() else kind
+    low = template.lower()
+    return "windows" if "win" in low else "kali" if "kali" in low else "macos" if "macos" in low else "linux"
+
+
+def _machine(vm: dict, range_id: str, number: int | None, built: dict | None) -> dict:
+    vlan, octet = _small(vm.get("vlan"), 256), _small(vm.get("ip_last_octet"), 256)
+    template = _shown(vm.get("template"))
+    domain = vm.get("domain") if isinstance(vm.get("domain"), dict) else None
+    roles = [_shown(r.get("name") if isinstance(r, dict) else r, range_id)
+             for r in (vm.get("roles") if isinstance(vm.get("roles"), list) else [])][:40]
+    return {
+        "name": _shown(vm.get("vm_name"), range_id), "hostname": _shown(vm.get("hostname"), range_id),
+        "template": template, "built": built.get(vm.get("template")) if built is not None and template else None,
+        "os": _os_of(vm), "vlan": vlan,
+        "ip": f"10.{number if number is not None else '?'}.{vlan}.{octet}" if vlan is not None and octet is not None else None,
+        "cpus": _small(vm.get("cpus")), "ram_gb": _small(vm.get("ram_gb")), "ram_min_gb": _small(vm.get("ram_min_gb")),
+        "domain": {"fqdn": _shown(domain.get("fqdn")), "role": _shown(domain.get("role"), limit=32)} if domain else None,
+        "roles": [r for r in roles if r],
+    }
+
+
+def range_layout(data: dict, *, range_id: str = "", number: int | None = None, built: dict | None = None) -> dict:
+    """A range config as a picture of the range it would build: the router, each VLAN with its
+    VMs, and the rules between VLANs. Read from the config alone, so it can be drawn before
+    anything is deployed. Addresses are 10.<range number>.<vlan>.<last octet>; the range number
+    is `?` when it is not known. What the config leaves out is left out, not guessed."""
+    vlans: dict[int | None, list[dict]] = {}
+    for vm in data["ludus"][:256]:
+        card = _machine(vm, range_id, number, built)
+        vlans.setdefault(card["vlan"], []).append(card)
+    router = data.get("router") if isinstance(data.get("router"), dict) else None
+    network = data.get("network") if isinstance(data.get("network"), dict) else {}
+
+    def end(rule: dict, side: str) -> str:
+        vlan, octet = rule.get(f"vlan_{side}"), _small(rule.get(f"ip_last_octet_{side}"), 256)
+        where = f"VLAN {vlan}" if _small(vlan, 256) is not None else _shown(vlan, limit=24) or "?"
+        return f"{where} .{octet}" if octet is not None else where
+    rules = [{"name": _shown(r.get("name")), "src": end(r, "src"), "dst": end(r, "dst"),
+              "protocol": _shown(r.get("protocol"), limit=16) or "all", "ports": _shown(r.get("ports"), limit=32) or "all",
+              "action": _shown(r.get("action"), limit=16).upper()}
+             for r in (network.get("rules") if isinstance(network.get("rules"), list) else [])[:64] if isinstance(r, dict)]
+    return {
+        "router": ({"name": _shown(router.get("vm_name"), range_id), "hostname": _shown(router.get("hostname"), range_id),
+                    "template": _shown(router.get("template")),
+                    "built": built.get(router.get("template")) if built is not None and isinstance(router.get("template"), str) else None,
+                    "cpus": _small(router.get("cpus")), "ram_gb": _small(router.get("ram_gb")),
+                    "ram_min_gb": _small(router.get("ram_min_gb")),
+                    "roles": [n for n in (_shown(r.get("name") if isinstance(r, dict) else r, range_id)
+                                          for r in (router.get("roles") if isinstance(router.get("roles"), list) else [])[:40]) if n]}
+                   if router else None),
+        "vlans": [{"vlan": vlan, "vms": vlans[vlan]} for vlan in sorted(vlans, key=lambda v: (v is None, v or 0))],
+        "inter_vlan": _shown(network.get("inter_vlan_default"), limit=16).upper(),
+        "external": _shown(network.get("external_default"), limit=16).upper(),
+        "rules": rules,
+    }
+
+
+def check_config(text: str, templates: list[dict] | None = None, *, range_id: str = "", number: int | None = None) -> dict:
     """What a range config asks of the Ludus host, read without running it: how many VMs, how
     much memory and how many CPUs, and which templates (with whether each is built, when the
     server's list is given). CORVUS does not judge the config beyond its being one: Ludus
@@ -222,7 +300,8 @@ def check_config(text: str, templates: list[dict] | None = None) -> dict:
         return sum(vm[key] for vm in vms if type(vm.get(key)) is int and 0 < vm[key] < 4096)
     return {"vms": len(vms), "ram_gb": total("ram_gb"), "cpus": total("cpus"),
             "templates": [{"name": name[:120], "built": built.get(name) if templates is not None else None,
-                           "known": name in built if templates is not None else None} for name in names]}
+                           "known": name in built if templates is not None else None} for name in names],
+            "layout": range_layout(data, range_id=range_id, number=number, built=built)}
 
 
 def _range_row(data: dict) -> dict:
@@ -253,6 +332,8 @@ class LudusLab:
         self._turn: tuple[Any, asyncio.Lock] | None = None
         self._followers: dict[str, asyncio.Task] = {}
         self.poll_s = 15.0
+        self._numbers: dict[str, int] = {}  # range ID -> range number, as last read
+        self._templates_seen: tuple[float, list[dict]] | None = None
         if transport is not None and not isinstance(transport, httpx.MockTransport):
             raise ValueError("An injected transport must be an in-process HTTP mock.")
         self.transport = transport
@@ -328,6 +409,7 @@ class LudusLab:
             kept = data.get("range_id", "") if data.get("base_url") == base else ""
             self._write(dict(base_url=base, user_id=user_id, cert_sha256=pin, api_key_sealed=sealed,
                              range_id=kept))
+            self._numbers, self._templates_seen = {}, None  # what was read was read from the old connection
         except (OSError, ValueError, InvalidToken):
             raise LabError("Could not save lab configuration.", 500) from None
         return self.config()
@@ -411,8 +493,14 @@ class LudusLab:
         def allowed(key: str) -> list[str]:
             return [v[:253] for v in data.get(key) or [] if isinstance(v, str)][:500] if isinstance(
                 data.get(key), list) else []
-        return {**_range_row(data), "vms": vms, "testing": data["testingEnabled"],
+        return {**self._noted(_range_row(data)), "vms": vms, "testing": data["testingEnabled"],
                 "allowed_ips": allowed("allowedIPs"), "allowed_domains": allowed("allowedDomains")}
+
+    def _noted(self, row: dict) -> dict:
+        """Remember a range's number: it is what turns a config's VLAN and last octet into addresses."""
+        if row["range_id"] and row["number"] is not None:
+            self._numbers[row["range_id"]] = row["number"]
+        return row
 
     async def list_ranges(self) -> dict:
         """Every range this user can reach, and which one is selected ("" is the user's default
@@ -425,7 +513,7 @@ class LudusLab:
         rows, unusable = [], 0
         for row in data:
             if isinstance(row.get("rangeID"), str) and RANGE_ID.fullmatch(row["rangeID"]):
-                rows.append({**_range_row(row), "vm_count": row.get("numberOfVMs") if type(
+                rows.append({**self._noted(_range_row(row)), "vm_count": row.get("numberOfVMs") if type(
                     row.get("numberOfVMs")) is int else None, "testing": row.get("testingEnabled") is True,
                     "engagement": lab_engagement_name(row["rangeID"])})
             else:
@@ -620,7 +708,7 @@ class LudusLab:
         templates = await self.list_templates()
         config = await self._config_of("/range/config", range_id=range_id)
         try:
-            asks = check_config(config, templates)
+            asks = check_config(config, templates, **self._drawn_for())
         except LabError:
             asks = None  # shown as it is; the operator edits it
         tags = (await self._request("GET", "/range/tags", range_id=range_id)).get("tags")
@@ -643,16 +731,28 @@ class LudusLab:
                      for r in info.get("roleStatus") or [] if isinstance(r, dict) and isinstance(r.get("name"), str)]
         else:
             raise LabError("Unknown config source.", 422)
-        return {"source": source, "config": config, "check": check_config(config, templates), "roles": roles}
+        return {"source": source, "config": config, "check": check_config(config, templates, **self._drawn_for()),
+                "roles": roles}
+
+    def _drawn_for(self) -> dict:
+        """The range a config is drawn for: the selected one, with its number when it has been read."""
+        range_id = self._read().get("range_id") or ""
+        return {"range_id": range_id, "number": self._numbers.get(range_id)}
 
     async def check(self, config: str) -> dict:
-        return check_config(config, await self.list_templates())
+        """What a config asks for and the range it would build, read without setting anything.
+        Asked for while the operator types, so the server's template list is reused for half a
+        minute; saving a config always reads it again."""
+        seen = self._templates_seen
+        if seen is None or time.monotonic() - seen[0] > 30:
+            seen = self._templates_seen = (time.monotonic(), await self.list_templates())
+        return check_config(config, seen[1], **self._drawn_for())
 
     async def set_config(self, config: str, *, force: bool = False) -> dict:
         """Give the selected range a new config. Nothing is built by this; the next deploy uses
         it. Refused while a template it names is not built: that deploy could only fail."""
         range_id = self._selected()
-        asks = check_config(config, await self.list_templates())
+        asks = check_config(config, await self.list_templates(), **self._drawn_for())
         missing = [t["name"] for t in asks["templates"] if not t["built"]]
         if missing:
             raise LabError("Not set: the config uses a template that is not built on this Ludus server: "
@@ -867,6 +967,7 @@ class LudusLab:
             raise LabError("Not started: no such template on this server"
                            + (": " + ", ".join(unknown) if unknown else "") + ".", 404 if unknown else 422)
         await self._request("POST", "/templates", {"templates": wanted, "parallel": 1}, ranged=False)
+        self._templates_seen = None
         return {"ok": True, "templates": wanted}
 
     async def templates_status(self, cursor: int = 0) -> dict:

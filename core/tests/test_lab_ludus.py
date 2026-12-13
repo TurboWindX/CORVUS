@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+import yaml
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -636,13 +637,20 @@ def a_builder(tmp_path, server=None, select="exch"):
     return lab, server
 
 
+def asks(*args, **kwargs):
+    """A config check without the drawing, which has its own tests."""
+    result = check_config(*args, **kwargs)
+    assert set(result.pop("layout")) == {"router", "vlans", "inter_vlan", "external", "rules"}
+    return result
+
+
 def test_a_config_is_read_for_what_it_asks_of_the_host_without_being_run():
-    assert check_config(TWO, [{"name": "debian-13", "built": True}, {"name": "win2022", "built": False}]) == {
+    assert asks(TWO, [{"name": "debian-13", "built": True}, {"name": "win2022", "built": False}]) == {
         "vms": 2, "ram_gb": 10, "cpus": 5, "templates": [
             {"name": "debian-13", "built": True, "known": True}, {"name": "win2022", "built": False, "known": True}]}
     assert check_config(TWO)["templates"][0] == {"name": "debian-13", "built": None, "known": None}
     assert check_config(TWO, [])["templates"][1] == {"name": "win2022", "built": None, "known": False}
-    odd = check_config("ludus:\n  - {ram_gb: -4, cpus: yes, template: 7}\n  - {ram_gb: 99999}\n  - {ram_gb: 3}\n", [])
+    odd = asks("ludus:\n  - {ram_gb: -4, cpus: yes, template: 7}\n  - {ram_gb: 99999}\n  - {ram_gb: 3}\n", [])
     assert odd == {"vms": 3, "ram_gb": 3, "cpus": 0, "templates": []}
     for bad, why in [("", "empty"), ("   \n", "empty"), ("ludus: [", "not valid YAML"), ("- a\n- b\n", "`ludus` list"),
                      ("ludus: {}\n", "`ludus` list"), ("ludus: []\n", "`ludus` list"), ("ludus: [1, 2]\n", "`ludus` list"),
@@ -656,8 +664,15 @@ def test_the_build_panel_shows_the_selected_range_with_what_its_config_asks_for(
     lab, server = a_builder(tmp_path)
     build = asyncio.run(lab.get_build())
     assert build["range_id"] == "exch" and build["config"] == SMALL and build["deploy"] is None
+    layout = build["check"].pop("layout")
     assert build["check"] == {"vms": 1, "ram_gb": 2, "cpus": 1,
                               "templates": [{"name": "debian-13", "built": True, "known": True}]}
+    # Drawn for the selected range: its ID in the names, its number in the addresses.
+    assert layout["vlans"] == [{"vlan": 10, "vms": [{
+        "name": "exch-debian13", "hostname": "", "template": "debian-13", "built": True, "os": "linux", "vlan": 10,
+        "ip": "10.3.10.20", "cpus": 1, "ram_gb": 2, "ram_min_gb": None, "domain": None, "roles": []}]}]
+    lab._numbers.clear()  # a range whose number has not been read: the address says so
+    assert asyncio.run(lab.check(SMALL))["layout"]["vlans"][0]["vms"][0]["ip"] == "10.?.10.20"
     assert [t["name"] for t in build["templates"]] == ["debian-13", "win2022", "win11"]
     assert build["blueprints"] == [{"id": "src/goad", "name": "GOAD", "description": "AD lab"}]  # unusable IDs left out
     assert ("GET", "/range/config", "exch") in server.calls
@@ -1194,3 +1209,116 @@ def test_the_new_routes_are_the_operators_take_strict_bodies_and_keep_a_record_i
                            ("/api/lab/ansible", {"kind": "role", "name": "a.b", "install": "true"}),
                            ("/api/lab/deploy", {"tags": "network"}), ("/api/lab/blueprints/save", {"blueprint_id": "x" * 65, "name": "n"})]:
             assert client.post(path, headers=headers, json=body).status_code == 422, path
+
+
+# --------------------------------------------------------------------------- the range drawn from its config
+
+RICH = """
+ludus:
+  - vm_name: "{{ range_id }}-dc01"
+    hostname: "{{range_id}}-DC01"
+    template: win2022
+    vlan: 10
+    ip_last_octet: 10
+    ram_gb: 8
+    ram_min_gb: 4
+    cpus: 4
+    windows: {sysprep: false}
+    domain: {fqdn: corp.example, role: primary-dc}
+    roles:
+      - badsectorlabs.ludus_adcs
+      - name: example.ludus_exchange
+        depends_on: [{vm_name: "{{ range_id }}-dc01", role: badsectorlabs.ludus_adcs}]
+  - vm_name: "{{ range_id }}-kali"
+    template: kali-x64-desktop-template
+    vlan: 99
+    ip_last_octet: 1
+    linux: true
+  - vm_name: "{{ range_id }}-web"
+    template: debian-13
+    vlan: 10
+    ip_last_octet: 20
+  - vm_name: loose
+    template: win11
+router:
+  vm_name: "{{ range_id }}-router"
+  template: debian-13
+  cpus: 2
+  ram_gb: 2
+  ram_min_gb: 1
+network:
+  inter_vlan_default: reject
+  external_default: ACCEPT
+  rules:
+    - {name: kali to dc smb, vlan_src: 99, vlan_dst: 10, ip_last_octet_dst: 10, protocol: tcp, ports: 445, action: ACCEPT}
+    - {name: out, vlan_src: 10, vlan_dst: public, protocol: all, ports: all, action: drop}
+    - not a rule
+"""
+
+
+def test_a_config_is_drawn_as_the_range_it_would_build_before_anything_is_deployed():
+    layout = check_config(RICH, TEMPLATES, range_id="exch", number=3)["layout"]
+    assert [(v["vlan"], [vm["name"] for vm in v["vms"]]) for v in layout["vlans"]] == [
+        (10, ["exch-dc01", "exch-web"]), (99, ["exch-kali"]), (None, ["loose"])]
+    dc, web = layout["vlans"][0]["vms"]
+    assert dc == {"name": "exch-dc01", "hostname": "exch-DC01", "template": "win2022", "built": True, "os": "windows",
+                  "vlan": 10, "ip": "10.3.10.10", "cpus": 4, "ram_gb": 8, "ram_min_gb": 4,
+                  "domain": {"fqdn": "corp.example", "role": "primary-dc"},
+                  "roles": ["badsectorlabs.ludus_adcs", "example.ludus_exchange"]}
+    assert (web["os"], web["ip"], web["cpus"], web["domain"], web["roles"]) == ("linux", "10.3.10.20", None, None, [])
+    kali, loose = layout["vlans"][1]["vms"][0], layout["vlans"][2]["vms"][0]
+    assert (kali["os"], kali["built"], kali["ip"]) == ("kali", None, "10.3.99.1")  # a template the server does not have
+    assert (loose["os"], loose["built"], loose["ip"], loose["vlan"]) == ("windows", False, None, None)
+    assert layout["router"] == {"name": "exch-router", "hostname": "", "template": "debian-13", "built": True,
+                                "cpus": 2, "ram_gb": 2, "ram_min_gb": 1, "roles": []}
+    assert (layout["inter_vlan"], layout["external"]) == ("REJECT", "ACCEPT")
+    assert layout["rules"] == [
+        {"name": "kali to dc smb", "src": "VLAN 99", "dst": "VLAN 10 .10", "protocol": "tcp", "ports": "445", "action": "ACCEPT"},
+        {"name": "out", "src": "VLAN 10", "dst": "public", "protocol": "all", "ports": "all", "action": "DROP"}]
+
+    # Before a range is chosen, and without the server's template list: nothing is made up.
+    bare = check_config(RICH)["layout"]
+    assert bare["vlans"][0]["vms"][0]["name"] == "<range>-dc01" and bare["vlans"][0]["vms"][0]["ip"] == "10.?.10.10"
+    assert bare["vlans"][0]["vms"][0]["built"] is None and bare["router"]["built"] is None
+    assert check_config(SMALL)["layout"]["router"] is None  # a config that leaves the router to Ludus
+
+
+def test_a_drawing_shows_a_hostile_config_as_short_plain_text_and_keeps_to_what_is_a_number():
+    config = yaml.safe_dump({"ludus": [
+        {"vm_name": "x" * 500 + "\x1b[31m", "hostname": ["a"], "template": {"a": 1}, "vlan": True, "ip_last_octet": 999,
+         "ram_gb": "8", "cpus": -1, "domain": "corp", "roles": "all", "windows": None},
+        {"vm_name": 7, "template": "a\nb\u202e", "vlan": 300, "ip_last_octet": 5, "domain": {"fqdn": 5, "role": ["x"]},
+         "roles": [{"name": "ok.role"}, {"nope": 1}, 3, None, "y" * 300]},
+    ] + [{"vm_name": f"vm{i}"} for i in range(300)], "router": "none", "network": {"rules": {"a": 1}, "inter_vlan_default": 5}})
+    layout = check_config(config, TEMPLATES, range_id="r", number=1)["layout"]
+    cards = [vm for group in layout["vlans"] for vm in group["vms"]]
+    assert len(cards) == 256 and layout["router"] is None and layout["rules"] == [] and layout["inter_vlan"] == "5"
+    first, second = cards[0], cards[1]
+    assert first["name"] == "x" * 120 and first["hostname"] == "" and first["template"] == ""
+    assert (first["vlan"], first["ip"], first["ram_gb"], first["cpus"], first["domain"], first["roles"]) == (None, None, None, None, None, [])
+    assert second["name"] == "7" and second["template"] == "ab" and second["vlan"] is None and second["ip"] is None
+    assert second["domain"] == {"fqdn": "5", "role": ""} and second["roles"] == ["ok.role", "3", "y" * 120]
+    many = check_config(yaml.safe_dump({"ludus": [{"vm_name": "a", "roles": [f"ns.role{i}" for i in range(90)]}],
+                                        "router": {"roles": [f"ns.role{i}" for i in range(90)]}}))["layout"]
+    assert len(many["vlans"][0]["vms"][0]["roles"]) == 40 and len(many["router"]["roles"]) == 40
+    for card in cards:
+        for value in card.values():
+            assert not isinstance(value, str) or (value.isprintable() and len(value) <= 120)
+
+
+def test_a_check_made_while_typing_reuses_the_template_list_and_a_save_always_reads_it_again(tmp_path):
+    lab, server = a_server(tmp_path)
+
+    def template_reads():
+        return sum(1 for method, path, _r in server.calls if (method, path) == ("GET", "/templates"))
+    for _ in range(3):
+        assert asyncio.run(lab.check(SMALL))["vms"] == 1
+    assert template_reads() == 1 and len(server.calls) == 1  # a check asks Ludus for nothing else
+    asyncio.run(lab.set_config(SMALL + "# edited\n"))
+    assert template_reads() == 2
+    asyncio.run(lab.build_templates(["win11"]))
+    before = template_reads()
+    asyncio.run(lab.check(SMALL))
+    assert template_reads() == before + 1  # a build was started: what was remembered is dropped
+    lab.configure("https://other.example:8080", "", "", KEY)
+    assert lab._numbers == {} and lab._templates_seen is None

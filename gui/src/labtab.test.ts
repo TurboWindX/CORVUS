@@ -1,7 +1,9 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { buildSummary, deployLine, destroyConfirmed, LabTab, snapshotAction, switchNotice, switchPrompt, syncNote } from "./LabTab";
+import { buildSummary, deployLine, destroyConfirmed, firstView, LabTab, snapshotAction, stateBadge, switchNotice, switchPrompt, syncNote } from "./LabTab";
+import { powerWord, RangeMap, rangeMap } from "./LabMap";
+import type { LabLayout, LabMachine } from "./api";
 import { partialNotice, snapshotGroups, splitAccess, typedExactly, words } from "./LabParts";
 
 describe("Lab operator controls", () => {
@@ -122,5 +124,83 @@ describe("Lab actions on part of a range", () => {
     const status = { range_id: "exch", state: "DEPLOYING", vms: 2, deploy, log: "", cursor: 0 };
     expect(deployLine(status)).toBe("Range exch · DEPLOYING · 2 VMs. Limited deploy: only the steps, roles or VMs chosen.");
     expect(deployLine({ ...status, deploy: { ...deploy, partial: false } })).toBe("Range exch · DEPLOYING · 2 VMs.");
+  });
+});
+
+describe("A range drawn from its config", () => {
+  const vm = (name: string, more: Partial<LabMachine> = {}): LabMachine => ({
+    name, hostname: "", template: "win2022", built: true, os: "windows", vlan: 10, ip: "10.3.10.10", cpus: 4, ram_gb: 8,
+    ram_min_gb: null, domain: null, roles: [], ...more });
+  const layout: LabLayout = {
+    router: { name: "exch-router", hostname: "", template: "debian-13", built: true, cpus: 2, ram_gb: 2, ram_min_gb: 1, roles: [] },
+    vlans: [{ vlan: 10, vms: [vm("exch-dc", { domain: { fqdn: "corp.example", role: "primary-dc" }, roles: ["a.adcs", "b.exchange"] }),
+      vm("exch-mail", { ip: "10.3.10.20", built: false, template: "win2019" })] },
+      { vlan: 99, vms: [vm("exch-kali", { os: "kali", template: "kali", cpus: null, ram_gb: null, ip: "10.3.99.1" })] }],
+    inter_vlan: "REJECT", external: "ACCEPT",
+    rules: [{ name: "kali to dc", src: "VLAN 99", dst: "VLAN 10 .10", protocol: "tcp", ports: "445", action: "ACCEPT" }],
+  };
+  const live = (name: string, proxmoxID: number, poweredOn: boolean | null, router = false, ip: string | null = null) =>
+    ({ name, proxmoxID, poweredOn, router, ip, os: null });
+
+  it("lays a config out by VLAN before anything is built, and says nothing of power", () => {
+    const model = rangeMap(layout, null);
+    expect(model.groups.map(g => [g.title, g.cards.map(c => c.name)])).toEqual([
+      ["VLAN 10", ["exch-dc", "exch-mail"]], ["VLAN 99", ["exch-kali"]]]);
+    expect(model.totals).toEqual({ vms: 3, cpus: 8, ram_gb: 16 });
+    expect(model.router?.name).toBe("exch-router");
+    expect(model.groups.flatMap(g => g.cards).every(c => c.live === null && !c.pending && powerWord(c) === "")).toBe(true);
+    expect(model.extras).toEqual([]);
+  });
+
+  it("joins the config with the VMs Ludus has: what runs, what is still to build, what the config no longer names", () => {
+    const model = rangeMap(layout, [live("exch-router", 200, true, true), live("exch-dc", 201, true, false, "10.3.10.11"),
+      live("exch-kali", 203, false), live("exch-old", 209, null)]);
+    const [dc, mail] = model.groups[0].cards;
+    expect([powerWord(dc), dc.ip, dc.live?.proxmoxID]).toEqual(["On", "10.3.10.11", 201]);  // the address Ludus reports wins
+    expect([powerWord(mail), mail.pending, mail.live, mail.ip]).toEqual(["Not built yet", true, null, "10.3.10.20"]);
+    expect(powerWord(model.groups[1].cards[0])).toBe("Off");
+    expect(model.extras.map(c => [c.name, powerWord(c)])).toEqual([["exch-old", "Power unknown"]]);
+    expect([model.router?.live?.proxmoxID, model.router?.pending]).toEqual([200, false]);
+    // A config VM is matched to one VM only, and never to the router.
+    const twice = rangeMap({ ...layout, vlans: [{ vlan: 10, vms: [vm("same"), vm("same")] }] }, [live("same", 1, true), live("same", 2, true, true)]);
+    expect(twice.groups[0].cards.map(c => c.live?.proxmoxID ?? null)).toEqual([1, null]);
+  });
+
+  it("shows the built VMs alone when there is no config to draw", () => {
+    const model = rangeMap(null, [live("r", 1, true, true), live("a", 2, true), live("b", 3, false)]);
+    expect(model.groups).toEqual([expect.objectContaining({ title: "Built VMs" })]);
+    expect(model.groups[0].cards.map(c => c.name)).toEqual(["a", "b"]);
+    expect(model.router?.name).toBe("r");
+    expect(rangeMap(null, []).groups).toEqual([]);
+  });
+
+  it("renders machines, a template that is not built, roles and rules, and ticks only built VMs", () => {
+    const model = rangeMap(layout, [live("exch-dc", 201, true)]);
+    const html = renderToStaticMarkup(createElement(RangeMap, { model, layout, ticked: [201], onTick: () => undefined }));
+    expect(html).toContain("3 VMs · 8 CPUs · 16 GB RAM");
+    expect(html).toContain("VLAN 10");
+    expect(html).toContain("win2019 · not built on this server");
+    expect(html).toContain("corp.example (primary-dc)");
+    expect(html).toContain("<li>b.exchange</li>");
+    expect(html).toContain("kali to dc");
+    expect(html.match(/type="checkbox"/g)?.length).toBe(1);
+    expect(html).toContain("Not built yet");
+    const text = renderToStaticMarkup(createElement(RangeMap, { model: rangeMap(null, null), layout: null, empty: "Nothing here." }));
+    expect(text).toContain("Nothing here.");
+  });
+
+  it("escapes what a config says", () => {
+    const hostile = { ...layout, vlans: [{ vlan: 10, vms: [vm("<img src=x onerror=alert(1)>", { roles: ["<script>x</script>"] })] }] };
+    const html = renderToStaticMarkup(createElement(RangeMap, { model: rangeMap(hostile, null), layout: hostile }));
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script>");
+  });
+
+  it("opens at the connection until there is one, then at the labs until a range is shown", () => {
+    expect(firstView({ has_api_key: false, range_id: "" })).toBe("connection");
+    expect(firstView({ has_api_key: true, range_id: "" })).toBe("labs");
+    expect(firstView({ has_api_key: true, range_id: "GOAD" })).toBe("range");
+    expect(["SUCCESS", "ERROR", "ABORTED", "DEPLOYING", "DESTROYING", "NEVER DEPLOYED", ""].map(stateBadge))
+      .toEqual(["allow", "deny", "deny", "ask", "ask", "", ""]);
   });
 });

@@ -487,11 +487,36 @@ export interface LabSwitch {
   vpn_file: string;
 }
 
+export interface LabMachine {
+  name: string;
+  hostname: string;
+  template: string;
+  built: boolean | null;
+  os: string;
+  vlan: number | null;
+  ip: string | null;
+  cpus: number | null;
+  ram_gb: number | null;
+  ram_min_gb: number | null;
+  domain: { fqdn: string; role: string } | null;
+  roles: string[];
+}
+
+/** A range config as the range it would build: read from the config alone, before any deploy. */
+export interface LabLayout {
+  router: Omit<LabMachine, "os" | "vlan" | "ip" | "domain"> | null;
+  vlans: { vlan: number | null; vms: LabMachine[] }[];
+  inter_vlan: string;
+  external: string;
+  rules: { name: string; src: string; dst: string; protocol: string; ports: string; action: string }[];
+}
+
 export interface LabCheck {
   vms: number;
   ram_gb: number;
   cpus: number;
   templates: { name: string; built: boolean | null; known: boolean | null }[];
+  layout: LabLayout;
 }
 
 export interface LabDeploy {

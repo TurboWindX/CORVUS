@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type LabBuild, type LabCheck, type LabConfig, type LabDeployStatus, type LabPartial, type LabRange,
-  type LabRangeRow, type LabRanges, type LabSnapshots, type LabSource, type LabSwitch } from "./api";
+import { api, type LabBuild, type LabCheck, type LabConfig, type LabDeployStatus, type LabLayout, type LabPartial,
+  type LabRange, type LabRangeRow, type LabRanges, type LabSnapshots, type LabSource, type LabSwitch } from "./api";
+import { RangeMap, rangeMap } from "./LabMap";
 import { LogHistory, RangeExports, ServerPanel, TestingAccess, partialNotice, snapshotGroups, typedExactly, words } from "./LabParts";
 
 interface Certificate { subject: string; expires: string; cert_sha256: string }
@@ -39,7 +40,7 @@ export function snapshotAction(input: string, revert: boolean, confirm: (message
 }
 
 /** What a config asks of the Ludus host, in one line, with what would stop a deploy named. */
-export function buildSummary(check: LabCheck | null) {
+export function buildSummary(check: Pick<LabCheck, "vms" | "ram_gb" | "cpus" | "templates"> | null) {
   if (!check) return "This is not a range config CORVUS can read (it needs a `ludus` list). Ludus has the last word when it is saved.";
   const missing = check.templates.filter(t => t.built !== true).map(t => t.name);
   const asks = `${check.vms} VM${check.vms === 1 ? "" : "s"} · ${check.ram_gb} GB RAM · ${check.cpus} CPUs (plus the range router)`;
@@ -65,7 +66,21 @@ export function destroyConfirmed(rangeId: string, typed: string | null) {
 
 const DEPLOYING = new Set(["DEPLOYING", "DESTROYING"]);
 
-function BuildPanel({ rangeId, disabled }: { rangeId: string; disabled: boolean }) {
+/** Which part of the Lab tab is shown. The parts stay mounted, so nothing typed is lost by looking elsewhere. */
+export type LabView = "labs" | "range" | "build" | "snapshots" | "server" | "connection";
+
+/** Where the Lab tab opens: at the connection until there is one, then at the labs until one is shown. */
+export function firstView(config: { has_api_key: boolean; range_id: string }): LabView {
+  return !config.has_api_key ? "connection" : config.range_id ? "range" : "labs";
+}
+
+/** The colour of a range state badge. */
+export function stateBadge(state: string) {
+  return state === "SUCCESS" ? "allow" : state === "ERROR" || state === "ABORTED" ? "deny"
+    : state === "DEPLOYING" || state === "DESTROYING" ? "ask" : "";
+}
+
+function BuildPanel({ rangeId, disabled, onLayout }: { rangeId: string; disabled: boolean; onLayout: (layout: LabLayout | null) => void }) {
   const [build, setBuild] = useState<LabBuild | null>(null);
   const [text, setText] = useState("");
   const [check, setCheck] = useState<LabCheck | null>(null);
@@ -81,6 +96,7 @@ function BuildPanel({ rangeId, disabled }: { rangeId: string; disabled: boolean 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [unreadable, setUnreadable] = useState("");
   const cursor = useRef(0);
   const state = status?.state ?? "";
   const running = DEPLOYING.has(state) || (status?.deploy != null && status.deploy.ended == null);
@@ -97,14 +113,15 @@ function BuildPanel({ rangeId, disabled }: { rangeId: string; disabled: boolean 
   useEffect(() => {
     let active = true;
     setBuild(null); setText(""); setCheck(null); setRoles([]); setStatus(null); setLog(""); setError(""); setNotice("");
-    setTags([]); setOnlyRoles(""); setLimit(""); setBlueprint({ id: "", name: "" });
+    setTags([]); setOnlyRoles(""); setLimit(""); setBlueprint({ id: "", name: "" }); setUnreadable("");
     cursor.current = 0;
+    onLayout(null);
     if (!rangeId) return;
     void (async () => {
       try {
         const b = await api<LabBuild>("/lab/build");
         if (!active) return;
-        setBuild(b); setText(b.config); setCheck(b.check);
+        setBuild(b); setText(b.config); setCheck(b.check); onLayout(b.check?.layout ?? null);
         await poll();
       } catch (e) { if (active) setError(String(e)); }
     })();
@@ -118,13 +135,27 @@ function BuildPanel({ rangeId, disabled }: { rangeId: string; disabled: boolean 
     return () => window.clearInterval(timer);
   }, [rangeId, build, running]);
 
+  // The drawing follows the editor: an edit is read again shortly after the typing stops.
+  useEffect(() => {
+    if (!build) return;
+    if (text === build.config) { setCheck(build.check); setUnreadable(""); return; }
+    if (!text.trim()) { setCheck(null); setUnreadable("The config is empty."); return; }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api<LabCheck>("/lab/build/check", { config: text })
+        .then(c => { if (active) { setCheck(c); setUnreadable(""); } })
+        .catch(e => { if (active) { setCheck(null); setUnreadable(String(e)); } });
+    }, 700);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [text, build]);
+
   async function run(action: () => Promise<void>) {
     setBusy(true); setError(""); setNotice("");
     try { await action(); } catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
 
   if (!rangeId) return <fieldset className="lab-panel" disabled><legend>Build</legend>
-    <p>Select a range (Labs, above) to set its config and deploy it. A build always names its range.</p></fieldset>;
+    <p>Show a range (Labs) to set its config and deploy it. A build always names its range.</p></fieldset>;
   const edited = !!build && text !== build.config;
   const options = [tags.length ? `steps ${tags.join(", ")}` : "", words(onlyRoles).length ? `roles ${words(onlyRoles).join(", ")}` : "",
     words(limit).length ? `VMs ${words(limit).join(", ")}` : ""].filter(Boolean);
@@ -140,20 +171,28 @@ function BuildPanel({ rangeId, disabled }: { rangeId: string; disabled: boolean 
       <button onClick={() => void run(async () => {
         const s = await api<LabSource>(`/lab/build/source?source=${encodeURIComponent(source)}`);
         setText(s.config); setCheck(s.check); setRoles(s.roles);
-        setNotice("Loaded into the editor. Nothing is changed on the range until you save.");
+        setNotice("Loaded into the editor and drawn beside it. Nothing is changed on the range until you save.");
       })}>Load</button>
       {edited && <button onClick={() => { if (build) { setText(build.config); setCheck(build.check); setRoles([]); } }}>Discard edits</button>}
     </div>
-    <textarea className="lab-config" spellCheck={false} rows={16} value={text}
-      onChange={e => { setText(e.target.value); setCheck(null); }} />
-    <p>{check || !edited ? buildSummary(check) : "Edited: check it to see what it asks for."}</p>
+    <div className="lab-build-cols">
+      <div>
+        <h4>Config{edited ? " · edited, not saved" : " · as saved on the range"}</h4>
+        <textarea className="lab-config" spellCheck={false} rows={28} value={text} onChange={e => setText(e.target.value)} />
+      </div>
+      <div>
+        <h4>What it builds{edited ? " · preview of the edits" : ""}</h4>
+        {check ? <RangeMap model={rangeMap(check.layout, null)} layout={check.layout} />
+          : <p className="lab-map-empty">{unreadable || "Reading the config…"}</p>}
+      </div>
+    </div>
+    {check && <p>{buildSummary(check)}</p>}
     {roles.some(r => !r.installed) && <p role="alert">Roles this blueprint needs that are not installed on the server:
       {" "}{roles.filter(r => !r.installed).map(r => r.name).join(", ")}. Install them with Ludus before deploying.</p>}
     <div className="lab-actions">
-      <button disabled={!text.trim()} onClick={() => void run(async () => { setCheck(await api<LabCheck>("/lab/build/check", { config: text })); })}>Check</button>
       <button disabled={!edited || running} onClick={() => void run(async () => {
         const done = await api<{ check: LabCheck }>("/lab/build/config", { config: text, force: false });
-        setBuild(b => b && { ...b, config: text, check: done.check }); setCheck(done.check);
+        setBuild(b => b && { ...b, config: text, check: done.check }); setCheck(done.check); onLayout(done.check.layout);
         setNotice("Config saved to the range. Deploy to build it.");
       })}>Save config to range</button>
     </div>
@@ -234,6 +273,8 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
   const [withRam, setWithRam] = useState(true);
   const [ticked, setTicked] = useState<number[]>([]);
   const [fresh, setFresh] = useState({ id: "", name: "" });
+  const [view, setView] = useState<LabView>("connection");
+  const [layout, setLayout] = useState<LabLayout | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -244,7 +285,7 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
       try {
         const config = await api<LabConfig>("/lab/config");
         if (!active) return;
-        save(config); edit(config);
+        save(config); edit(config); setView(firstView(config));
         if (config.has_api_key) {
           void readRanges();
           const [r, s] = await readRange();
@@ -354,8 +395,25 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
     form.cert_sha256 !== saved.cert_sha256 || !!key;
   const ready = !busy && !dirty && saved.has_api_key;
   const groups = snapshotGroups(snapshots);
+  const connected = saved.has_api_key && !dirty;
+  const model = rangeMap(layout, range?.vms ?? null);
+  const shown = range?.range_id || saved.range_id;
+  const views: [LabView, string][] = [["labs", "Labs"], ["range", shown ? `Range · ${shown}` : "Range"], ["build", "Build"],
+    ["snapshots", `Snapshots${groups.length ? ` · ${groups.length}` : ""}`], ["server", "Templates and roles"], ["connection", "Connection"]];
   return <div className="lab-tab">
-    <fieldset disabled={busy} className="lab-panel">
+    <div className="lab-nav">
+      <div className="seg-group" role="tablist" aria-label="Lab sections">
+        {views.map(([id, label]) => <button key={id} role="tab" aria-selected={view === id} className={view === id ? "active" : ""}
+          disabled={id !== "connection" && !saved.has_api_key} onClick={() => setView(id)}>{label}</button>)}
+      </div>
+      {range && connected && <span className="lab-nav-state">
+        <span className={`badge ${stateBadge(range.state)}`}>{range.state || "state unknown"}</span>
+        {range.testing && <span className="badge ask">testing mode</span>}
+      </span>}
+    </div>
+    {error && <div role="alert" className="banner error">{error}</div>}
+    {(busy || notice) && <p role="status">{busy ? "Contacting lab service…" : notice}</p>}
+    <fieldset disabled={busy} className="lab-panel" hidden={view !== "connection"}>
       <legend>Ludus connection</legend>
       <div className="lab-fields">
         <label>Server URL<input type="url" placeholder="https://ludus.example:8080" value={form.base_url}
@@ -381,12 +439,10 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
           cert_sha256: form.cert_sha256, api_key: key || undefined });
         setKey(""); save(config); edit(config); setNotice("Connection saved.");
         setRanges(null);
-        if (config.has_api_key) await refresh();
+        if (config.has_api_key) { await refresh(); setView(firstView(config)); }
       })}>Save connection</button>
     </fieldset>
-    {error && <div role="alert" className="banner error">{error}</div>}
-    {(busy || notice) && <p role="status">{busy ? "Contacting lab service…" : notice}</p>}
-    <fieldset className="lab-panel" disabled={!ready}>
+    <fieldset className="lab-panel" disabled={!ready} hidden={view !== "labs"}>
       <legend>Labs</legend>
       <p>One lab engagement for each Ludus range. Switching makes that engagement the active one, with the
         range&rsquo;s networks in scope and its WireGuard profile as the way out. Each lab keeps its own evidence and graph.
@@ -398,12 +454,12 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
         <table><thead><tr>{["Range", "Name", "State", "VMs", "Testing", "Engagement", ""].map(t => <th key={t}>{t}</th>)}</tr></thead><tbody>
           {ranges.ranges.map(row => <tr key={row.range_id}>
             <td>{row.range_id}{row.range_id === saved.range_id ? " (shown below)" : ""}</td><td>{row.name || "—"}</td>
-            <td>{row.state || "—"}</td><td>{row.vm_count ?? "—"}</td><td>{row.testing ? "On" : "Off"}</td>
+            <td><span className={`badge ${stateBadge(row.state)}`}>{row.state || "—"}</span></td><td>{row.vm_count ?? "—"}</td><td>{row.testing ? "On" : "Off"}</td>
             <td>{row.engagement}{row.engagement === engagementName ? " (active)" : ""}</td>
             <td><div className="lab-actions">
               {row.range_id !== saved.range_id && <button onClick={() => void run(async () => {
                 const config = await api<LabConfig>("/lab/ranges/select", { range_id: row.range_id });
-                save(config); edit(config); await refresh();
+                save(config); edit(config); setView("range"); await refresh();
               })}>Show</button>}
               <button onClick={() => switchTo(row)}>{row.engagement === engagementName ? "Refresh this lab" : "Switch to this lab"}</button>
               {row.vm_count === 0 && <button onClick={() => deleteRange(row)}>Delete range…</button>}
@@ -428,8 +484,9 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
         </details>
       </>}
     </fieldset>
-    <fieldset className="lab-panel" disabled={!ready}>
-      <legend>Range VMs{range?.range_id ? ` · ${range.range_id}` : ""}</legend>
+    <fieldset className="lab-panel" disabled={!ready} hidden={view !== "range"}>
+      <legend>Range{range?.range_id ? ` · ${range.range_id}` : ""}</legend>
+      {!saved.range_id && <p>This is the user&rsquo;s default range as Ludus has it. Show a range in Labs to build it or see it drawn from its config.</p>}
       <div className="lab-actions">
         <button onClick={() => void run(refresh)}>Refresh range</button>
         {range && <button onClick={() => power(true)}>Power on {chosen.length ? `ticked (${chosen.length})` : "all"}</button>}
@@ -443,16 +500,15 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
           });
         }}>{range.testing ? "Stop testing" : "Start testing"}</button>}
       </div>
-      {range && <><p>{range.state ? `State · ${range.state} · ` : ""}Testing mode · {range.testing ? "On" : "Off"}</p>
-        <table><thead><tr>{["", "Name", "IP", "OS", "Power", ""].map((t, i) => <th key={i}>{t}</th>)}</tr></thead><tbody>
-          {range.vms.map(vm => <tr key={vm.proxmoxID ?? vm.name}>
-            <td><input type="checkbox" aria-label={`Act on ${vm.name}`} checked={ticked.includes(vm.proxmoxID)}
-              onChange={e => setTicked(e.target.checked ? [...ticked, vm.proxmoxID] : ticked.filter(id => id !== vm.proxmoxID))} /></td>
-            <td>{vm.name}{vm.router ? " (router, out of scope)" : ""}</td><td>{vm.ip || "—"}</td>
-            <td>{vm.os || "—"}</td><td>{vm.poweredOn == null ? "Unknown" : vm.poweredOn ? "On" : "Off"}</td>
-            <td>{!vm.router && <button onClick={() => destroyVm(vm)}>Destroy…</button>}</td></tr>)}
-        </tbody></table>{!range.vms.length && <p>No VMs in this range.</p>}
-        {range.vms.length > 0 && <p>Tick VMs to power or snapshot only those; with none ticked, every VM of the range.</p>}
+      {range && <>
+        <RangeMap model={model} layout={layout} ticked={ticked}
+          onTick={(id, on) => setTicked(on ? [...ticked, id] : ticked.filter(t => t !== id))}
+          empty="This range has no VMs and no config that can be drawn. Give it one in Build."
+          actions={c => c.live && !c.live.router ? <button onClick={() => destroyVm(c.live!)}>Destroy this VM…</button>
+            : c.live?.router ? <p>The router is the way into the range and is kept out of scope.</p> : null} />
+        {range.vms.length > 0 && <p>Tick machines to power or snapshot only those; with none ticked, every VM of the range.
+          Open a machine to see its roles and domain.</p>}
+        {model.groups.some(g => g.cards.some(c => c.pending)) && <p>Machines marked &ldquo;Not built yet&rdquo; are in the saved config and have no VM: deploy in Build to make them.</p>}
         <TestingAccess range={range} onDone={refresh} />
         {saved.range_id && <RangeExports rangeId={saved.range_id} />}</>}
       <button disabled={!ready || engagementKind !== "lab"} aria-describedby="lab-sync-note"
@@ -467,10 +523,12 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
         }}>Sync WireGuard &amp; scope to lab engagement</button>
       <p id="lab-sync-note">{syncNote(engagementKind)}</p>
     </fieldset>
-    <BuildPanel rangeId={ready ? saved.range_id : ""} disabled={!ready} />
-    <fieldset disabled={!ready || !range} className="lab-panel">
+    <div hidden={view !== "build"}>
+      <BuildPanel rangeId={connected ? saved.range_id : ""} disabled={!ready} onLayout={setLayout} />
+    </div>
+    <fieldset disabled={!ready || !range} className="lab-panel" hidden={view !== "snapshots"}>
       <legend>Snapshots{range?.range_id ? ` · ${range.range_id}` : ""}</legend>
-      <p>{chosen.length ? `Acting on the ${chosenText}.` : "Acting on every VM of the range. Tick VMs above to act on only those."}</p>
+      <p>{chosen.length ? `Acting on the ${chosenText}.` : "Acting on every VM of the range. Tick machines in Range to act on only those."}</p>
       <div className="lab-actions">
         <label>New snapshot<input value={name} maxLength={128} onChange={e => setName(e.target.value)} /></label>
         <label>Note (optional)<input value={about} maxLength={300} onChange={e => setAbout(e.target.value)} /></label>
@@ -490,7 +548,7 @@ function LabControls({ engagementKind, engagementName, onChanged }: LabProps) {
       </tbody></table>}
       {range && !groups.length && <p>This range has no snapshot.</p>}
     </fieldset>
-    <ServerPanel disabled={!ready} />
+    <div hidden={view !== "server"}><ServerPanel disabled={!ready} /></div>
   </div>;
 }
 
