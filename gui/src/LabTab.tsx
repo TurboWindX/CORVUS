@@ -5,7 +5,9 @@ interface Certificate { subject: string; expires: string; cert_sha256: string }
 const empty: LabConfig = { base_url: "", user_id: "", cert_sha256: "", has_api_key: false };
 
 export function syncNote(kind?: string) {
-  return kind === "lab" ? "WireGuard and scope import is unavailable." : "Sync requires an active lab engagement.";
+  return kind === "lab"
+    ? "Imports Ludus WireGuard config and VM /24 subnets into the active lab engagement."
+    : "Sync requires an active lab engagement.";
 }
 
 export function snapshotAction(input: string, revert: boolean, confirm: (message: string) => boolean) {
@@ -131,7 +133,16 @@ function LabControls({ engagementKind }: { engagementKind?: string }) {
           {range.vms.map(vm => <tr key={vm.proxmoxID ?? vm.name}><td>{vm.name}</td><td>{vm.ip || "—"}</td>
             <td>{vm.os || "—"}</td><td>{vm.poweredOn == null ? "Unknown" : vm.poweredOn ? "On" : "Off"}</td></tr>)}
         </tbody></table>{!range.vms.length && <p>No VMs in this range.</p>}</>}
-      <button disabled aria-describedby="lab-sync-note">Sync WireGuard &amp; scope to lab engagement</button>
+      <button disabled={!ready || engagementKind !== "lab"} aria-describedby="lab-sync-note"
+        onClick={() => {
+          if (window.confirm("Import Ludus WireGuard config and VM subnets into the active lab engagement?")) {
+            void run(async () => {
+              const res = await api<{ cidrs?: string[]; vpn_file?: string }>("/lab/sync", {});
+              const count = res.cidrs?.length ?? 0;
+              setNotice(`Synced WireGuard (${res.vpn_file ?? "ludus-wg0.conf"}) and ${count} subnet(s) to lab engagement.`);
+            });
+          }
+        }}>Sync WireGuard &amp; scope to lab engagement</button>
       <p id="lab-sync-note">{syncNote(engagementKind)}</p>
     </fieldset>
     <fieldset disabled={!ready || !range} className="lab-panel">

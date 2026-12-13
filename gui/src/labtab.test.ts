@@ -15,7 +15,7 @@ describe("Lab operator controls", () => {
     expect(html).toContain('type="password"');
     expect(html).toContain("Probe certificate");
     expect(html).toContain(syncNote("client"));
-    expect(syncNote("lab")).toContain("unavailable");
+    expect(syncNote("lab")).toContain("WireGuard");
   });
   it("names the confirmed snapshot and distinguishes a destructive revert", () => {
     const confirm = vi.fn(() => false);

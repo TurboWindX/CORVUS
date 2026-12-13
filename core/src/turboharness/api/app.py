@@ -24,7 +24,9 @@ from ..engagements import EngagementError
 from ..exploration import ExplorationError, build_exploration_graph, record_exploration_note
 from ..findings import FindingError
 from ..intel import IntelError
+from ..lab_ludus import LabError, LudusLab
 from ..mission import mission_report
+from .lab_routes import build_lab_router
 from ..murder import bind_crow, unbind_crow
 from ..proposer import Proposer
 from ..mcp_server import build_mcp
@@ -2756,6 +2758,50 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             operator=who,
         )
         return {"acknowledged": len(open_issues)}
+
+    async def _sync_lab(wg_config: str, cidrs: list[str]) -> dict:
+        if harness.config.kind.value != "lab":
+            raise LabError("Sync requires an active lab engagement.", 409)
+        name = harness.config.engagement
+        try:
+            info = harness.manager.upload_vpn_file(name, "ludus-wg0.conf", wg_config.encode("utf-8"))
+            detail = harness.manager.read_detail(name)
+            cfg_dict = dict(detail["config"])
+            in_scope = dict(cfg_dict.get("in_scope") or {})
+            merged_cidrs = list(in_scope.get("cidrs") or [])
+            for cidr in cidrs:
+                if cidr not in merged_cidrs:
+                    merged_cidrs.append(cidr)
+            in_scope["cidrs"] = merged_cidrs
+            cfg_dict["in_scope"] = in_scope
+            egress = dict(cfg_dict.get("egress") or {})
+            chain = [
+                h for h in (egress.get("chain") or [])
+                if not (isinstance(h, dict) and h.get("name") == "ludus")
+            ]
+            chain.append({"name": "ludus", "type": "wireguard", "config": info["path"], "adapter": "wg0"})
+            egress["chain"] = chain
+            egress["adapter"] = "wg0"
+            cfg_dict["egress"] = egress
+            cfg, eng_dir = harness.manager.save_config(cfg_dict, create=False, activate=True)
+            harness.rebind(eng_dir)
+            harness.evidence.append(
+                "engagement_synced_from_lab",
+                {"engagement": cfg.engagement, "cidrs": merged_cidrs, "vpn_file": info["path"]},
+                operator="operator",
+            )
+        except EngagementError as exc:
+            raise LabError(str(exc), 400) from None
+        await _kick_gate()
+        return {"ok": True, "engagement": name, "cidrs": merged_cidrs, "vpn_file": info["path"]}
+
+    lab_service = LudusLab(
+        harness.settings.data_dir,
+        engagement_kind=lambda: harness.config.kind.value,
+        on_sync=_sync_lab,
+    )
+    app.state.lab = lab_service
+    app.include_router(build_lab_router(lambda: app.state.lab, operator))
 
     # MCP endpoint for the brain, served at /mcp on the same port.
     app.router.routes.extend(mcp_app.routes)

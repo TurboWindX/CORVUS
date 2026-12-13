@@ -4,13 +4,14 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import ssl
 import tempfile
 from pathlib import Path
-from typing import Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 from cryptography import x509
@@ -84,9 +85,11 @@ def _tls(pin: str) -> ssl.SSLContext:
 
 class LudusLab:
     def __init__(self, state_dir: Path, *, engagement_kind: Callable[[], str],
-                 transport: httpx.MockTransport | None = None):
+                 transport: httpx.MockTransport | None = None,
+                 on_sync: Callable[[str, list[str]], Awaitable[dict[str, Any]]] | None = None):
         self.path = Path(state_dir) / "lab.json"
         self.engagement_kind = engagement_kind
+        self.on_sync = on_sync
         if transport is not None and not isinstance(transport, httpx.MockTransport):
             raise ValueError("An injected transport must be an in-process HTTP mock.")
         self.transport = transport
@@ -223,7 +226,32 @@ class LudusLab:
         await self._request("PUT", "/testing/start" if enabled else "/testing/stop")
         return {"ok": True}
 
-    async def sync_to_lab_engagement(self) -> None:
+    async def get_wireguard(self) -> str:
+        data = await self._request("GET", "/user/wireguard")
+        nested = data.get("result") if isinstance(data.get("result"), dict) else data
+        wg = nested.get("wireGuardConfig") if isinstance(nested, dict) else None
+        if not isinstance(wg, str) or "[Interface]" not in wg or "[Peer]" not in wg:
+            raise LabError("Invalid Ludus WireGuard configuration response.")
+        return wg
+
+    async def sync_to_lab_engagement(self) -> dict:
         if self.engagement_kind() != "lab":
             raise LabError("Sync requires an active lab engagement.", 409)
-        raise LabError("WireGuard and scope import is unavailable.", 501)
+        if self.on_sync is None:
+            raise LabError("WireGuard and scope import is unavailable.", 501)
+        rng = await self.get_range()
+        wg = await self.get_wireguard()
+        cidrs: list[str] = []
+        for vm in rng.get("vms") or []:
+            raw_ip = str(vm.get("ip") or "").strip().split("/")[0]
+            if not raw_ip:
+                continue
+            try:
+                addr = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                continue
+            if addr.version == 4 and not (addr.is_loopback or addr.is_link_local or addr.is_multicast):
+                net = str(ipaddress.ip_network(f"{addr}/24", strict=False))
+                if net not in cidrs:
+                    cidrs.append(net)
+        return await self.on_sync(wg, cidrs)

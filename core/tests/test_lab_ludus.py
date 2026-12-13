@@ -156,3 +156,67 @@ def test_failed_or_partial_requests_do_not_leak_secrets(tmp_path, code, body):
     with pytest.raises(LabError) as exc:
         asyncio.run(lab.create_snapshot("clean"))
     assert KEY not in str(exc.value) and len(calls) == 1
+
+
+def test_mounted_lab_router_syncs_lab_engagement_and_has_zero_mcp_surface(settings, runner, tmp_path):
+    from turboharness.api.app import create_app
+    from turboharness.mcp_server import build_mcp
+
+    engagements_dir = tmp_path / "engagements"
+    eng_dir = engagements_dir / "lab-test"
+    eng_dir.mkdir(parents=True)
+    (eng_dir / "scope.yaml").write_text(
+        "engagement: lab-test\n"
+        "kind: lab\n"
+        "authorization:\n"
+        "  purpose: Lab test\n"
+        "  authorized_by: operator\n"
+        "  reference: own-lab\n"
+        "in_scope:\n"
+        "  cidrs: ['10.2.10.0/24']\n",
+        encoding="utf-8",
+    )
+    settings.engagements_dir = engagements_dir
+    settings.engagement_dir = eng_dir
+    app = create_app(settings, runner=runner)
+
+    wg_text = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 198.51.100.2/32\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 192.0.2.5:51820\nAllowedIPs = 10.2.20.0/24\n"
+
+    def upstream(req):
+        path = req.url.path.removeprefix("/api/v2")
+        if path == "/range":
+            return httpx.Response(200, json={"testingEnabled": False, "VMs": [
+                {"name": "dc01", "ip": "10.2.20.10", "osVersion": "Windows", "poweredOn": True, "proxmoxID": 101},
+                {"name": "srv01", "ip": "10.2.20.11", "osVersion": "Windows", "poweredOn": True, "proxmoxID": 102},
+            ]})
+        if path == "/user/wireguard":
+            return httpx.Response(200, json={"result": {"wireGuardConfig": wg_text}})
+        return httpx.Response(404)
+
+    app.state.lab.transport = httpx.MockTransport(upstream)
+
+    # Zero MCP surface for lab/ludus controls
+    mcp_names = {t.name for t in asyncio.run(build_mcp(app.state.harness).list_tools())}
+    assert not any("lab" in name or "ludus" in name for name in mcp_names)
+
+    from test_api import sign_in
+
+    with TestClient(app, base_url="http://localhost:8787") as client:
+        client.harness = app.state.harness
+        assert client.get("/api/lab/config").status_code == 401
+        sign_in(client)
+        headers = {"X-Operator-Token": client.token}
+        assert client.post(
+            "/api/lab/config",
+            headers=headers,
+            json={"base_url": "https://ludus.example:8080", "api_key": KEY, "cert_sha256": "", "user_id": ""},
+        ).status_code == 200
+        synced = client.post("/api/lab/sync", headers=headers)
+        assert synced.status_code == 200, synced.text
+        body = synced.json()
+        assert body["ok"] is True
+        assert "10.2.20.0/24" in body["cidrs"]
+        assert body["vpn_file"] == "vpn/ludus-wg0.conf"
+        assert (eng_dir / "vpn" / "ludus-wg0.conf").read_text(encoding="utf-8") == wg_text
+        assert "10.2.20.0/24" in app.state.harness.config.in_scope.cidrs
+        assert any(h.name == "ludus" and h.type == "wireguard" for h in app.state.harness.config.egress.chain)
