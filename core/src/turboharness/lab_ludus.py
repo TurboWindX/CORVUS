@@ -10,10 +10,13 @@ import os
 import re
 import ssl
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 import httpx
+import yaml
 from cryptography import x509
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -36,6 +39,19 @@ def _base(raw: str) -> httpx.URL:
     except (ValueError, httpx.InvalidURL):
         pass
     raise LabError("Enter an HTTPS Ludus server URL without credentials or query parameters.", 422)
+
+
+def _said(response: httpx.Response, key: str) -> str:
+    """The reason Ludus gave for refusing, for the operator: its own short text, as data. Shown
+    only when it is plain printable text that does not hold the API key."""
+    try:
+        reason = response.json().get("error")
+    except (ValueError, AttributeError):
+        return ""
+    if not isinstance(reason, str) or not reason.strip() or key in reason:
+        return ""
+    reason = " ".join(reason.split())[:300]
+    return f' ("{reason}")' if reason.isprintable() and '"' not in reason else ""
 
 
 def _inspection_context() -> ssl.SSLContext:
@@ -83,13 +99,160 @@ def _tls(pin: str) -> ssl.SSLContext:
     return ctx
 
 
+# A Ludus range ID as CORVUS takes it. It becomes part of an engagement's name (`lab-<id>`) and a
+# query parameter, so it is held to what an engagement name allows.
+RANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,58}")
+
+
+def lab_engagement_name(range_id: str) -> str:
+    """The lab engagement that belongs to a Ludus range: one for each range, so that switching
+    labs is switching engagements and every lab keeps its own evidence, graph and scope."""
+    if not isinstance(range_id, str) or not RANGE_ID.fullmatch(range_id):
+        raise LabError("Invalid Ludus range ID.", 422)
+    return "lab-" + range_id.lower()
+
+
+def lab_networks(rng: dict) -> dict:
+    """What a range puts in scope: the /24 of every VM address, the router's own address
+    excluded (it belongs to Ludus, not to the lab).
+
+    Ludus gives a range the network 10.<range number>.0.0/16. Only addresses inside it count:
+    scope is not taken from whatever address a VM reports. An address outside it is returned
+    under `skipped`, so the operator sees what was left out and can add it by hand."""
+    number = rng.get("number")
+    home = (ipaddress.ip_network(f"10.{number}.0.0/16")
+            if type(number) is int and 0 < number < 256 else None)
+    cidrs: list[str] = []
+    excluded: list[str] = []
+    skipped: list[str] = []
+    for vm in rng.get("vms") or []:
+        raw = str(vm.get("ip") or "").strip().split("/")[0]
+        if not raw:
+            continue
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            skipped.append(raw[:64])
+            continue
+        inside = addr.version == 4 and (addr in home if home is not None else addr.is_private
+                                        and not (addr.is_loopback or addr.is_link_local))
+        if not inside:
+            skipped.append(str(addr))
+            continue
+        net = str(ipaddress.ip_network(f"{addr}/24", strict=False))
+        if net not in cidrs:
+            cidrs.append(net)
+        if vm.get("router") is True and f"{addr}/32" not in excluded:
+            excluded.append(f"{addr}/32")
+    return {"cidrs": cidrs, "excluded": excluded, "skipped": skipped}
+
+
+# A blueprint ID as Ludus writes it: a name, or `<source>/<name>`. It goes into a URL path, so the
+# slash is escaped there and nothing else is let through.
+BLUEPRINT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?")
+MAX_CONFIG = 256 * 1024   # a range config; GOAD's is 17 KiB
+MAX_LOG = 64 * 1024       # one read of the deploy log
+DEPLOY_STATES = ("DEPLOYING", "DESTROYING")
+
+
+VM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+ANSIBLE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}(\.[A-Za-z0-9_][A-Za-z0-9_-]{0,63}){0,2}")
+ANSIBLE_VERSION = re.compile(r"v?[0-9][A-Za-z0-9.+-]{0,31}")
+HOSTNAME = re.compile(r"(?=.{1,253}$)([A-Za-z0-9*]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}")
+TAG = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+MAX_TEXT = 256 * 1024
+
+
+def _vmids(vmids) -> list[int] | None:
+    """The Proxmox IDs of the VMs an action is for; None is every VM of the range."""
+    if vmids is None:
+        return None
+    if (not isinstance(vmids, list) or not 0 < len(vmids) <= 128
+            or any(type(v) is not int or not 0 < v < 10**9 for v in vmids)):
+        raise LabError("VM IDs are a list of the VMs' Proxmox numbers.", 422)
+    return list(dict.fromkeys(vmids))
+
+
+def _words(values, pattern: re.Pattern, what: str, *, limit: int = 64) -> list[str]:
+    if not isinstance(values, list) or len(values) > limit or any(
+            not isinstance(v, str) or not pattern.fullmatch(v) for v in values):
+        raise LabError(f"Invalid {what}.", 422)
+    return list(dict.fromkeys(values))
+
+
+def _partial(data, done_key: str) -> dict:
+    """The answer to an action Ludus does VM by VM (or item by item): what was done, and what
+    it said of each one that was not. Its reasons are its own text, shown as data."""
+    if not isinstance(data, dict):
+        raise LabError("Ludus returned an incomplete or invalid result.")
+    done = data.get(done_key) if isinstance(data.get(done_key), list) else []
+    errors = []
+    for row in data.get("errors") or []:
+        if isinstance(row, dict):
+            who = row.get("vmname") or row.get("item") or row.get("role") or row.get("vmid") or "?"
+            why = row.get("error") or row.get("reason") or ""
+            errors.append({"what": str(who)[:120], "why": " ".join(str(why).split())[:300]})
+    return {"ok": not errors, "done": len(done), "errors": errors}
+
+
+def check_config(text: str, templates: list[dict] | None = None) -> dict:
+    """What a range config asks of the Ludus host, read without running it: how many VMs, how
+    much memory and how many CPUs, and which templates (with whether each is built, when the
+    server's list is given). CORVUS does not judge the config beyond its being one: Ludus
+    validates it against its own schema when it is set."""
+    if not isinstance(text, str) or not text.strip():
+        raise LabError("The range config is empty.", 422)
+    if len(text.encode("utf-8", errors="replace")) > MAX_CONFIG:
+        raise LabError(f"The range config is over {MAX_CONFIG // 1024} KiB.", 422)
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise LabError("The range config is not valid YAML.", 422) from None
+    vms = data.get("ludus") if isinstance(data, dict) else None
+    if not isinstance(vms, list) or not vms or any(not isinstance(vm, dict) for vm in vms):
+        raise LabError("The range config needs a `ludus` list with one entry for each VM.", 422)
+    built = {t["name"]: t["built"] for t in templates or []}
+    names: list[str] = []
+    for vm in vms:
+        name = vm.get("template")
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+
+    def total(key: str) -> int:
+        return sum(vm[key] for vm in vms if type(vm.get(key)) is int and 0 < vm[key] < 4096)
+    return {"vms": len(vms), "ram_gb": total("ram_gb"), "cpus": total("cpus"),
+            "templates": [{"name": name[:120], "built": built.get(name) if templates is not None else None,
+                           "known": name in built if templates is not None else None} for name in names]}
+
+
+def _range_row(data: dict) -> dict:
+    """What CORVUS shows of a range. The name is the operator's own text on their own server;
+    it is shown and never used as a name of anything here."""
+    def text(key: str, limit: int) -> str:
+        value = data.get(key)
+        return value[:limit] if isinstance(value, str) else ""
+    range_id = data.get("rangeID")
+    return {"range_id": range_id if isinstance(range_id, str) and RANGE_ID.fullmatch(range_id) else "",
+            "name": text("name", 120), "state": text("rangeState", 32),
+            "number": data.get("rangeNumber") if type(data.get("rangeNumber")) is int else None}
+
+
 class LudusLab:
     def __init__(self, state_dir: Path, *, engagement_kind: Callable[[], str],
                  transport: httpx.MockTransport | None = None,
-                 on_sync: Callable[[str, list[str]], Awaitable[dict[str, Any]]] | None = None):
+                 on_sync: Callable[[str, list[str]], Awaitable[dict[str, Any]]] | None = None,
+                 on_switch: Callable[..., Awaitable[dict[str, Any]]] | None = None):
         self.path = Path(state_dir) / "lab.json"
         self.engagement_kind = engagement_kind
         self.on_sync = on_sync
+        self.on_switch = on_switch
+        # Deploys this process started and is following, by range. Kept in memory: after a
+        # restart of the core a deploy goes on in Ludus, and the snapshot that was to follow it
+        # is not taken (the Lab tab then shows no follow-up for it).
+        self.deploys: dict[str, dict] = {}
+        self._turn: tuple[Any, asyncio.Lock] | None = None
+        self._followers: dict[str, asyncio.Task] = {}
+        self.poll_s = 15.0
         if transport is not None and not isinstance(transport, httpx.MockTransport):
             raise ValueError("An injected transport must be an in-process HTTP mock.")
         self.transport = transport
@@ -107,8 +270,12 @@ class LudusLab:
 
     def config(self) -> dict:
         data = self._read()
-        return {**{k: data.get(k, "") for k in ("base_url", "user_id", "cert_sha256")},
+        return {**{k: data.get(k, "") for k in ("base_url", "user_id", "cert_sha256", "range_id")},
                 "has_api_key": bool(data.get("api_key_sealed"))}
+
+    def _write(self, data: dict) -> None:
+        atomic_write_text(self.path, json.dumps({k: data.get(k, "") for k in (
+            "base_url", "user_id", "cert_sha256", "api_key_sealed", "range_id")}))
 
     def _cipher(self, *, create: bool = False) -> Fernet:
         path = self.path.with_name("lab.seal")
@@ -157,13 +324,32 @@ class LudusLab:
                 if api_key and not re.fullmatch(r"[!-~]{1,4096}", api_key):
                     raise LabError("Invalid Ludus API key.", 422)
                 sealed = self._cipher(create=True).encrypt(api_key.encode()).decode() if api_key else ""
-            atomic_write_text(self.path, json.dumps(dict(base_url=base, user_id=user_id,
-                                                        cert_sha256=pin, api_key_sealed=sealed)))
+            # The selected range is the server's: another server, another selection.
+            kept = data.get("range_id", "") if data.get("base_url") == base else ""
+            self._write(dict(base_url=base, user_id=user_id, cert_sha256=pin, api_key_sealed=sealed,
+                             range_id=kept))
         except (OSError, ValueError, InvalidToken):
             raise LabError("Could not save lab configuration.", 500) from None
         return self.config()
 
-    async def _request(self, method: str, path: str, body: dict | None = None, *, params=None) -> dict:
+    async def _request(self, method: str, path: str, body: dict | None = None, *, params=None,
+                       range_id: str | None = None, ranged: bool = True, upload: dict | None = None) -> dict:
+        data = await self._call(method, path, body, params=params, range_id=range_id, ranged=ranged, upload=upload)
+        if not isinstance(data, dict) or data.get("errors"):
+            raise LabError("Ludus returned an incomplete or invalid result.")
+        return data
+
+    def _one_at_a_time(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._turn is None or self._turn[0] is not loop:
+            self._turn = (loop, asyncio.Lock())  # a lock belongs to the loop it is used in
+        return self._turn[1]
+
+    async def _call(self, method: str, path: str, body: dict | None = None, *, params=None,
+                    range_id: str | None = None, ranged: bool = True, upload: dict | None = None):
+        """One request to Ludus, as JSON (an object or a list). A request about a range names
+        the range: the one given, else the selected one, else none (Ludus then uses the user's
+        default range). `ranged=False` is for what belongs to the user and not to a range."""
         cfg = self._read()
         if not cfg.get("api_key_sealed"):
             raise LabError("Configure the Ludus connection first.", 409)
@@ -175,32 +361,123 @@ class LudusLab:
         query = dict(params or {})
         if cfg["user_id"]:
             query["userID"] = cfg["user_id"]
+        target = (range_id if range_id is not None else cfg.get("range_id", "")) if ranged else ""
+        if target:
+            if not RANGE_ID.fullmatch(target):
+                raise LabError("Invalid Ludus range ID.", 422)
+            query["rangeID"] = target
         try:
-            async with httpx.AsyncClient(verify=_tls(cfg["cert_sha256"]), transport=self.transport,
-                                         trust_env=False, follow_redirects=False, timeout=12) as client:
-                response = await client.request(method, url, headers={"X-API-KEY": key},
-                                                params=query, json=body)
+            # One request to Ludus at a time. Ludus 2.3.11 answers two reads of a range that
+            # arrive together with some of its VMs listed twice; the Lab tab asks for several
+            # things at once, and this is where they are put in a line.
+            async with self._one_at_a_time(), httpx.AsyncClient(
+                    verify=_tls(cfg["cert_sha256"]), transport=self.transport,
+                    trust_env=False, follow_redirects=False, timeout=12) as client:
+                sent = ({"files": {"file": ("config.yml", upload["file"], "application/x-yaml")},
+                         "data": {"force": "true" if upload.get("force") else "false"}}
+                        if upload is not None else {"json": body})
+                response = await client.request(method, url, headers={"X-API-KEY": key}, params=query, **sent)
             if not response.is_success:
-                raise LabError(f"Ludus returned HTTP {response.status_code}.")
+                raise LabError(f"Ludus returned HTTP {response.status_code}{_said(response, key)}.")
             data = response.json() if response.content else {}
             escaped_key = json.dumps(key, ensure_ascii=False)[1:-1]
-            if not isinstance(data, dict) or escaped_key in json.dumps(data, ensure_ascii=False) or data.get("errors"):
+            if escaped_key in json.dumps(data, ensure_ascii=False):
                 raise LabError("Ludus returned an incomplete or invalid result.")
             return data
         except (httpx.HTTPError, OSError, ValueError):
             raise LabError("Cannot read Ludus response. Check connectivity and certificate trust.") from None
 
-    async def get_range(self) -> dict:
-        data = await self._request("GET", "/range", params={"details": "true"})
-        if not isinstance(data.get("VMs"), list) or type(data.get("testingEnabled")) is not bool:
+    async def get_range(self, range_id: str | None = None) -> dict:
+        data = await self._request("GET", "/range", params={"details": "true"}, range_id=range_id)
+        # A range that was never deployed has no VM list at all: that is an empty range.
+        rows = [] if data.get("VMs") is None else data["VMs"]
+        if not isinstance(rows, list) or type(data.get("testingEnabled")) is not bool:
             raise LabError("Invalid Ludus range response.")
-        vms = []
-        for vm in data["VMs"]:
+        vms, seen = [], set()
+        for vm in rows:
             if not isinstance(vm, dict) or not isinstance(vm.get("name"), str):
                 raise LabError("Invalid Ludus VM record.")
-            vms.append({**{k: vm.get(k) for k in ("name", "ip", "poweredOn", "proxmoxID")},
-                        "os": vm.get("osVersion")})
-        return {"vms": vms, "testing": data["testingEnabled"]}
+            # The same VM listed again (see _call) is one VM.
+            identity = vm["proxmoxID"] if type(vm.get("proxmoxID")) is int else vm["name"]
+            if identity in seen:
+                continue
+            seen.add(identity)
+            # A VM that is off has no address and no OS to report: Ludus then sends the text
+            # "null" and "N/A" (seen on 2.3.11). Here that is no value.
+            vms.append({**{k: vm.get(k) for k in ("name", "poweredOn", "proxmoxID")},
+                        "ip": None if vm.get("ip") in ("null", "N/A", "") else vm.get("ip"),
+                        "os": None if vm.get("osVersion") in ("null", "N/A", "") else vm.get("osVersion"),
+                        "router": vm.get("isRouter") is True})
+        def allowed(key: str) -> list[str]:
+            return [v[:253] for v in data.get(key) or [] if isinstance(v, str)][:500] if isinstance(
+                data.get(key), list) else []
+        return {**_range_row(data), "vms": vms, "testing": data["testingEnabled"],
+                "allowed_ips": allowed("allowedIPs"), "allowed_domains": allowed("allowedDomains")}
+
+    async def list_ranges(self) -> dict:
+        """Every range this user can reach, and which one is selected ("" is the user's default
+        range, as Ludus has it). A row whose ID CORVUS cannot use is left out and counted."""
+        data = await self._call("GET", "/range/all", ranged=False)
+        if data is None or data == {}:
+            data = []
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            raise LabError("Invalid Ludus range list.")
+        rows, unusable = [], 0
+        for row in data:
+            if isinstance(row.get("rangeID"), str) and RANGE_ID.fullmatch(row["rangeID"]):
+                rows.append({**_range_row(row), "vm_count": row.get("numberOfVMs") if type(
+                    row.get("numberOfVMs")) is int else None, "testing": row.get("testingEnabled") is True,
+                    "engagement": lab_engagement_name(row["rangeID"])})
+            else:
+                unusable += 1
+        return {"ranges": rows, "selected": self._read().get("range_id", ""), "unusable": unusable}
+
+    async def _known_range(self, range_id: str) -> dict:
+        lab_engagement_name(range_id)  # the ID is one CORVUS can use, before it is sent anywhere
+        for row in (await self.list_ranges())["ranges"]:
+            if row["range_id"] == range_id:
+                return row
+        raise LabError("This Ludus user has no such range.", 404)
+
+    async def select_range(self, range_id: str) -> dict:
+        """Make a range the one the Lab tab's range, snapshot, testing and power controls act on.
+        "" goes back to the user's default range."""
+        if range_id:
+            await self._known_range(range_id)
+        data = self._read()
+        if not data:
+            raise LabError("Configure the Ludus connection first.", 409)
+        try:
+            self._write({**data, "range_id": range_id})
+        except OSError:
+            raise LabError("Could not save lab configuration.", 500) from None
+        return self.config()
+
+    async def set_power(self, on: bool, range_id: str | None = None, machines: list[str] | None = None) -> dict:
+        """Start or stop the VMs named, or every VM of a range. Stopping loses nothing on disk."""
+        names = ["all"] if machines is None else _words(machines, VM_NAME, "VM name")
+        if not names:
+            raise LabError("Name at least one VM.", 422)
+        await self._request("PUT", "/range/poweron" if on else "/range/poweroff", {"machines": names},
+                            range_id=range_id)
+        return {"ok": True}
+
+    async def switch_to(self, range_id: str, *, power_on: bool = False, operator: str = "operator") -> dict:
+        """Make a range the lab in use: its own lab engagement, with the range's networks in
+        scope and its WireGuard profile as the way out, made active. The selection is saved
+        last, so a switch that failed part-way leaves the Lab tab on the range it was on."""
+        if self.on_switch is None:
+            raise LabError("Switching labs is unavailable.", 501)
+        await self._known_range(range_id)
+        if power_on:
+            await self.set_power(True, range_id)
+        rng = await self.get_range(range_id)
+        if rng["range_id"] not in ("", range_id):
+            raise LabError("Ludus answered for another range.")
+        nets = lab_networks(rng)
+        result = await self.on_switch(range_id, await self.get_wireguard(), nets["cidrs"], nets["excluded"], operator)
+        await self.select_range(range_id)
+        return {**result, "range_id": range_id, "skipped": nets["skipped"], "powered_on": power_on}
 
     async def list_snapshots(self) -> dict:
         data = await self._request("GET", "/snapshots/list")
@@ -213,26 +490,67 @@ class LudusLab:
         if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("name"), str)
                                              for r in rows):
             raise LabError("Invalid Ludus snapshot list.")
-        return {"snapshots": [{k: r.get(k) for k in ("name", "vmid", "vmname")} for r in rows]}
+        # Proxmox lists the running state of every VM as a snapshot named "current". It is not
+        # one that can be made or gone back to, so it is not offered.
+        return {"snapshots": [{**{k: r.get(k) for k in ("name", "vmid", "vmname")},
+                               "description": r["description"][:300] if isinstance(r.get("description"), str) else "",
+                               "time": r["snaptime"] if type(r.get("snaptime")) is int else None,
+                               "ram": r.get("includesRAM") is True}
+                              for r in rows if r["name"] != "current"]}
 
-    async def _snapshot(self, action: str, name: str) -> dict:
-        if not name.strip() or len(name) > 128 or not name.isprintable():
+    async def _snapshot(self, action: str, name: str, vmids=None, *, range_id: str | None = None, **more) -> dict:
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 or not name.isprintable():
             raise LabError("Enter a snapshot name of up to 128 printable characters.", 422)
-        await self._request("POST", "/snapshots/" + action, {"name": name})
-        return {"ok": True}
+        ids = _vmids(vmids)
+        body = {"name": name, **({"vmids": ids} if ids is not None else {}), **more}
+        result = _partial(await self._call("POST", "/snapshots/" + action, body, range_id=range_id), "success")
+        if result["errors"] and not result["done"]:
+            # Nothing was done at all: that is a failure, not a result to read.
+            raise LabError("Ludus did not do it: " + "; ".join(
+                f'{e["what"]}: {e["why"]}' for e in result["errors"][:5]) + ".")
+        return result
 
-    async def create_snapshot(self, name: str) -> dict:
-        return await self._snapshot("create", name)
+    async def create_snapshot(self, name: str, vmids=None, *, description: str = "", include_ram: bool | None = None,
+                              range_id: str | None = None) -> dict:
+        """Snapshot the VMs given, or every VM of the range. With `include_ram` False the VMs'
+        memory is left out: quicker and smaller, and a revert then starts them from cold."""
+        if not isinstance(description, str) or len(description) > 300 or not description.isprintable():
+            raise LabError("A snapshot description is up to 300 printable characters.", 422)
+        more = {**({"description": description} if description else {}),
+                **({"includeRAM": include_ram} if include_ram is not None else {})}
+        return await self._snapshot("create", name, vmids, range_id=range_id, **more)
 
-    async def revert_snapshot(self, name: str) -> dict:
-        return await self._snapshot("rollback", name)
+    async def revert_snapshot(self, name: str, vmids=None) -> dict:
+        return await self._snapshot("rollback", name, vmids)
+
+    async def remove_snapshot(self, name: str, vmids=None) -> dict:
+        """Delete a snapshot from the VMs given, or from every VM that has it. The VMs stay as they are."""
+        return await self._snapshot("remove", name, vmids)
 
     async def set_testing(self, enabled: bool) -> dict:
         await self._request("PUT", "/testing/start" if enabled else "/testing/stop")
         return {"ok": True}
 
+    async def testing_access(self, allow: bool, *, domains: list[str] | None = None, ips: list[str] | None = None) -> dict:
+        """While testing mode cuts the range off, let these names and addresses through, or stop
+        letting them through."""
+        names = _words(domains or [], HOSTNAME, "domain name")
+        addresses = []
+        for raw in ips or []:
+            try:
+                addresses.append(str(ipaddress.ip_address(raw)) if isinstance(raw, str) else None)
+            except ValueError:
+                addresses.append(None)
+        if None in addresses or len(addresses) > 64:
+            raise LabError("Invalid IP address.", 422)
+        if not names and not addresses:
+            raise LabError("Give at least one domain name or IP address.", 422)
+        body = {"domains": names, "ips": list(dict.fromkeys(addresses))}
+        return _partial(await self._call("POST", "/testing/allow" if allow else "/testing/deny", body),
+                        "allowed" if allow else "denied")
+
     async def get_wireguard(self) -> str:
-        data = await self._request("GET", "/user/wireguard")
+        data = await self._request("GET", "/user/wireguard", ranged=False)
         nested = data.get("result") if isinstance(data.get("result"), dict) else data
         wg = nested.get("wireGuardConfig") if isinstance(nested, dict) else None
         if not isinstance(wg, str) or "[Interface]" not in wg or "[Peer]" not in wg:
@@ -260,3 +578,336 @@ class LudusLab:
                 if net not in cidrs:
                     cidrs.append(net)
         return await self.on_sync(wg, cidrs)
+
+
+    # ------------------------------------------------------------------ building a range
+
+    def _selected(self) -> str:
+        """The range a build acts on. Building, deploying and destroying name their range: they
+        are never left to whichever range Ludus takes as the user's default."""
+        range_id = self._read().get("range_id", "")
+        if not range_id:
+            raise LabError("Select a range first (Labs, above): a build always names its range.", 409)
+        return range_id
+
+    async def list_templates(self) -> list[dict]:
+        data = await self._call("GET", "/templates", ranged=False)
+        if not isinstance(data, list) or any(not isinstance(t, dict) or not isinstance(t.get("name"), str) for t in data):
+            raise LabError("Invalid Ludus template list.")
+        return [{"name": t["name"][:120], "built": t.get("built") is True,
+                 "status": t["status"][:32] if isinstance(t.get("status"), str) else ""} for t in data]
+
+    async def list_blueprints(self) -> list[dict]:
+        data = await self._call("GET", "/blueprints", ranged=False)
+        if data is None:
+            data = []
+        if not isinstance(data, list) or any(not isinstance(b, dict) for b in data):
+            raise LabError("Invalid Ludus blueprint list.")
+        return [{"id": b["blueprintID"], "name": b["name"][:120] if isinstance(b.get("name"), str) else "",
+                 "description": b["description"][:300] if isinstance(b.get("description"), str) else ""}
+                for b in data if isinstance(b.get("blueprintID"), str) and BLUEPRINT_ID.fullmatch(b["blueprintID"])]
+
+    async def _config_of(self, path: str, **kwargs) -> str:
+        text = (await self._request("GET", path, **kwargs)).get("result")
+        if not isinstance(text, str) or len(text.encode("utf-8", errors="replace")) > MAX_CONFIG:
+            raise LabError("Invalid Ludus range config.")
+        return text
+
+    async def get_build(self) -> dict:
+        """What the Build panel shows for the selected range: its config as Ludus holds it, what
+        that config asks for, the server's templates and blueprints, and the deploy in progress."""
+        range_id = self._selected()
+        templates = await self.list_templates()
+        config = await self._config_of("/range/config", range_id=range_id)
+        try:
+            asks = check_config(config, templates)
+        except LabError:
+            asks = None  # shown as it is; the operator edits it
+        tags = (await self._request("GET", "/range/tags", range_id=range_id)).get("tags")
+        return {"range_id": range_id, "config": config, "check": asks, "templates": templates,
+                "blueprints": await self.list_blueprints(), "deploy": self.deploys.get(range_id),
+                "tags": sorted(t for t in tags if isinstance(t, str) and TAG.fullmatch(t)) if isinstance(tags, list) else []}
+
+    async def get_source(self, source: str) -> dict:
+        """A config to start from: Ludus's own example, or a blueprint on the server (with the
+        roles it needs and whether each is installed). Nothing is set by reading one."""
+        templates = await self.list_templates()
+        roles: list[dict] = []
+        if source == "example":
+            config = await self._config_of("/range/config/example", ranged=False)
+        elif isinstance(source, str) and BLUEPRINT_ID.fullmatch(source):
+            path = "/blueprints/" + quote(source, safe="")
+            config = await self._config_of(path + "/config", ranged=False)
+            info = await self._request("GET", path, ranged=False)
+            roles = [{"name": r["name"][:120], "installed": r.get("installed") is True}
+                     for r in info.get("roleStatus") or [] if isinstance(r, dict) and isinstance(r.get("name"), str)]
+        else:
+            raise LabError("Unknown config source.", 422)
+        return {"source": source, "config": config, "check": check_config(config, templates), "roles": roles}
+
+    async def check(self, config: str) -> dict:
+        return check_config(config, await self.list_templates())
+
+    async def set_config(self, config: str, *, force: bool = False) -> dict:
+        """Give the selected range a new config. Nothing is built by this; the next deploy uses
+        it. Refused while a template it names is not built: that deploy could only fail."""
+        range_id = self._selected()
+        asks = check_config(config, await self.list_templates())
+        missing = [t["name"] for t in asks["templates"] if not t["built"]]
+        if missing:
+            raise LabError("Not set: the config uses a template that is not built on this Ludus server: "
+                           + ", ".join(missing) + ".", 409)
+        await self._request("PUT", "/range/config", range_id=range_id,
+                            upload={"file": config.encode("utf-8"), "force": force})
+        return {"ok": True, "range_id": range_id, "check": asks,
+                "sha256": hashlib.sha256(config.encode("utf-8")).hexdigest()}
+
+    async def deploy(self, *, snapshot: str = "", tags: list[str] | None = None, only_roles: list[str] | None = None,
+                     limit: list[str] | None = None) -> dict:
+        """Start a deploy of the selected range from its config, and follow it. With a snapshot
+        name, a snapshot of that name is made once the deploy has ended in SUCCESS. `tags` runs
+        only those steps of the deploy, `only_roles` only those roles, `limit` only those VMs."""
+        range_id = self._selected()
+        options = {"tags": ",".join(_words(tags or [], TAG, "deploy tag")),
+                   "only_roles": _words(only_roles or [], ANSIBLE_NAME, "role name"),
+                   "limit": ",".join(_words(limit or [], VM_NAME, "VM name"))}
+        if snapshot and (len(snapshot) > 40 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", snapshot)):
+            raise LabError("A snapshot name is a letter followed by letters, digits, '-' or '_' (40 at most).", 422)
+        follower = self._followers.get(range_id)
+        if follower is not None and not follower.done():
+            raise LabError(f"A deploy of {range_id} started here is still being followed.", 409)
+        await self._request("POST", "/range/deploy", {**options, "force": False, "verbose": False}, range_id=range_id)
+        self.deploys[range_id] = {"range_id": range_id, "started": time.time(), "state": "DEPLOYING",
+                                  "partial": bool(options["tags"] or options["only_roles"] or options["limit"]),
+                                  "ended": None, "snapshot": snapshot, "snapshot_state": "waiting" if snapshot else "",
+                                  "error": ""}
+        self._followers[range_id] = asyncio.ensure_future(self._follow(range_id))
+        return dict(self.deploys[range_id])
+
+    async def _follow(self, range_id: str) -> None:
+        """Wait for a deploy this process started to end, then take the snapshot that was asked
+        for. Ludus is asked every `poll_s` seconds; a read that fails is tried again, and after
+        twenty in a row the follow-up is given up and says so."""
+        record = self.deploys[range_id]
+        seen_running, failures = False, 0
+        try:
+            while True:
+                await asyncio.sleep(self.poll_s)
+                try:
+                    state = (await self.get_range(range_id))["state"]
+                    failures = 0
+                except LabError as exc:
+                    failures += 1
+                    if failures >= 20:
+                        record.update(state="UNKNOWN", ended=time.time(), error=f"Lost sight of the deploy: {exc}",
+                                      snapshot_state="not taken" if record["snapshot"] else "")
+                        return
+                    continue
+                running = state in DEPLOY_STATES
+                seen_running = seen_running or running
+                # Just after the request Ludus may still show the state of the deploy before this
+                # one; that is not this deploy's end. Two minutes is long enough for it to turn.
+                if running or (not seen_running and time.time() - record["started"] < 120):
+                    record["state"] = "DEPLOYING"
+                    continue
+                record.update(state=state, ended=time.time())
+                break
+            if not record["snapshot"]:
+                return
+            if record["state"] != "SUCCESS":
+                record["snapshot_state"] = "not taken"
+                return
+            record["snapshot_state"] = "taking"
+            try:
+                made = await self.create_snapshot(record["snapshot"], range_id=range_id)
+                if made["errors"]:
+                    raise LabError("; ".join(f'{e["what"]}: {e["why"]}' for e in made["errors"][:5]))
+                record["snapshot_state"] = "taken"
+            except LabError as exc:
+                record.update(snapshot_state="failed", error=f"The snapshot was not made: {exc}")
+        except asyncio.CancelledError:
+            record.update(error=record["error"] or "The follow-up was stopped.",
+                          snapshot_state="not taken" if record["snapshot_state"] in ("waiting", "taking") else record["snapshot_state"])
+            raise
+
+    async def deploy_status(self, cursor: int = 0) -> dict:
+        """The state of the selected range, the deploy this process is following, and the deploy
+        log from `cursor` on (the caller passes back the cursor it was given)."""
+        range_id = self._selected()
+        rng = await self.get_range(range_id)
+        log, after = "", cursor
+        try:
+            data = await self._request("GET", "/range/logs", params={"cursor": str(max(0, int(cursor)))},
+                                       range_id=range_id)
+            if isinstance(data.get("result"), str) and type(data.get("cursor")) is int:
+                log, after = data["result"][-MAX_LOG:], data["cursor"]
+        except LabError:
+            pass  # a range that was never deployed has no log yet: Ludus answers that with an error
+        return {"range_id": range_id, "state": rng["state"], "vms": len(rng["vms"]),
+                "deploy": self.deploys.get(range_id), "log": log, "cursor": after}
+
+    async def abort_deploy(self) -> dict:
+        range_id = self._selected()
+        await self._request("POST", "/range/abort", range_id=range_id)
+        return {"ok": True, "range_id": range_id}
+
+    async def destroy_vms(self, confirm: str) -> dict:
+        """Destroy every VM of the selected range. The range and its config stay; what was on
+        the VMs, and their snapshots, is gone. The caller repeats the range ID."""
+        range_id = self._selected()
+        if confirm != range_id:
+            raise LabError("Not destroyed: the range ID given does not match the selected range.", 409)
+        follower = self._followers.get(range_id)
+        if follower is not None and not follower.done():
+            raise LabError(f"Not destroyed: a deploy of {range_id} is still being followed. Abort it first.", 409)
+        await self._request("DELETE", f"/range/{range_id}/vms", range_id=range_id)
+        return {"ok": True, "range_id": range_id}
+
+    async def destroy_vm(self, vmid: int, confirm: str) -> dict:
+        """Destroy one VM of the selected range. The caller repeats the VM's name; a VM of
+        another range is never reached from here."""
+        range_id = self._selected()
+        mine = {vm["proxmoxID"]: vm["name"] for vm in (await self.get_range(range_id))["vms"]}
+        if type(vmid) is not int or vmid not in mine:
+            raise LabError(f"Not destroyed: range {range_id} has no such VM.", 404)
+        if confirm != mine[vmid]:
+            raise LabError("Not destroyed: the name given is not that VM's name.", 409)
+        await self._request("DELETE", f"/vm/{vmid}", range_id=range_id)
+        return {"ok": True, "range_id": range_id, "vm": mine[vmid]}
+
+    async def export(self, kind: str) -> dict:
+        """The range as text for other tools: an /etc/hosts block, or an Ansible inventory (which
+        holds the lab VMs' logins)."""
+        paths = {"hosts": "/range/etchosts", "inventory": "/range/ansibleinventory"}
+        if kind not in paths:
+            raise LabError("Unknown export.", 422)
+        text = (await self._request("GET", paths[kind], range_id=self._selected())).get("result")
+        if not isinstance(text, str):
+            raise LabError("Invalid Ludus export.")
+        return {"kind": kind, "text": text[:MAX_TEXT]}
+
+    async def log_history(self) -> list[dict]:
+        data = await self._call("GET", "/range/logs/history", range_id=self._selected())
+        if data is None:
+            data = []
+        if not isinstance(data, list):
+            raise LabError("Invalid Ludus log history.")
+        return [{"id": row["id"], "status": row["status"][:32] if isinstance(row.get("status"), str) else "",
+                 "start": row["start"][:40] if isinstance(row.get("start"), str) else "",
+                 "end": row["end"][:40] if isinstance(row.get("end"), str) else ""}
+                for row in data if isinstance(row, dict) and isinstance(row.get("id"), str)
+                and re.fullmatch(r"[A-Za-z0-9]{1,40}", row["id"])][:200]
+
+    async def log_entry(self, entry: str) -> dict:
+        if not isinstance(entry, str) or not re.fullmatch(r"[A-Za-z0-9]{1,40}", entry):
+            raise LabError("Unknown log.", 422)
+        data = await self._request("GET", f"/range/logs/history/{entry}", range_id=self._selected())
+        text = data.get("result")
+        return {"id": entry, "log": text[-MAX_TEXT:] if isinstance(text, str) else ""}
+
+    # ------------------------------------------------------------------ blueprints, ranges
+
+    async def save_blueprint(self, blueprint_id: str, name: str, description: str = "") -> dict:
+        """Keep the selected range's config on the server as a blueprint, to apply to a range later."""
+        range_id = self._selected()
+        if not isinstance(blueprint_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", blueprint_id):
+            raise LabError("A blueprint ID is lower-case letters, digits, '-' and '_'.", 422)
+        for text, limit in ((name, 120), (description, 300)):
+            if not isinstance(text, str) or len(text) > limit or not text.isprintable():
+                raise LabError("A blueprint's name and description are short printable text.", 422)
+        if not name.strip():
+            raise LabError("Give the blueprint a name.", 422)
+        await self._request("POST", "/blueprints/from-range", {"blueprintID": blueprint_id, "name": name,
+                                                               "description": description, "rangeID": range_id},
+                            ranged=False)
+        return {"ok": True, "range_id": range_id, "blueprint": blueprint_id}
+
+    async def create_range(self, range_id: str, name: str, description: str = "") -> dict:
+        """Create an empty range for this user. It gets Ludus's example config; set its own
+        before deploying."""
+        lab_engagement_name(range_id)
+        for text, limit in ((name, 120), (description, 300)):
+            if not isinstance(text, str) or len(text) > limit or not text.isprintable():
+                raise LabError("A range's name and description are short printable text.", 422)
+        if not name.strip():
+            raise LabError("Give the range a name.", 422)
+        if any(row["range_id"].lower() == range_id.lower() for row in (await self.list_ranges())["ranges"]):
+            raise LabError(f"A range {range_id} exists already.", 409)
+        await self._request("POST", "/ranges/create", {"name": name, "rangeID": range_id,
+                                                       **({"description": description} if description else {})},
+                            ranged=False)
+        return {"ok": True, "range_id": range_id}
+
+    async def delete_range(self, range_id: str, confirm: str) -> dict:
+        """Delete a range that has no VMs left. One that still has VMs is refused: destroy them
+        first, as its own step."""
+        row = await self._known_range(range_id)
+        if confirm != range_id:
+            raise LabError("Not deleted: the range ID given does not match.", 409)
+        if (await self.get_range(range_id))["vms"] or row["vm_count"]:
+            raise LabError(f"Not deleted: range {range_id} still has VMs. Destroy them first.", 409)
+        follower = self._followers.get(range_id)
+        if follower is not None and not follower.done():
+            raise LabError(f"Not deleted: a deploy of {range_id} is still being followed.", 409)
+        await self._request("DELETE", "/range", range_id=range_id)
+        self.deploys.pop(range_id, None)
+        if self._read().get("range_id") == range_id:
+            await self.select_range("")
+        return {"ok": True, "range_id": range_id}
+
+    # ------------------------------------------------------------------ templates and roles of the server
+
+    async def build_templates(self, names: list[str]) -> dict:
+        """Build templates on the Ludus server, one at a time. A build downloads an installer
+        and can take an hour for each template."""
+        wanted = _words(names, re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}"), "template name", limit=16)
+        known = {t["name"]: t for t in await self.list_templates()}
+        unknown = [n for n in wanted if n not in known]
+        if not wanted or unknown:
+            raise LabError("Not started: no such template on this server"
+                           + (": " + ", ".join(unknown) if unknown else "") + ".", 404 if unknown else 422)
+        await self._request("POST", "/templates", {"templates": wanted, "parallel": 1}, ranged=False)
+        return {"ok": True, "templates": wanted}
+
+    async def templates_status(self, cursor: int = 0) -> dict:
+        """The server's templates, which of them are being built, and the build log from `cursor` on."""
+        building = await self._call("GET", "/templates/status", ranged=False)
+        log, after = "", cursor
+        try:
+            data = await self._request("GET", "/templates/logs", params={"cursor": str(max(0, int(cursor)))}, ranged=False)
+            if isinstance(data.get("result"), str) and type(data.get("cursor")) is int:
+                log, after = data["result"][-MAX_LOG:], data["cursor"]
+        except LabError:
+            pass  # no build has run yet: there is no log
+        return {"templates": await self.list_templates(),
+                "building": [row["template"][:120] for row in building or [] if isinstance(row, dict)
+                             and isinstance(row.get("template"), str)] if isinstance(building, (list, type(None))) else [],
+                "log": log, "cursor": after}
+
+    async def abort_templates(self) -> dict:
+        await self._request("POST", "/templates/abort", ranged=False)
+        return {"ok": True}
+
+    async def list_ansible(self) -> list[dict]:
+        data = await self._call("GET", "/ansible", ranged=False)
+        if data is None:
+            data = []
+        if not isinstance(data, list):
+            raise LabError("Invalid Ludus role list.")
+        return [{"name": row["name"][:200], "version": row["version"][:40] if isinstance(row.get("version"), str) else "",
+                 "type": "collection" if row.get("type") == "collection" else "role", "global": row.get("global") is True}
+                for row in data if isinstance(row, dict) and isinstance(row.get("name"), str)]
+
+    async def change_ansible(self, kind: str, name: str, *, install: bool, version: str = "", force: bool = False) -> dict:
+        """Install a role or collection from Ansible Galaxy on the Ludus server, or remove one.
+        What is installed is run on lab VMs by a deploy that names it: it is code from Galaxy,
+        taken by its name, and CORVUS does not read it."""
+        if kind not in ("role", "collection"):
+            raise LabError("A role or a collection.", 422)
+        if not isinstance(name, str) or not ANSIBLE_NAME.fullmatch(name) or "." not in name:
+            raise LabError("Give the Galaxy name: namespace.name.", 422)
+        if version and (not isinstance(version, str) or not ANSIBLE_VERSION.fullmatch(version)):
+            raise LabError("Invalid version.", 422)
+        body = {kind: name, "version": version, "force": force, "action": "install" if install else "remove", "global": False}
+        await self._request("POST", f"/ansible/{kind}", body, ranged=False)
+        return {"ok": True, "kind": kind, "name": name, "installed": install}

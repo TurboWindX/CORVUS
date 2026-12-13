@@ -4880,4 +4880,12 @@ table.scope td {
 .lab-panel code { overflow-wrap: anywhere; }
 .lab-panel table { width: 100%; margin-bottom: 16px; }
 .lab-actions { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.lab-panel label.lab-check { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.lab-panel label.lab-check input { width: auto; }
+.lab-config { width: 100%; font-family: var(--mono, ui-monospace, monospace); font-size: 12px; white-space: pre; overflow: auto; }
+.lab-log { max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 10px; border: 1px solid var(--line); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .lab-cert { background: var(--panel-soft); padding: 12px; margin-bottom: 12px; }
+.lab-details { margin: 12px 0; }
+.lab-details summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; }
+.lab-sub { min-width: 0; margin: 0 0 12px; padding: 12px; border: 1px solid var(--line); }
+.lab-panel td input[type="checkbox"] { width: auto; }

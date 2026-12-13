@@ -426,16 +426,113 @@ export interface LabConfig {
   base_url: string;
   user_id: string;
   cert_sha256: string;
+  range_id: string;
   has_api_key: boolean;
 }
 
 export interface LabRange {
+  range_id: string;
+  name: string;
+  state: string;
+  number: number | null;
   testing: boolean;
-  vms: { name: string; ip: string | null; os: string | null; poweredOn: boolean | null; proxmoxID: number }[];
+  allowed_ips: string[];
+  allowed_domains: string[];
+  vms: { name: string; ip: string | null; os: string | null; poweredOn: boolean | null; proxmoxID: number; router: boolean }[];
+}
+
+/** The answer to an action Ludus does VM by VM: how many it did, and its own word on the rest. */
+export interface LabPartial {
+  ok: boolean;
+  done: number;
+  errors: { what: string; why: string }[];
+}
+
+export interface LabTemplates {
+  templates: { name: string; built: boolean; status: string }[];
+  building: string[];
+  log: string;
+  cursor: number;
+}
+
+export interface LabAnsibleItem { name: string; version: string; type: "role" | "collection"; global: boolean }
+
+export interface LabLogEntry { id: string; status: string; start: string; end: string }
+
+export interface LabRangeRow {
+  range_id: string;
+  name: string;
+  state: string;
+  number: number | null;
+  vm_count: number | null;
+  testing: boolean;
+  engagement: string;
+}
+
+export interface LabRanges {
+  ranges: LabRangeRow[];
+  selected: string;
+  unusable: number;
+}
+
+export interface LabSwitch {
+  engagement: string;
+  created: boolean;
+  was_active: string;
+  range_id: string;
+  powered_on: boolean;
+  cidrs: string[];
+  excluded: string[];
+  skipped: string[];
+  vpn_file: string;
+}
+
+export interface LabCheck {
+  vms: number;
+  ram_gb: number;
+  cpus: number;
+  templates: { name: string; built: boolean | null; known: boolean | null }[];
+}
+
+export interface LabDeploy {
+  range_id: string;
+  started: number;
+  ended: number | null;
+  state: string;
+  snapshot: string;
+  snapshot_state: string;
+  error: string;
+  partial?: boolean;
+}
+
+export interface LabBuild {
+  range_id: string;
+  config: string;
+  check: LabCheck | null;
+  templates: { name: string; built: boolean; status: string }[];
+  blueprints: { id: string; name: string; description: string }[];
+  deploy: LabDeploy | null;
+  tags: string[];
+}
+
+export interface LabSource {
+  source: string;
+  config: string;
+  check: LabCheck;
+  roles: { name: string; installed: boolean }[];
+}
+
+export interface LabDeployStatus {
+  range_id: string;
+  state: string;
+  vms: number;
+  deploy: LabDeploy | null;
+  log: string;
+  cursor: number;
 }
 
 export interface LabSnapshots {
-  snapshots: { name: string; vmid: number; vmname: string }[];
+  snapshots: { name: string; vmid: number; vmname: string; description: string; time: number | null; ram: boolean }[];
 }
 
 export interface NetworkInfo {

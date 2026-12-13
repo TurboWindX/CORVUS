@@ -24,7 +24,7 @@ from ..engagements import EngagementError
 from ..exploration import ExplorationError, build_exploration_graph, record_exploration_note
 from ..findings import FindingError
 from ..intel import IntelError
-from ..lab_ludus import LabError, LudusLab
+from ..lab_ludus import LabError, LudusLab, lab_engagement_name
 from ..mission import mission_report
 from .lab_routes import build_lab_router
 from ..murder import bind_crow, unbind_crow
@@ -2844,13 +2844,76 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         await _kick_gate()
         return {"ok": True, "engagement": name, "cidrs": merged_cidrs, "vpn_file": info["path"]}
 
+    async def _switch_lab(range_id: str, wg_config: str, cidrs: list[str], excluded: list[str], who: str) -> dict:
+        """Make the lab engagement of a Ludus range the active engagement, creating it the first
+        time. The engagement is named after the range and is always of kind lab: an engagement
+        of that name that is anything else is left alone and the switch is refused."""
+        name = lab_engagement_name(range_id)
+        was_active = harness.config.engagement
+        try:
+            try:
+                cfg_dict = dict(harness.manager.read_detail(name)["config"])
+                created = False
+            except EngagementError:
+                created = True
+                cfg_dict = {
+                    "engagement": name,
+                    "kind": "lab",
+                    "authorization": {
+                        "purpose": f"Own lab range {range_id} on Ludus, used to try techniques and tools "
+                                   "before they are used on an engagement",
+                        "authorized_by": "the operator, who owns and runs the range",
+                        "reference": "own lab, no client",
+                    },
+                }
+            if cfg_dict.get("kind") != "lab":
+                raise LabError(f"Engagement {name} exists and is not a lab engagement. Nothing was changed.", 409)
+            if created:
+                harness.manager.save_config(cfg_dict, create=True, activate=False)
+            info = harness.manager.upload_vpn_file(name, "ludus-wg0.conf", wg_config.encode("utf-8"))
+            in_scope = dict(cfg_dict.get("in_scope") or {})
+            in_scope["cidrs"] = list(dict.fromkeys([*(in_scope.get("cidrs") or []), *cidrs]))
+            cfg_dict["in_scope"] = in_scope
+            out = dict(cfg_dict.get("excluded") or {})
+            out["cidrs"] = list(dict.fromkeys([*(out.get("cidrs") or []), *excluded]))
+            cfg_dict["excluded"] = out
+            egress = dict(cfg_dict.get("egress") or {})
+            chain = [h for h in (egress.get("chain") or []) if not (isinstance(h, dict) and h.get("name") == "ludus")]
+            chain.append({"name": "ludus", "type": "wireguard", "config": info["path"], "adapter": "wg0"})
+            egress["chain"] = chain
+            egress["adapter"] = "wg0"
+            cfg_dict["egress"] = egress
+            cfg, eng_dir = harness.manager.save_config(cfg_dict, create=False, activate=True)
+            harness.rebind(eng_dir)
+            if proposer and cfg.engagement != was_active:
+                proposer.conversation_reset()
+            harness.evidence.append(
+                "lab_switched",
+                {"engagement": cfg.engagement, "range_id": range_id, "created": created, "from": was_active,
+                 "in_scope_cidrs": list(cfg.in_scope.cidrs), "excluded_cidrs": list(cfg.excluded.cidrs),
+                 "vpn_file": info["path"]},
+                operator=who,
+            )
+        except EngagementError as exc:
+            raise LabError(str(exc), 400) from None
+        await _kick_gate()
+        return {"ok": True, "engagement": cfg.engagement, "created": created, "was_active": was_active,
+                "cidrs": list(cfg.in_scope.cidrs), "excluded": list(cfg.excluded.cidrs), "vpn_file": info["path"]}
+
     lab_service = LudusLab(
         harness.settings.data_dir,
         engagement_kind=lambda: harness.config.kind.value,
         on_sync=_sync_lab,
+        on_switch=_switch_lab,
     )
     app.state.lab = lab_service
-    app.include_router(build_lab_router(lambda: app.state.lab, operator))
+    def _record_lab(kind: str, payload: dict, who: str) -> None:
+        # Building and destroying a range is kept in the evidence log of a lab engagement. It is
+        # not written into a client's record: it is no part of that work.
+        if harness.config.kind.value == "lab":
+            harness.evidence.append(kind, payload, operator=who)
+
+    app.include_router(build_lab_router(lambda: app.state.lab, operator, _record_lab))
 
     # -- out-of-tree plugins: the catalog, the operator's approval of a manifest digest, and a plan ---
 

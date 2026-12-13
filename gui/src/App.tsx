@@ -585,7 +585,8 @@ export function App() {
                     )}
                     {tab === "Assistant" && <AssistantTab act={act} signedIn={signedIn} />}
                     {tab === "Network" && <NetworkTab scope={engagement.data?.scope} act={act} signedIn={signedIn} />}
-                    {tab === "Lab" && <LabTab signedIn={signedIn} engagementKind={engagement.data?.kind} />}
+                    {tab === "Lab" && <LabTab signedIn={signedIn} engagementKind={engagement.data?.kind}
+                      engagementName={engagement.data?.name} onChanged={refreshAllAfterEngagementChange} />}
                     {tab === "Autonomy" && <AutonomyTab act={act} signedIn={signedIn} engagement={engagement.data} />}
                     {tab === "Evidence" && <EvidenceTab act={act} signedIn={signedIn} />}
                   </TabBoundary>
