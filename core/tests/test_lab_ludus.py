@@ -220,3 +220,33 @@ def test_mounted_lab_router_syncs_lab_engagement_and_has_zero_mcp_surface(settin
         assert (eng_dir / "vpn" / "ludus-wg0.conf").read_text(encoding="utf-8") == wg_text
         assert "10.2.20.0/24" in app.state.harness.config.in_scope.cidrs
         assert any(h.name == "ludus" and h.type == "wireguard" for h in app.state.harness.config.egress.chain)
+
+
+@pytest.mark.parametrize("body,expected", [
+    ({}, []),  # what Ludus 2.3.11 sends for a range with no snapshots
+    ({"errors": None}, []),
+    ({"errors": []}, []),
+    ({"snapshots": None, "errors": None}, []),
+    ({"snapshots": None}, []),
+    ({"snapshots": [], "errors": []}, []),
+    ({"snapshots": [{"name": "clean", "vmid": 100, "vmname": "vm1", "snaptime": 1, "parent": ""}], "errors": None},
+     [{"name": "clean", "vmid": 100, "vmname": "vm1"}]),
+])
+def test_a_range_without_snapshots_lists_none(tmp_path, body, expected):
+    """Ludus answers `{}` for a range that has no snapshots yet: the list is left out. That is an
+    empty list, not a broken reply (the Lab tab loads the range and the snapshots together)."""
+    lab = LudusLab(tmp_path, engagement_kind=lambda: "lab",
+                   transport=httpx.MockTransport(lambda req: httpx.Response(200, json=body)))
+    lab.configure("https://range.example", "", "", KEY)
+    assert asyncio.run(lab.list_snapshots()) == {"snapshots": expected}
+
+
+@pytest.mark.parametrize("body", [{"result": {"snapshots": []}}, {"result": None}, {"snapshots": None, "VMs": []},
+                                  {"snapshots": "none"}, {"snapshots": {}},
+                                  {"snapshots": [None]}, {"snapshots": [{"vmid": 100}]}, {"snapshots": [{"name": 7}]}])
+def test_a_reply_that_is_not_a_snapshot_list_is_still_refused(tmp_path, body):
+    lab = LudusLab(tmp_path, engagement_kind=lambda: "lab",
+                   transport=httpx.MockTransport(lambda req: httpx.Response(200, json=body)))
+    lab.configure("https://range.example", "", "", KEY)
+    with pytest.raises(LabError, match="Invalid Ludus snapshot list"):
+        asyncio.run(lab.list_snapshots())

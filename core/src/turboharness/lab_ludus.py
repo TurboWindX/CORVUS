@@ -204,7 +204,12 @@ class LudusLab:
 
     async def list_snapshots(self) -> dict:
         data = await self._request("GET", "/snapshots/list")
-        rows = data.get("snapshots")
+        # A range that has no snapshots yet answers `{}` (seen on Ludus 2.3.11): the list is left
+        # out, not sent empty. That, and a null list, is an empty list. A reply that has neither
+        # the list nor nothing but `errors` is some other answer, and is still refused.
+        if data.get("snapshots") is None and set(data) - {"snapshots", "errors"}:
+            raise LabError("Invalid Ludus snapshot list.")
+        rows = [] if data.get("snapshots") is None else data["snapshots"]
         if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("name"), str)
                                              for r in rows):
             raise LabError("Invalid Ludus snapshot list.")
