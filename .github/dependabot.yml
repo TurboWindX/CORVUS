@@ -1,0 +1,82 @@
+# Dependency updates. Version updates run weekly; Dependabot security updates (repository setting)
+# open a pull request per advisory. See SECURITY.md for what is covered and what cannot be.
+version: 2
+
+updates:
+  # core/uv.lock, resolved from core/pyproject.toml
+  - package-ecosystem: "uv"
+    directory: "/core"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      core-python-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # gui/package-lock.json, resolved from gui/package.json
+  - package-ecosystem: "npm"
+    directory: "/gui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      gui-npm-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # .github/workflows/ci.yml
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      ci-actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  # FROM images in the Dockerfiles. The digest is what is pinned; a digest-only change is still an
+  # update. lab/pivot/Dockerfile only builds FROM this repository's own th-pivotlab-tools image, so
+  # it has no external image to look up.
+  - package-ecosystem: "docker"
+    directory: "/core"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      dockerfile-images:
+        patterns: ["*"]
+
+  # image: lines in compose.yaml, compose.vpn.yaml, compose.local-llm.gpu.yaml and the lab compose
+  # files. Images built from this repository are ignored; ollama/ollama:latest is floating and has
+  # no version to update.
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/"
+      - "/lab/pivot"
+      - "/lab/vpn"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      compose-images:
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*th-pivotlab*"
+      - dependency-name: "*th-vpnlab*"
