@@ -12,6 +12,13 @@ Design invariants (from DISCUSSION_AUGUR.md Amendment D):
   `exploration_summary` fetched directly from `core` over MCP) as a balanced user/assistant pair.
 - `sanitize_for_provider_switch` strips provider-specific `thinking_blocks` when changing
   providers mid-thread while preserving all conversation and tool exchanges.
+- Neither function changes the list it is given or a message in it, and each returns that very
+  list when it has nothing to do (`micro_compact` below `threshold_bytes` or with nothing to
+  prune, `hard_compact` at or below `max_bytes`).
+- A history that still does not fit once only the newest turns are left (one tool output of
+  several megabytes is enough) has its largest tool outputs clipped, head and tail kept, until
+  it does: such a thread would otherwise be refused by the provider on every later turn. Only
+  tool outputs are clipped, never what the operator or the model wrote.
 """
 
 from __future__ import annotations
@@ -21,6 +28,8 @@ import json
 from typing import Any
 
 _PRUNED_MARKER = "[pruned stale tool output"
+# The least a clipped tool output is cut down to, in characters, the note included.
+_CLIP_FLOOR = 256
 
 
 def estimate_history_bytes(messages: list[dict[str, Any]]) -> int:
@@ -71,8 +80,10 @@ def micro_compact(
 ) -> tuple[list[dict[str, Any]], int]:
     """Prune stale bulky tool outputs ONLY when history exceeds `threshold_bytes`.
 
-    Returns `(messages, pruned_count)`. When below threshold, returns the original list
-    untouched to keep prefix prompt-cache hit rates high.
+    Returns `(messages, pruned_count)`. When below threshold, or when there is nothing to prune,
+    returns the original list untouched to keep prefix prompt-cache hit rates high. Otherwise the
+    result is a copy with the same messages in the same order, and only the content of pruned
+    tool messages differs.
     """
     if estimate_history_bytes(messages) < threshold_bytes:
         return messages, 0
@@ -85,18 +96,95 @@ def micro_compact(
 
     pruned = 0
     out: list[dict[str, Any]] = []
-    for idx, turn in enumerate(turns):
-        for msg in turn:
-            item = copy.deepcopy(msg)
-            if idx < cutoff and item.get("role") == "tool":
-                body = str(item.get("content") or "")
-                if len(body) >= min_tool_chars and not body.startswith(_PRUNED_MARKER):
-                    item["content"] = (
-                        f"{_PRUNED_MARKER} ({len(body)} chars); re-query via MCP if needed]"
-                    )
+    idx = 0
+    in_a_turn = False
+    for msg in messages:
+        role = msg.get("role")
+        if role != "system":  # the same turns as `split_turns`, with every message kept in place
+            if role == "user" and in_a_turn:
+                idx += 1
+            in_a_turn = True
+        item = copy.deepcopy(msg)
+        if idx < cutoff and role == "tool":
+            body = str(item.get("content") or "")
+            if len(body) >= min_tool_chars and not body.startswith(_PRUNED_MARKER):
+                note = f"{_PRUNED_MARKER} ({len(body)} chars); re-query via MCP if needed]"
+                if len(note) < len(body):  # never a note longer than what it stands for
+                    item["content"] = note
                     pruned += 1
-            out.append(item)
+        out.append(item)
+    if not pruned:
+        return messages, 0
     return out, pruned
+
+
+def _clip(body: str, limit: int) -> str:
+    """`body` cut down to `limit` characters at most: its head and its tail, with a note between.
+
+    Head and tail both stay because a tool output opens and closes the frame around what a target
+    sent; a cut that kept the head alone would leave that frame open."""
+    if len(body) <= limit:
+        return body
+    note = f"\n[... clipped tool output: {len(body)} chars before clipping; re-query via MCP if needed ...]\n"
+    room = max(0, limit - len(note))
+    head = room - room // 3
+    tail = room - head
+    return body[:head] + note + (body[-tail:] if tail else "")
+
+
+def _clip_tool_outputs(messages: list[dict[str, Any]], max_bytes: int) -> list[dict[str, Any]]:
+    """Clip the largest tool outputs until `messages` fits `max_bytes`, or as far as it goes.
+
+    Every output is held to one length, the largest that fits, so the small ones are left alone.
+    Returns `messages` itself when it already fits or holds nothing to clip."""
+    if estimate_history_bytes(messages) <= max_bytes:
+        return messages
+    sizes = [
+        len(m["content"])
+        for m in messages
+        if m.get("role") == "tool" and isinstance(m.get("content"), str)
+    ]
+    if not sizes or max(sizes) <= _CLIP_FLOOR:
+        return messages
+
+    def clipped(limit: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for msg in messages:
+            item = copy.deepcopy(msg)
+            if item.get("role") == "tool" and isinstance(item.get("content"), str):
+                item["content"] = _clip(item["content"], limit)
+            out.append(item)
+        return out
+
+    low, high = _CLIP_FLOOR, max(sizes)
+    best = clipped(low)
+    if estimate_history_bytes(best) > max_bytes:
+        return best  # what is left is not tool output: as small as this makes it
+    while low < high:
+        mid = (low + high + 1) // 2
+        trial = clipped(mid)
+        if estimate_history_bytes(trial) <= max_bytes:
+            low, best = mid, trial
+        else:
+            high = mid - 1
+    return best
+
+
+def _brief_pair(dropped: int, brief: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "role": "user",
+            "content": (
+                f"[Deterministic state refresh after dropping {dropped} older turn(s) — "
+                "generated by CORVUS core, not a model summary]\n\n"
+                f"{brief}"
+            ),
+        },
+        {
+            "role": "assistant",
+            "content": "Acknowledged deterministic state refresh from CORVUS core.",
+        },
+    ]
 
 
 def hard_compact(
@@ -111,7 +199,14 @@ def hard_compact(
     Returns `(compacted_messages, dropped_turns)`. Never calls an LLM to write a summary;
     optional `deterministic_brief` (built by `core` from `resume_brief` + `exploration_summary`)
     is prepended as a balanced user/assistant pair so turn alternation stays valid on all wires.
+
+    A history at or below `max_bytes` is returned as it is. The result fits `max_bytes`, the
+    brief included, whenever what the operator and the model wrote in the newest turn leaves
+    room for it: tool outputs that are still too large are clipped (see the module's text).
     """
+    if estimate_history_bytes(messages) <= max_bytes:
+        return messages, 0
+
     working, _ = micro_compact(
         messages,
         threshold_bytes=0,
@@ -123,35 +218,24 @@ def hard_compact(
 
     turns = split_turns(working)
     if len(turns) <= 1:
-        return working, 0
+        return _clip_tool_outputs(working, max_bytes), 0
+
+    brief = deterministic_brief.strip()
+    # The brief is part of what is sent: its room is taken off before the turns are counted.
+    room = max_bytes - (estimate_history_bytes(_brief_pair(len(turns), brief)) if brief else 0)
 
     keep = max(1, min(keep_recent_turns, len(turns)))
     dropped = 0
     # Drop oldest whole turns until within budget (always keeping at least the most recent turn).
     while len(turns) > 1 and (
-        len(turns) > keep or estimate_history_bytes([m for t in turns for m in t]) > max_bytes
+        len(turns) > keep or estimate_history_bytes([m for t in turns for m in t]) > room
     ):
         turns.pop(0)
         dropped += 1
-        if len(turns) <= keep and estimate_history_bytes([m for t in turns for m in t]) <= max_bytes:
-            break
 
     # Strip provider-specific thinking blocks across the compaction boundary.
     compacted = sanitize_for_provider_switch([m for t in turns for m in t])
-    if dropped > 0 and deterministic_brief.strip():
-        brief_pair = [
-            {
-                "role": "user",
-                "content": (
-                    f"[Deterministic state refresh after dropping {dropped} older turn(s) — "
-                    "generated by CORVUS core, not a model summary]\n\n"
-                    f"{deterministic_brief.strip()}"
-                ),
-            },
-            {
-                "role": "assistant",
-                "content": "Acknowledged deterministic state refresh from CORVUS core.",
-            },
-        ]
-        compacted = brief_pair + compacted
+    compacted = _clip_tool_outputs(compacted, room)
+    if brief:  # at least one turn was dropped to get here
+        compacted = _brief_pair(dropped, brief) + compacted
     return compacted, dropped

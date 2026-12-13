@@ -13,18 +13,35 @@ Key guarantees (from DISCUSSION_AUGUR.md):
   prompt + schemas + history) plus raw response bytes and marks `usage.estimated = True`.
 - Defensively accumulates `delta.tool_calls` across quirky OpenAI-compatible servers (missing
   `index`, empty `id` on continuation chunks, multiple concurrent tool calls).
+- Tries a request again, a bounded number of times, when the endpoint says "not now" (429, 500,
+  502, 503, 529) or the connection was not made (see `retry.py`). Every attempt is checked and
+  pinned by the network guard again, nothing is tried again once text has been streamed, and
+  the `stream_options` fallback above is not one of the attempts.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import random
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 
 from .netguard import Resolver, check_and_pin_url
+from .retry import (
+    Attempts,
+    RetryPolicy,
+    Transient,
+    describe,
+    retry_after_seconds,
+    status_is_transient,
+    worth_another_attempt,
+)
 from .types import (
     AugurError,
     NetGuardConfig,
@@ -33,6 +50,8 @@ from .types import (
     TurnUsage,
     WireResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 # Per-(base_url, model) cache of endpoints known to reject `stream_options`.
 _NO_STREAM_OPTIONS_LOCK = threading.Lock()
@@ -100,6 +119,29 @@ def _estimate_usage(request_bytes: int, response_bytes: int) -> TurnUsage:
     )
 
 
+def _stream_error(chunk: dict[str, Any]) -> tuple[str, Any] | None:
+    """The error a stream carries in place of an answer, as `(text, code)`, or None.
+
+    OpenAI-compatible gateways report a failure that happens after the 200 status line as a
+    chunk with an `error` and no `choices`."""
+    err = chunk.get("error")
+    if not err or chunk.get("choices"):
+        return None
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("type") or "error")[:400], err.get("code")
+    return str(err)[:400], None
+
+
+def _status_of(code: Any) -> int | None:
+    if isinstance(code, bool):
+        return None
+    if isinstance(code, int):
+        return code
+    if isinstance(code, str) and code.strip().isdigit():
+        return int(code.strip())
+    return None
+
+
 class _ToolCallAccumulator:
     """Defensively assembles OpenAI streamed `delta.tool_calls` chunks."""
 
@@ -147,6 +189,11 @@ class _ToolCallAccumulator:
                 if fn.get("arguments") is not None:
                     slot["arguments"] += str(fn["arguments"])
 
+    @property
+    def started(self) -> bool:
+        """Whether any part of a tool call has arrived."""
+        return bool(self._order)
+
     def build(self) -> list[ToolCallRequest]:
         out: list[ToolCallRequest] = []
         for seq, idx in enumerate(sorted(self._order), start=1):
@@ -173,10 +220,20 @@ class OpenAIWire:
         netguard_config: NetGuardConfig | None = None,
         resolver: Resolver | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        retry: RetryPolicy | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        rand: Callable[[], float] = random.random,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self._netguard_config = netguard_config or NetGuardConfig()
         self._resolver = resolver
         self._transport = transport
+        self._retry = retry or RetryPolicy()
+        self._sleep = sleep
+        self._clock = clock
+        self._rand = rand
+        self._wall = wall
 
     async def complete(
         self,
@@ -186,13 +243,63 @@ class OpenAIWire:
         *,
         timeout_s: float = 120.0,
         on_text_delta: Callable[[str], None] | None = None,
+        budget_s: float | None = None,
     ) -> WireResponse:
+        """One model request, tried again within bounds when the endpoint says "not now".
+
+        `budget_s` is the time the turn has for it, every attempt and wait included: no wait is
+        begun that would end after it. None leaves the attempts limited by their number."""
         target_url = _completions_url(provider.base_url)
         effective_cfg = NetGuardConfig(
             denied_cidrs=self._netguard_config.denied_cidrs,
             allow_local=self._netguard_config.allow_local or provider.local,
         )
-        pinned = check_and_pin_url(target_url, effective_cfg, resolver=self._resolver)
+
+        attempts = Attempts(
+            self._retry,
+            budget_s=budget_s,
+            clock=self._clock,
+            sleep=self._sleep,
+            rand=self._rand,
+        )
+        while True:
+            attempts.begin()
+            try:
+                return await self._attempt(
+                    provider,
+                    messages,
+                    tools,
+                    target_url,
+                    effective_cfg,
+                    timeout=attempts.timeout(timeout_s),
+                    on_text_delta=on_text_delta,
+                )
+            except Transient as fault:
+                if not await attempts.wait(retry_after=fault.retry_after):
+                    raise AugurError(f"{fault}{attempts.suffix()}") from fault.__cause__
+                logger.warning(
+                    "AUGUR provider request failed (%s); attempt %d of %d follows",
+                    str(fault)[:120],
+                    attempts.made + 1,
+                    self._retry.attempts,
+                )
+
+    async def _attempt(
+        self,
+        provider: ProviderSpec,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        target_url: str,
+        netguard_config: NetGuardConfig,
+        *,
+        timeout: httpx.Timeout,
+        on_text_delta: Callable[[str], None] | None,
+    ) -> WireResponse:
+        """One attempt: one request, or two when the endpoint turns `stream_options` down.
+
+        The address is checked and pinned for it, so that an attempt made after a wait does not
+        lean on a check made before the wait; a refusal by the guard is final."""
+        pinned = check_and_pin_url(target_url, netguard_config, resolver=self._resolver)
 
         endpoint_key = (provider.base_url.rstrip("/"), provider.model)
         with _NO_STREAM_OPTIONS_LOCK:
@@ -214,9 +321,9 @@ class OpenAIWire:
         async with httpx.AsyncClient(
             transport=self._transport,
             follow_redirects=False,
-            timeout=httpx.Timeout(connect=20.0, read=timeout_s, write=30.0, pool=10.0),
+            timeout=timeout,
         ) as client:
-            for attempt in range(2):
+            for resend in range(2):
                 payload: dict[str, Any] = {
                     "model": provider.model,
                     "messages": messages,
@@ -232,25 +339,26 @@ class OpenAIWire:
                         payload[key] = value
 
                 body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                req = client.build_request(
+                request = client.build_request(
                     "POST",
                     pinned.pinned_url,
                     headers=headers,
                     content=body_bytes,
                     extensions=extensions,
                 )
-                async with client.stream(
-                    req.method,
-                    req.url,
-                    headers=req.headers,
-                    content=body_bytes,
-                    extensions=extensions,
-                ) as resp:
+                try:
+                    resp = await client.send(request, stream=True)
+                except httpx.TransportError as exc:
+                    text = f"provider request failed: {describe(exc)}"
+                    if worth_another_attempt(exc):
+                        raise Transient(text) from exc
+                    raise AugurError(text) from exc
+                try:
                     if 300 <= resp.status_code < 400:
                         raise AugurError(
                             f"provider redirected ({resp.status_code}); redirects are disabled for API key safety"
                         )
-                    if resp.status_code == 400 and use_stream_options and attempt == 0:
+                    if resp.status_code == 400 and use_stream_options and resend == 0:
                         err_body = (await resp.aread()).decode("utf-8", errors="replace")
                         if "stream_options" in err_body.lower() or "include_usage" in err_body.lower() or "unknown" in err_body.lower():
                             with _NO_STREAM_OPTIONS_LOCK:
@@ -260,7 +368,16 @@ class OpenAIWire:
                         raise AugurError(f"provider HTTP 400: {err_body[:400]}")
                     if resp.status_code >= 400:
                         err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                        raise AugurError(f"provider HTTP {resp.status_code}: {err_body[:400]}")
+                        text = f"provider HTTP {resp.status_code}: {err_body[:400]}"
+                        # A 429 for an account that has run out of credit is not "not now".
+                        if (
+                            status_is_transient(self._retry, resp.status_code, resp.headers)
+                            and "insufficient_quota" not in err_body
+                        ):
+                            raise Transient(
+                                text, retry_after=retry_after_seconds(resp.headers, wall=self._wall)
+                            )
+                        raise AugurError(text)
 
                     return await self._consume_stream(
                         resp,
@@ -268,6 +385,11 @@ class OpenAIWire:
                         request_bytes=len(body_bytes),
                         on_text_delta=on_text_delta,
                     )
+                except httpx.TransportError as exc:
+                    # After a status line nothing is tried again: text may already have been shown.
+                    raise AugurError(f"provider response broke off: {describe(exc)}") from exc
+                finally:
+                    await resp.aclose()
 
         raise AugurError("provider request failed after stream_options retry")
 
@@ -336,6 +458,15 @@ class OpenAIWire:
                 if parsed_u is not None:
                     usage = parsed_u
                     raw_usage = chunk["usage"]
+
+            failed = _stream_error(chunk)
+            if failed is not None:
+                # A stream that ends in an error is not an answer: without this it would read
+                # as a model that had nothing to say.
+                text = f"provider stream error: {failed[0]}"
+                if _status_of(failed[1]) in self._retry.statuses and not text_parts and not acc.started:
+                    raise Transient(text)
+                raise AugurError(text)
 
             choices = chunk.get("choices")
             if not isinstance(choices, list) or not choices:

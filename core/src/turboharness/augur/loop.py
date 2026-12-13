@@ -27,6 +27,7 @@ not go past them. The result is still `capped`, with the reason.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
@@ -58,6 +59,17 @@ WRAP_UP_SECONDS = 90.0
 def wrap_up_reserve(seconds: float) -> float:
     """How much of a turn's time is kept for the closing step."""
     return min(WRAP_UP_SECONDS, max(0.0, seconds) / 5)
+
+
+def _takes_budget(complete: Callable[..., Any]) -> bool:
+    """Whether a wire's `complete` takes `budget_s`, the time a request may use with every
+    attempt and wait included. AUGUR's own wires do; a stand-in written to the older signature
+    is called as it always was."""
+    try:
+        params = inspect.signature(complete).parameters
+    except (TypeError, ValueError):
+        return False
+    return "budget_s" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
 def _clip_name(name: str, limit: int = 80) -> str:
@@ -121,6 +133,7 @@ async def run_turn(
         driver = AnthropicWire()
     else:
         driver = OpenAIWire()
+    budgeted = _takes_budget(driver.complete)
     started = clock()
 
     raw_specs = await mcp.list_tools()
@@ -144,6 +157,7 @@ async def run_turn(
             yield {"type": "compacted", "mode": "micro", "pruned_tools": pruned}
     if convo and estimate_history_bytes(convo) > compact_max_bytes:
         brief = await _fetch_deterministic_brief(mcp, allowed_names)
+        before = convo
         convo, dropped = hard_compact(
             convo,
             max_bytes=compact_max_bytes,
@@ -151,6 +165,14 @@ async def run_turn(
         )
         if dropped:
             yield {"type": "compacted", "mode": "hard", "dropped_turns": dropped}
+        elif convo is not before:
+            # No turn went, but tool outputs were shortened to make the thread fit: the operator
+            # is told of that as well. The messages are the same ones, in the same order.
+            shortened = sum(
+                1 for old, new in zip(before, convo, strict=False) if old.get("content") != new.get("content")
+            )
+            if shortened:
+                yield {"type": "compacted", "mode": "micro", "pruned_tools": shortened}
 
     convo.append({"role": "user", "content": user_prompt})
 
@@ -210,6 +232,7 @@ async def run_turn(
                     openai_tools,
                     timeout_s=max(5.0, min(lim.idle_seconds, remaining)),
                     on_text_delta=on_text_delta,
+                    **({"budget_s": remaining} if budgeted else {}),
                 )
             except Exception as exc:  # a closing step that fails must not cost the turn its record
                 logger.warning("AUGUR closing step failed: %s", exc)
@@ -248,12 +271,15 @@ async def run_turn(
                 return
 
         req_timeout = max(5.0, min(lim.idle_seconds, remaining))
+        # A request that is tried again waits inside the turn's time, and not inside the part of
+        # it kept for the closing step.
         reply = await driver.complete(
             provider,
             _wire_messages(),
             openai_tools,
             timeout_s=req_timeout,
             on_text_delta=on_text_delta,
+            **({"budget_s": max(0.0, remaining - reserve)} if budgeted else {}),
         )
 
         _account(reply)

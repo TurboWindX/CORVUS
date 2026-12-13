@@ -8,17 +8,34 @@ Security invariants:
   only strips them on compaction or provider switches (`compact.sanitize_for_provider_switch`).
 - Adds `cache_control: {"type": "ephemeral"}` breakpoints on system prompt and last tool schema.
 - Falls back to conservative `bytes // 3` over full request + response bytes if usage is absent.
+- Tries a request again, a bounded number of times, when the endpoint says "not now" (429, 500,
+  502, 503, 529, or an `overloaded_error` at the head of a stream) or the connection was not
+  made (see `retry.py`). Every attempt is checked and pinned by the network guard again, and
+  nothing is tried again once text has been streamed.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+import logging
+import random
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
 
 from .netguard import Resolver, check_and_pin_url
+from .retry import (
+    Attempts,
+    RetryPolicy,
+    Transient,
+    describe,
+    retry_after_seconds,
+    status_is_transient,
+    worth_another_attempt,
+)
 from .types import (
     AugurError,
     NetGuardConfig,
@@ -28,8 +45,13 @@ from .types import (
     WireResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 16384
+
+# The `error` events of a stream that say "not now": the streamed spelling of 529, 500 and 429.
+_TRANSIENT_STREAM_ERRORS = frozenset({"overloaded_error", "api_error", "rate_limit_error"})
 
 
 def _messages_url(base_url: str) -> str:
@@ -155,11 +177,21 @@ class AnthropicWire:
         resolver: Resolver | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        retry: RetryPolicy | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        rand: Callable[[], float] = random.random,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self._netguard_config = netguard_config or NetGuardConfig()
         self._resolver = resolver
         self._transport = transport
         self._max_tokens = max_tokens
+        self._retry = retry or RetryPolicy()
+        self._sleep = sleep
+        self._clock = clock
+        self._rand = rand
+        self._wall = wall
 
     async def complete(
         self,
@@ -169,13 +201,17 @@ class AnthropicWire:
         *,
         timeout_s: float = 120.0,
         on_text_delta: Callable[[str], None] | None = None,
+        budget_s: float | None = None,
     ) -> WireResponse:
+        """One model request, tried again within bounds when the endpoint says "not now".
+
+        `budget_s` is the time the turn has for it, every attempt and wait included: no wait is
+        begun that would end after it. None leaves the attempts limited by their number."""
         target_url = _messages_url(provider.base_url)
         effective_cfg = NetGuardConfig(
             denied_cidrs=self._netguard_config.denied_cidrs,
             allow_local=self._netguard_config.allow_local or provider.local,
         )
-        pinned = check_and_pin_url(target_url, effective_cfg, resolver=self._resolver)
 
         system_text, anth_messages = _canonical_to_anthropic(messages)
         anth_tools = _openai_tools_to_anthropic(tools)
@@ -201,6 +237,50 @@ class AnthropicWire:
             if key not in payload:
                 payload[key] = value
 
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        attempts = Attempts(
+            self._retry,
+            budget_s=budget_s,
+            clock=self._clock,
+            sleep=self._sleep,
+            rand=self._rand,
+        )
+        while True:
+            attempts.begin()
+            try:
+                return await self._attempt(
+                    provider,
+                    target_url,
+                    effective_cfg,
+                    body_bytes,
+                    timeout=attempts.timeout(timeout_s),
+                    on_text_delta=on_text_delta,
+                )
+            except Transient as fault:
+                if not await attempts.wait(retry_after=fault.retry_after):
+                    raise AugurError(f"{fault}{attempts.suffix()}") from fault.__cause__
+                logger.warning(
+                    "AUGUR provider request failed (%s); attempt %d of %d follows",
+                    str(fault)[:120],
+                    attempts.made + 1,
+                    self._retry.attempts,
+                )
+
+    async def _attempt(
+        self,
+        provider: ProviderSpec,
+        target_url: str,
+        netguard_config: NetGuardConfig,
+        body_bytes: bytes,
+        *,
+        timeout: httpx.Timeout,
+        on_text_delta: Callable[[str], None] | None,
+    ) -> WireResponse:
+        """One request. The address is checked and pinned for it, so that an attempt made after
+        a wait does not lean on a check made before the wait; a refusal by the guard is final."""
+        pinned = check_and_pin_url(target_url, netguard_config, resolver=self._resolver)
+
         headers: dict[str, str] = {
             "Host": pinned.host_header,
             "Content-Type": "application/json",
@@ -215,27 +295,38 @@ class AnthropicWire:
         if pinned.sni_hostname:
             extensions["sni_hostname"] = pinned.sni_hostname
 
-        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-
         async with httpx.AsyncClient(
             transport=self._transport,
             follow_redirects=False,
-            timeout=httpx.Timeout(connect=20.0, read=timeout_s, write=30.0, pool=10.0),
+            timeout=timeout,
         ) as client:
-            async with client.stream(
+            request = client.build_request(
                 "POST",
                 pinned.pinned_url,
                 headers=headers,
                 content=body_bytes,
                 extensions=extensions,
-            ) as resp:
+            )
+            try:
+                resp = await client.send(request, stream=True)
+            except httpx.TransportError as exc:
+                text = f"provider request failed: {describe(exc)}"
+                if worth_another_attempt(exc):
+                    raise Transient(text) from exc
+                raise AugurError(text) from exc
+            try:
                 if 300 <= resp.status_code < 400:
                     raise AugurError(
                         f"provider redirected ({resp.status_code}); redirects are disabled for API key safety"
                     )
                 if resp.status_code >= 400:
                     err_body = (await resp.aread()).decode("utf-8", errors="replace")
-                    raise AugurError(f"provider HTTP {resp.status_code}: {err_body[:400]}")
+                    text = f"provider HTTP {resp.status_code}: {err_body[:400]}"
+                    if status_is_transient(self._retry, resp.status_code, resp.headers):
+                        raise Transient(
+                            text, retry_after=retry_after_seconds(resp.headers, wall=self._wall)
+                        )
+                    raise AugurError(text)
 
                 return await self._consume_stream(
                     resp,
@@ -243,6 +334,11 @@ class AnthropicWire:
                     request_bytes=len(body_bytes),
                     on_text_delta=on_text_delta,
                 )
+            except httpx.TransportError as exc:
+                # After a status line nothing is tried again: text may already have been shown.
+                raise AugurError(f"provider response broke off: {describe(exc)}") from exc
+            finally:
+                await resp.aclose()
 
     async def _consume_stream(
         self,
@@ -342,6 +438,15 @@ class AnthropicWire:
                     if isinstance(out_tok, (int, float)):
                         # Anthropic message_delta.usage.output_tokens is cumulative for the message
                         usage.output_tokens = max(usage.output_tokens, int(out_tok))
+            elif etype == "error":
+                # A stream that ends in an error is not an answer: without this it would read
+                # as a model that had nothing to say.
+                err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+                kind = str(err.get("type") or "error")
+                text = f"provider stream error: {kind}: {str(err.get('message') or '')[:400]}"
+                if kind in _TRANSIENT_STREAM_ERRORS and not text_parts and not blocks:
+                    raise Transient(text)
+                raise AugurError(text)
 
         tool_calls: list[ToolCallRequest] = []
         for idx in sorted(blocks):
