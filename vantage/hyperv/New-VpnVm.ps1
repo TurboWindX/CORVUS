@@ -19,7 +19,7 @@ Windows setup itself is done by hand in the VM window (you choose the account an
 param(
     [Parameter(Mandatory = $true)][string]$IsoPath,
     [string]$Name = "th-vpn-vm",
-    [string]$Folder = "C:\HyperV",
+    [string]$Folder = "E:\HyperV",
     [int]$DiskGB = 64,
     [int]$StartupMemoryGB = 4,
     [int]$MaximumMemoryGB = 6,
@@ -35,6 +35,7 @@ if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "A VM named $Name 
 $uplink = Get-VMSwitch -Name "Default Switch" -ErrorAction SilentlyContinue
 if (-not $uplink) { throw "The Hyper-V 'Default Switch' was not found. Nothing was changed." }
 $drive = (Split-Path -Qualifier $Folder).TrimEnd(":")
+if (-not (Get-PSDrive -Name $drive -PSProvider FileSystem -ErrorAction SilentlyContinue)) { throw "Drive ${drive}: not found. Pass -Folder on a drive that exists. Nothing was changed." }
 $freeGB = [math]::Round((Get-PSDrive -Name $drive).Free / 1GB)
 if ($freeGB -lt 40) { throw "Only $freeGB GB free on ${drive}: . A Windows 11 VM needs about 30 GB. Nothing was changed." }
 
