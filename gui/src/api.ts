@@ -717,6 +717,9 @@ export interface CrowRole {
   provider: string;
   label?: string;
   model: string;
+  model_state?: "verified" | "unverified" | "not_offered";
+  model_verified?: boolean;
+  model_reason?: string;
   limits: CrowLimits;
   ready: boolean;
   why?: string;
@@ -908,6 +911,13 @@ export interface ModelChoice {
   provider: string;
   model: string;
   effort?: "" | "low" | "medium" | "high" | "max";
+  // Whether the saved model is one the provider offers ("not_offered": its list does not hold
+  // it; "unverified": no list can confirm it), and whether Raven can run as configured.
+  model_state?: "verified" | "unverified" | "not_offered";
+  model_verified?: boolean;
+  model_reason?: string;
+  ready?: boolean;
+  reason?: string;
   third_party_allowed: boolean;
   oauth_signed_in?: boolean;
   codex_signed_in?: boolean;
@@ -1137,6 +1147,12 @@ export interface ExplorationPayload {
   };
 }
 
+/** The HTTP status a failed api() call was answered with, when the error came from one. */
+export function errorStatus(err: unknown): number | undefined {
+  const status = (err as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : undefined;
+}
+
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method: body === undefined ? "GET" : "POST",
@@ -1151,7 +1167,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     } catch {
       /* keep status text */
     }
-    throw new Error(detail);
+    throw Object.assign(new Error(detail), { status: response.status });
   }
   return (await response.json()) as T;
 }

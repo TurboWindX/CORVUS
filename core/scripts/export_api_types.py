@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "core" / "src"))
 from pydantic import BaseModel  # noqa: E402
 
 from turboharness.depot import LootImport, LootItem, LootSource, WorksOn  # noqa: E402
+from turboharness.model_list import ModelList  # noqa: E402
 from turboharness.models import (  # noqa: E402
     CoverageEntry,
     EvidenceRef,
@@ -59,6 +60,7 @@ EXPORTED_MODELS: list[type[BaseModel]] = [
     LootSource,
     LootItem,
     LootImport,
+    ModelList,
 ]
 
 

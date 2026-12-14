@@ -4929,3 +4929,44 @@ table.scope td {
 .lab-os.linux { color: var(--ask); border-color: var(--ask); }
 .lab-os.kali { color: #8a7dff; border-color: #8a7dff; }
 .lab-os.router { color: var(--allow); border-color: var(--allow); }
+
+/* The model of a role: a select over the provider's list, or free text where there is none. */
+.model-field {
+  min-width: 0;
+}
+
+.murder-role-grid .model-field {
+  grid-column: 1 / -1;
+}
+
+.model-field > label {
+  display: grid;
+  gap: 4px;
+}
+
+.model-field select,
+.model-field input[type="text"] {
+  width: 100%;
+  min-width: 0;
+  background: var(--bg);
+}
+
+.model-field-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.model-field-confirm {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--ask);
+}
+
+.model-field .model-field-confirm input {
+  width: auto;
+  margin-top: 2px;
+  flex: none;
+}

@@ -70,7 +70,9 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .assistant import EFFORT_LEVELS, LINE_LIMIT, MCP_SERVER, PROVIDERS, Brain, ModelError, normalize_effort
+from .assistant import (
+    EFFORT_LEVELS, LINE_LIMIT, MCP_SERVER, PROVIDERS, Brain, ModelError, ModelUnverified, normalize_effort,
+)
 from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
 from .codex_cli import cli_process, cli_records, normalize_codex_event, stream_tail, strip_ansi
 from .crowfence import REFUSED_BY_CORE
@@ -421,6 +423,7 @@ class Murder:
         self._clock = clock or time.monotonic
         self._augur_source_override = augur_source
         self.provider, self.model, self.limits, self.thinking, self.effort = self._load_role()
+        self.model_verified = self._load_role_verified()
 
     # -- the role: which provider and model the crows run on -------------------------------
 
@@ -443,11 +446,19 @@ class Murder:
             pass
         return provider, model, limits, thinking, effort
 
+    def _load_role_verified(self) -> bool:
+        """Whether the saved model was checked against a list when it was saved. A crow.json
+        written before the check existed says nothing, which reads as not verified."""
+        try:
+            return bool(json.loads(self._role_file.read_text(encoding="utf-8")).get("verified", False))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+
     def _save_role(self) -> None:
         self._role_file.write_text(json.dumps({
             "provider": self.provider, "model": self.model,
             "limits": self.limits.model_dump(), "thinking": self.thinking,
-            "effort": self.effort}), encoding="utf-8")
+            "effort": self.effort, "verified": self.model_verified}), encoding="utf-8")
 
     def role(self) -> dict:
         """The crow role as the Assistant tab shows it: never a token."""
@@ -455,8 +466,12 @@ class Murder:
 
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
         ready, why = self.brain.ready_for(self.provider)
+        check = self.brain.model_check(self.provider, self.model)  # the brain's rule, for its own model too
+        if ready and check["state"] == "not_offered":
+            ready, why = False, check["reason"]
         cost_known = True if (spec.runtime == "claude_cli" or spec.local) else False
         return {"provider": self.provider, "label": spec.label, "model": self.model,
+                "model_state": check["state"], "model_verified": check["verified"], "model_reason": check["reason"],
                 "runtime": spec.runtime, "cost_known": cost_known,
                 "local": spec.local, "local_verified": is_provider_local_verified(self.brain, self.provider),
                 "thinking": self.thinking, "effort": self.effort,
@@ -472,6 +487,7 @@ class Murder:
         *,
         thinking: bool | None = None,
         effort: str | None = None,
+        override: bool = False,
     ) -> dict:
         """Choose the crows' provider and model. A third-party provider needs the same opt-in as
         the brain's; a third-party role cannot be set while crows are running (the running ones
@@ -490,6 +506,9 @@ class Murder:
         if any(c.status == RUNNING for c in self.crows.values()):
             raise ModelError("crows are running: wait for them to end before changing their model")
         next_effort = normalize_effort(effort) if effort is not None else self.effort
+        unchanged = provider == self.provider and model == self.model
+        self.model_verified = self.brain.admit_model(
+            provider, model, override=override, kept=self.model_verified if unchanged else None)
         self.provider, self.model, self.effort = provider, model, next_effort
         if limits is not None:
             self.limits = limits
@@ -1078,6 +1097,7 @@ class CrowRoleBody(BaseModel):
     limits: CrowLimits | None = None
     thinking: bool | None = None
     effort: str | None = Field(default=None, max_length=16)
+    override: bool = False  # save a model no list can confirm, as unverified
 
 
 class MurderStopBody(BaseModel):
@@ -1096,8 +1116,12 @@ def mount(app: Any, murder: Murder) -> Murder:
 
     @app.post("/murder/role")
     async def set_crow_role(body: CrowRoleBody) -> dict:
+        await brain.prepare_model(body.provider, body.model)
         try:
-            return murder.set_role(body.provider, body.model, body.limits, thinking=body.thinking, effort=body.effort)
+            return murder.set_role(body.provider, body.model, body.limits, thinking=body.thinking,
+                                   effort=body.effort, override=body.override)
+        except ModelUnverified as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ModelError as exc:
             raise HTTPException(422, str(exc)) from exc
 

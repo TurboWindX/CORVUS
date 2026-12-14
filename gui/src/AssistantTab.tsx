@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, CrowRole, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { api, CrowRole, errorStatus, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { ModelField } from "./ModelField";
+import { modelBadge } from "./modelChoice";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
@@ -73,6 +75,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const [baseUrl, setBaseUrl] = useState("");
   const [token, setToken] = useState("");
   const [modelDraft, setModelDraft] = useState("");
+  // A model no list can confirm is saved only on the operator's say-so; `Ask` is the backend asking.
+  const [modelConfirmed, setModelConfirmed] = useState(false);
+  const [modelAsk, setModelAsk] = useState(false);
+  const [crowConfirmed, setCrowConfirmed] = useState(false);
+  const [crowAsk, setCrowAsk] = useState(false);
   const [awsRegion, setAwsRegion] = useState("");
   const [awsKeyId, setAwsKeyId] = useState("");
   const [awsSecret, setAwsSecret] = useState("");
@@ -125,7 +132,9 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
     setAwsRegion(selected.aws_region || "");
     setAwsKeyId("");
     setAwsSecret("");
-    setModelDraft(selected.name === info?.provider ? info.model : selected.suggested[0] ?? "");
+    setModelDraft(selected.name === info?.provider ? info.model : "");
+    setModelConfirmed(false);
+    setModelAsk(false);
     setTestResult(null);
     setSavedNotice(null);
   }, [selected?.name]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -314,8 +323,16 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         }
         if (activate) {
           body.model = modelDraft.trim();
+          body.override = modelConfirmed;
         }
-        await api<ModelChoice>("/assistant/config", body);
+        try {
+          await api<ModelChoice>("/assistant/config", body);
+        } catch (err) {
+          if (errorStatus(err) === 409) setModelAsk(true); // the model cannot be checked: ask for the confirmation
+          throw err;
+        }
+        setModelConfirmed(false);
+        setModelAsk(false);
         setToken("");
         setAwsKeyId("");
         setAwsSecret("");
@@ -345,6 +362,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
     });
 
   const crowActiveCount = (crowRole?.active ?? 0) + (crowRole?.queued ?? 0);
+  const ravenBadge = modelBadge(info?.model_state);
+  const crowBadge = modelBadge(crowRole?.model_state);
   const crowProviderEntry = catalog.find((p) => p.name === (crowProvider || crowRole?.provider || "anthropic"));
 
   const saveRavenEffort = (nextEffort: "" | "low" | "medium" | "high" | "max") =>
@@ -364,18 +383,27 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       setCrowSaving(true);
       setSavedNotice(null);
       try {
-        const res = await api<CrowRole>("/murder/role", {
-          provider: crowProvider || crowRole?.provider || "anthropic",
-          model: crowModel.trim(),
-          limits: {
-            parallel: Math.max(1, Math.min(16, Math.round(crowParallel) || 4)),
-            calls: Math.max(1, Math.min(200, Math.round(crowCalls) || 12)),
-            tokens: Math.max(1000, Math.round(crowTokens) || 200000),
-            seconds: Math.max(10, Math.min(7200, Math.round(crowSeconds) || 900)),
-          },
-          thinking: crowThinking,
-          effort: crowEffort,
-        });
+        let res: CrowRole;
+        try {
+          res = await api<CrowRole>("/murder/role", {
+            provider: crowProvider || crowRole?.provider || "anthropic",
+            model: crowModel.trim(),
+            limits: {
+              parallel: Math.max(1, Math.min(16, Math.round(crowParallel) || 4)),
+              calls: Math.max(1, Math.min(200, Math.round(crowCalls) || 12)),
+              tokens: Math.max(1000, Math.round(crowTokens) || 200000),
+              seconds: Math.max(10, Math.min(7200, Math.round(crowSeconds) || 900)),
+            },
+            thinking: crowThinking,
+            effort: crowEffort,
+            override: crowConfirmed,
+          });
+        } catch (err) {
+          if (errorStatus(err) === 409) setCrowAsk(true);
+          throw err;
+        }
+        setCrowConfirmed(false);
+        setCrowAsk(false);
         setCrowProvider(res.provider);
         setCrowModel(res.model);
         setCrowThinking(res.thinking ?? crowThinking);
@@ -497,6 +525,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             <div className="assistant-summary-title">
               <strong>{activeEntry?.label ?? activeName}</strong>
               <span className="badge kind">{info.model || "default model"}</span>
+              {ravenBadge && (
+                <span className={`badge ${ravenBadge.cls}`} title={info.model_reason}>
+                  {ravenBadge.text}
+                </span>
+              )}
               <span className="badge kind" title="Execution runtime used for Raven (planner)">
                 {runtimeBadgeLabel(activeEntry?.runtime)}
               </span>
@@ -561,6 +594,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
               <div className="assistant-summary-title">
                 <strong>{crowRole.label ?? crowRole.provider}</strong>
                 <span className="badge kind">{crowRole.model || "default model"}</span>
+                {crowBadge && (
+                  <span className={`badge ${crowBadge.cls}`} title={crowRole.model_reason}>
+                    {crowBadge.text}
+                  </span>
+                )}
                 <span className="badge kind" title="Execution runtime used for Murder of Crows workers">
                   {runtimeBadgeLabel(crowRole.runtime ?? crowProviderEntry?.runtime)}
                 </span>
@@ -625,9 +663,9 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                 onChange={(e) => {
                   const next = e.target.value;
                   setCrowProvider(next);
-                  const entry = catalog.find((p) => p.name === next);
-                  if (entry?.suggested?.length) setCrowModel(entry.suggested[0]);
-                  else setCrowModel("");
+                  setCrowModel(next === crowRole.provider ? crowRole.model : "");
+                  setCrowConfirmed(false);
+                  setCrowAsk(false);
                 }}
               >
                 {catalog.map((p) => {
@@ -642,16 +680,24 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
               </select>
             </label>
 
-            <label className="field">
-              <span>Worker model</span>
-              <input
-                type="text"
-                value={crowModel}
-                disabled={!signedIn || crowActiveCount > 0}
-                placeholder={crowProviderEntry?.suggested?.[0] || "default"}
-                onChange={(e) => setCrowModel(e.target.value)}
-              />
-            </label>
+            <ModelField
+              title="Worker model"
+              provider={crowProvider || crowRole.provider}
+              value={crowModel}
+              onChange={(next) => {
+                setCrowModel(next);
+                setCrowConfirmed(false);
+                setCrowAsk(false);
+              }}
+              disabled={!signedIn || crowActiveCount > 0}
+              signedIn={signedIn}
+              allowDefault={!crowProviderEntry?.needs_model}
+              placeholder={crowProviderEntry?.needs_model ? "Enter model id" : "default"}
+              suggested={crowProviderEntry?.suggested ?? []}
+              confirmed={crowConfirmed}
+              onConfirm={setCrowConfirmed}
+              askConfirm={crowAsk}
+            />
 
             <label className="field">
               <span>Parallel crows</span>
@@ -738,21 +784,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             </label>
           )}
 
-          {crowProviderEntry?.suggested && crowProviderEntry.suggested.length > 0 && (
-            <div className="murder-suggested">
-              <span className="muted">Suggested:</span>
-              {crowProviderEntry.suggested.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={`chip-btn${crowModel === m ? " active" : ""}`}
-                  disabled={!signedIn || crowActiveCount > 0}
-                  onClick={() => setCrowModel(m)}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
+          {crowRole.model_state === "not_offered" && (
+            <div className="note">{crowRole.model_reason}. Choose another model and save.</div>
           )}
         </section>
       )}
@@ -1471,28 +1504,26 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           )}
 
           <div className="config-fields" style={{ marginTop: 12 }}>
-            <label className="field">
-              <span>Model ID {selected.needs_model ? "(required)" : "(optional — blank uses default)"}</span>
-              <input
-                value={modelDraft}
-                disabled={!signedIn}
-                placeholder={selected.needs_model ? (selected.suggested[0] ?? "Enter model id") : "default"}
-                onChange={(e) => setModelDraft(e.target.value)}
-              />
-            </label>
-            {selected.suggested.length > 0 && (
-              <div className="chips">
-                {!selected.needs_model && (
-                  <button type="button" disabled={!signedIn} onClick={() => setModelDraft("")}>
-                    default
-                  </button>
-                )}
-                {selected.suggested.map((s) => (
-                  <button key={s} type="button" disabled={!signedIn} onClick={() => setModelDraft(s)}>
-                    {s}
-                  </button>
-                ))}
-              </div>
+            <ModelField
+              title={`Model ${selected.needs_model ? "(required)" : "(optional: default uses the provider's own)"}`}
+              provider={selected.name}
+              value={modelDraft}
+              onChange={(next) => {
+                setModelDraft(next);
+                setModelConfirmed(false);
+                setModelAsk(false);
+              }}
+              disabled={!signedIn}
+              signedIn={signedIn}
+              allowDefault={!selected.needs_model}
+              placeholder={selected.needs_model ? "Enter model id" : "default"}
+              suggested={selected.suggested}
+              confirmed={modelConfirmed}
+              onConfirm={setModelConfirmed}
+              askConfirm={modelAsk}
+            />
+            {selected.name === activeName && info.model_state === "not_offered" && (
+              <div className="note">{info.model_reason}. Choose another model and save.</div>
             )}
           </div>
 

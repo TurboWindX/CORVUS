@@ -43,12 +43,14 @@ import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 import httpx
 from pydantic import BaseModel, Field
 
+from . import model_list
+from .augur.types import NetGuardConfig
 from .codex_cli import (
     CODEX_BEARER_ENV,
     CodexLoginFlow,
@@ -299,6 +301,29 @@ class ClaudeOAuthFlow:
         return self.status()
 
 
+# What `claude --model` takes, for the curated lists below. The aliases are the ones in the alias
+# table of code.claude.com/docs/en/model-config (read 2026-12-13), without `default` (an empty
+# model already means it) and the `[1m]` forms (a model id here has no brackets). `mythos` is NOT
+# in that table: it is kept because roles saved by earlier versions use it, and is not verified.
+# The full ids are the ones in Anthropic's model table (platform.claude.com/docs/en/about-claude/
+# models/overview, as cached 2026-11-03); the CLI takes a full model name as well as an alias.
+CLAUDE_CODE_ALIASES: tuple[str, ...] = ("opus", "sonnet", "haiku", "fable", "mythos", "best", "opusplan")
+CLAUDE_MODEL_IDS: tuple[str, ...] = (
+    "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1",
+    "claude-fable-5", "claude-mythos-5",
+    "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
+    "claude-sonnet-5-5", "claude-sonnet-5", "claude-sonnet-4-6",
+    "claude-haiku-5-5", "claude-haiku-4-5",
+)
+# Codex with a ChatGPT sign-in has no command or API that lists models (the `/model` picker is
+# interactive only). These are the ids on learn.chatgpt.com/docs/models, read 2026-12-13; that
+# page lists gpt-5.5, gpt-5.4, gpt-5.4-mini and gpt-5.3-codex-spark as retired for ChatGPT
+# sign-in and gpt-5.3-codex and gpt-5.2 as deprecated. gpt-6.3-astra is shown to some accounts only.
+CODEX_MODELS: tuple[str, ...] = (
+    "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna",
+)
+
+
 @dataclasses.dataclass(frozen=True)
 class Provider:
     """Where the Claude Code child sends the conversation.
@@ -327,6 +352,13 @@ class Provider:
     needs_model: bool = True  # whether an explicit model id is required
     runtime: Literal["claude_cli", "codex_cli", "augur_openai"] = "claude_cli"
     note: str = ""  # short operator-facing guidance shown in the Assistant tab
+    # How the models this provider offers are found (model_list.py): "curated" is the closed list
+    # in `curated`; "ollama", "v1_models", "models" and "anthropic" ask the endpoint; "none" has
+    # no list, and a model saved for it is stored as unverified.
+    listing: Literal["none", "curated", "ollama", "v1_models", "models", "anthropic"] = "none"
+    curated: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()  # names the runtime takes besides the ids an endpoint lists
+    no_list: str = ""  # for "none": why there is no list
 
 
 PROVIDERS: dict[str, Provider] = {
@@ -336,6 +368,8 @@ PROVIDERS: dict[str, Provider] = {
         third_party=False,
         category="subscription",
         suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
+        listing="curated",
+        curated=CLAUDE_CODE_ALIASES + CLAUDE_MODEL_IDS,
         needs_model=False,
         note="Uses your Claude Code subscription OAuth login. Engagement data stays within Anthropic.",
     ),
@@ -344,7 +378,9 @@ PROVIDERS: dict[str, Provider] = {
         "OpenAI Codex (ChatGPT Subscription)",
         third_party=True,
         category="subscription",
-        suggested=("gpt-5.4", "gpt-5.3-codex", "o4-mini"),
+        suggested=("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"),
+        listing="curated",
+        curated=CODEX_MODELS,
         needs_model=False,
         runtime="codex_cli",
         note="Uses your ChatGPT Plus/Pro subscription via OpenAI Codex CLI (device-code sign-in, zero shell tools) — works for both Raven and Murder of Crows.",
@@ -354,7 +390,8 @@ PROVIDERS: dict[str, Provider] = {
         "Z.ai GLM (Coding Plan)",
         third_party=True,
         category="subscription",
-        suggested=("glm-4.7", "glm-4.6", "glm-4.5-air"),
+        suggested=("glm-5.4",),  # the one id Z.ai's API introduction names (read 2026-12-13); the older ones could not be verified
+        listing="v1_models",
         base_url_env="TH_ASSISTANT_GLM_BASE_URL",
         token_env="TH_ASSISTANT_GLM_TOKEN",
         default_base_url="https://api.z.ai/api/anthropic",
@@ -365,7 +402,8 @@ PROVIDERS: dict[str, Provider] = {
         "Google Gemini (via Bridge / Proxy)",
         third_party=True,
         category="subscription",
-        suggested=("gemini-2.5-pro", "gemini-2.5-flash"),
+        suggested=("gemini-2.5-pro", "gemini-2.5-flash"),  # not verified: current Gemini ids were not confirmed
+        listing="v1_models",
         base_url_env="TH_ASSISTANT_GEMINI_BASE_URL",
         token_env="TH_ASSISTANT_GEMINI_TOKEN",
         note="Claude Code speaks the Anthropic Messages API: point this at a local LiteLLM / Gemini-to-Anthropic bridge (or use OpenRouter below). Native direct Gemini login is planned for Phase 2.",
@@ -376,6 +414,8 @@ PROVIDERS: dict[str, Provider] = {
         third_party=False,
         category="api",
         suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
+        listing="anthropic",
+        aliases=CLAUDE_CODE_ALIASES,
         token_env="TH_ASSISTANT_ANTHROPIC_API_KEY",
         default_base_url="https://api.anthropic.com",
         use_api_key=True,
@@ -387,8 +427,10 @@ PROVIDERS: dict[str, Provider] = {
         "AWS Bedrock",
         third_party=True,
         category="api",
+        no_list=("listing what an AWS account may use (ListFoundationModels, ListInferenceProfiles) needs a signed "
+                 "AWS request, which this harness does not make"),
         use_bedrock=True,
-        suggested=("us.anthropic.claude-sonnet-4-6-v1:0", "us.anthropic.claude-opus-4-6-v1:0"),
+        suggested=("us.anthropic.claude-sonnet-4-6-v1:0", "us.anthropic.claude-opus-4-6-v1:0"),  # not verified
         note="Routes Claude Code through AWS Bedrock using a Bedrock API bearer token or AWS credentials.",
     ),
     "openrouter": Provider(
@@ -396,7 +438,8 @@ PROVIDERS: dict[str, Provider] = {
         "OpenRouter",
         third_party=True,
         category="api",
-        suggested=("anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "z-ai/glm-4.7"),
+        suggested=("anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "z-ai/glm-4.7"),  # not verified: the live list replaces them
+        listing="v1_models",
         base_url_env="TH_ASSISTANT_OPENROUTER_BASE_URL",
         token_env="TH_ASSISTANT_OPENROUTER_TOKEN",
         default_base_url="https://openrouter.ai/api",
@@ -409,6 +452,7 @@ PROVIDERS: dict[str, Provider] = {
         category="local",
         local=True,
         suggested=("qwen3-coder", "qwen2.5-coder:32b", "llama3.3", "deepseek-r1:32b"),
+        listing="ollama",
         base_url_env="TH_ASSISTANT_OLLAMA_BASE_URL",
         token_env="TH_ASSISTANT_OLLAMA_TOKEN",
         default_base_url="http://host.docker.internal:11434",
@@ -422,6 +466,7 @@ PROVIDERS: dict[str, Provider] = {
         category="local",
         local=True,
         suggested=(),
+        listing="v1_models",
         base_url_env="TH_ASSISTANT_LMSTUDIO_BASE_URL",
         token_env="TH_ASSISTANT_LMSTUDIO_TOKEN",
         default_base_url="http://host.docker.internal:1234",
@@ -434,6 +479,7 @@ PROVIDERS: dict[str, Provider] = {
         third_party=True,
         category="local",
         suggested=(),
+        listing="v1_models",
         base_url_env="TH_ASSISTANT_CUSTOM_BASE_URL",
         token_env="TH_ASSISTANT_CUSTOM_TOKEN",
         note="Any self-hosted or gateway endpoint speaking the Anthropic Messages API (LiteLLM, vLLM, corporate proxy).",
@@ -443,7 +489,8 @@ PROVIDERS: dict[str, Provider] = {
         "OpenAI API (AUGUR)",
         third_party=True,
         category="api",
-        suggested=("gpt-4.1-mini", "gpt-4.1", "o4-mini"),
+        suggested=("gpt-4.1-mini", "gpt-4.1", "o4-mini"),  # not verified: the live list replaces them
+        listing="models",
         base_url_env="TH_ASSISTANT_OPENAI_BASE_URL",
         token_env="TH_ASSISTANT_OPENAI_API_KEY",
         default_base_url="https://api.openai.com/v1",
@@ -455,7 +502,8 @@ PROVIDERS: dict[str, Provider] = {
         "Google Gemini Direct (AUGUR)",
         third_party=True,
         category="api",
-        suggested=("gemini-2.5-flash", "gemini-2.5-pro"),
+        suggested=("gemini-2.5-flash", "gemini-2.5-pro"),  # not verified: the live list replaces them
+        listing="models",
         base_url_env="TH_ASSISTANT_GEMINI_API_BASE_URL",
         token_env="TH_ASSISTANT_GEMINI_API_KEY",
         default_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
@@ -469,6 +517,7 @@ PROVIDERS: dict[str, Provider] = {
         category="local",
         local=True,
         suggested=("qwen2.5:7b", "qwen3:4b", "qwen2.5-coder:32b", "llama3.3", "deepseek-r1:32b"),
+        listing="models",
         base_url_env="TH_ASSISTANT_CUSTOM_OPENAI_BASE_URL",
         token_env="TH_ASSISTANT_CUSTOM_OPENAI_TOKEN",
         default_base_url="http://host.docker.internal:8000/v1",
@@ -484,6 +533,15 @@ EFFORT_LEVELS: tuple[str, ...] = ("", "low", "medium", "high", "max")
 
 class ModelError(ValueError):
     pass
+
+
+class ModelUnverified(ModelError):
+    """The model cannot be checked against a list. Saving it needs the caller's explicit override,
+    and it is then stored as unverified."""
+
+
+MODEL_LIST_TTL_S = 300.0   # how long a list read from an endpoint answers without being read again
+MODEL_LIST_RETRY_S = 5.0   # a list younger than this is not read again because a model is missing from it
 
 
 def normalize_effort(raw: str | None) -> str:
@@ -624,6 +682,12 @@ class Brain:
         self.problem = ""
         self._stopped = False
         self.provider, self.model, self.effort = self._load_model()
+        self.model_verified = self._load_model_verified()
+        # The lists read from endpoints, by provider: (when, by the clock below; the answer).
+        self._model_lists: dict[str, tuple[float, dict]] = {}
+        self._models_clock: Callable[[], float] = time.monotonic
+        self._models_transport: httpx.AsyncBaseTransport | None = None  # a stand-in endpoint, in tests
+        self._models_resolver = None
         self._init_threads()
         if self._legacy_token_totals:
             # Old usage files summed Codex reports but kept no per-thread baseline.
@@ -969,6 +1033,15 @@ class Brain:
                 return provider, model, effort
         return "anthropic", "", ""
 
+    def _load_model_verified(self) -> bool:
+        """Whether the saved model was checked against a list when it was saved. A file written
+        before the check existed says nothing, which reads as not verified."""
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            saved = json.loads(self._model_file.read_text(encoding="utf-8"))
+            if saved.get("provider") == self.provider and saved.get("model") == self.model:
+                return bool(saved.get("verified", False))
+        return not self.model
+
     def _ready(self, provider: Provider) -> tuple[bool, str]:
         """Whether a provider can actually run, and why not."""
         if provider.name == "anthropic":
@@ -1052,10 +1125,19 @@ class Brain:
             else:
                 if self.allow_third_party or entry["ready"] or spec.name == self.provider:
                     providers.append(entry)
+        check = self.model_check(self.provider, self.model)
+        ready, reason = self._ready(PROVIDERS[self.provider])
+        if ready and check["state"] == "not_offered":
+            ready, reason = False, check["reason"]
         return {
             "provider": self.provider,
             "model": self.model,
             "effort": self.effort,
+            "model_state": check["state"],
+            "model_verified": check["verified"],
+            "model_reason": check["reason"],
+            "ready": ready,
+            "reason": reason,
             "third_party_allowed": self.allow_third_party,
             "oauth_signed_in": self._claude_oauth_signed_in(),
             "codex_signed_in": self._codex_oauth_signed_in(),
@@ -1077,16 +1159,18 @@ class Brain:
         aws_secret_access_key: str | None = None,
         activate: bool = False,
         model: str | None = None,
+        override: bool = False,
     ) -> dict:
         """Update third-party policy and/or save per-provider settings (never returns secrets)."""
         if allow_third_party is not None:
             self.allow_third_party = bool(allow_third_party)
             self._save_config()
             if not self.allow_third_party and PROVIDERS[self.provider].third_party:
-                self.provider, self.model = "anthropic", ""
+                self.provider, self.model, self.model_verified = "anthropic", "", True
                 with contextlib.suppress(OSError):
                     self._model_file.write_text(
-                        json.dumps({"provider": self.provider, "model": self.model, "effort": self.effort}),
+                        json.dumps({"provider": self.provider, "model": self.model, "effort": self.effort,
+                                    "verified": True}),
                         encoding="utf-8",
                     )
 
@@ -1135,12 +1219,141 @@ class Brain:
             else:
                 self._creds.pop(name, None)
             self._save_creds()
+            self._model_lists.pop(name, None)  # another address or key may offer other models
             if activate:
-                self.set_model(name, model if model is not None else self.model)
+                self.set_model(name, model if model is not None else self.model, override=override)
 
         return self.available()
 
-    def set_model(self, provider: str, model: str, *, effort: str | None = None) -> dict:
+    # -- which models a provider offers ----------------------------------------------------
+
+    @staticmethod
+    def _listed(spec: Provider, models: list[dict], source: str, *, at: str | None = None, error: str = "") -> dict:
+        return {"provider": spec.name, "models": models, "source": source, "checked_at": at, "error": error}
+
+    def _no_list(self, spec: Provider) -> str:
+        """Why nobody can be asked for this provider's models right now, or "" when one can."""
+        if spec.listing == "none":
+            return spec.no_list or f"{spec.label} has no model list"
+        ready, reason = self._ready(spec)  # third-party providers that are off, a missing key or address
+        return "" if ready else reason
+
+    async def list_models(self, provider_name: str | None = None, *, refresh: bool = False) -> dict:
+        """The models a provider offers: {"provider", "models": [{"id", "label"?}], "source",
+        "checked_at", "error"}. `source` is "curated" (this harness's own closed list), "live"
+        (the endpoint was asked) or "unknown" (there is no list, or it could not be read: `error`
+        says which). A list read from an endpoint answers for MODEL_LIST_TTL_S before it is read
+        again; `refresh` reads it now. Never a token or an address."""
+        name = (provider_name or self.provider).strip()
+        spec = PROVIDERS.get(name)
+        if spec is None:
+            raise ModelError(f"unknown provider: {name}")
+        if spec.listing == "curated":
+            return self._listed(spec, [{"id": model} for model in spec.curated], "curated")
+        if why := self._no_list(spec):
+            return self._listed(spec, [], "unknown", error=why)
+        now = self._models_clock()
+        held = self._model_lists.get(name)
+        if held is not None and not refresh and now - held[0] < MODEL_LIST_TTL_S:
+            return held[1]
+        base = self._resolved_base_url(spec)[0] or spec.default_base_url
+        token, _ = self._resolved_token(spec)
+        # An AUGUR provider is asked under the rule its own requests run under. A provider the
+        # Claude Code child talks to has an address the operator chose, which may be a bridge on
+        # this machine: local addresses are allowed, the always-refused and the denied ones are not.
+        guard = NetGuardConfig(denied_cidrs=self._augur_denied_cidrs(),
+                               allow_local=spec.local or spec.runtime != "augur_openai")
+        at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            models = await model_list.fetch(spec.listing, base, token, guard, transport=self._models_transport,
+                                            resolver=self._models_resolver)
+            result = self._listed(spec, models, "live", at=at)
+        except model_list.ModelListError as exc:
+            result = self._listed(spec, [], "unknown", at=at, error=str(exc))
+        self._model_lists[name] = (now, result)
+        return result
+
+    async def prepare_model(self, provider_name: str, model: str) -> None:
+        """Before a save: have a list to check the model against. One that was read a while ago
+        and does not hold this model is read once more, for a model installed since."""
+        name = (provider_name or "anthropic").strip()
+        spec = PROVIDERS.get(name)
+        if spec is None or spec.listing in ("none", "curated") or self._no_list(spec):
+            return
+        await self.list_models(name)
+        held = self._model_lists.get(name)
+        if (held is not None and self.model_check(name, model)["state"] != "verified"
+                and self._models_clock() - held[0] > MODEL_LIST_RETRY_S):
+            await self.list_models(name, refresh=True)
+
+    async def warm_models(self, *provider_names: str) -> None:
+        """Read the lists the saved choices are checked against, once, in the background."""
+        for name in dict.fromkeys(provider_names):
+            with contextlib.suppress(Exception):
+                await self.list_models(name)
+
+    def model_check(self, provider_name: str, model: str) -> dict:
+        """Is this model one the provider offers, as far as is known now? Asks nobody: it reads
+        the curated list or the list last read from the endpoint.
+
+        state "verified":    on the list (or the provider's default, an empty model);
+              "not_offered": there is a list and the model is not on it;
+              "unverified":  there is no list to check against, and `reason` says why."""
+        spec = PROVIDERS.get((provider_name or "").strip())
+        model = (model or "").strip()
+
+        def answer(state: str, source: str, reason: str = "", at: str | None = None) -> dict:
+            return {"state": state, "verified": state == "verified", "source": source, "reason": reason,
+                    "checked_at": at}
+
+        if spec is None:
+            return answer("unverified", "unknown", f"unknown provider: {provider_name}")
+        if not model:
+            if spec.needs_model:
+                return answer("unverified", "unknown", f"{spec.label} needs an explicit model id")
+            return answer("verified", "default")
+        missing = f"{model!r} is not a model {spec.label} offers"
+        if spec.listing == "curated":
+            return answer("verified", "curated") if model in spec.curated else answer("not_offered", "curated", missing)
+        if spec.listing == "none":
+            return answer("unverified", "unknown", spec.no_list or f"{spec.label} has no model list")
+        held = self._model_lists.get(spec.name)
+        if held is None:
+            return answer("unverified", "unknown", f"the model list of {spec.label} has not been read yet")
+        listed = held[1]
+        if listed["source"] != "live":
+            return answer("unverified", "unknown",
+                          f"the model list of {spec.label} could not be read: {listed['error']}", listed["checked_at"])
+        offered = {entry["id"] for entry in listed["models"]} | set(spec.aliases)
+        if spec.listing == "ollama":  # `name` and `name:latest` are one model
+            offered |= {ident.removesuffix(":latest") for ident in offered}
+            offered |= {f"{ident}:latest" for ident in offered if ":" not in ident}
+        if model in offered:
+            return answer("verified", "live", at=listed["checked_at"])
+        return answer("not_offered", "live", missing, listed["checked_at"])
+
+    def admit_model(self, provider_name: str, model: str, *, override: bool = False, kept: bool | None = None) -> bool:
+        """The rule for saving a model, for the brain and for the crows. Returns whether the model
+        is verified; raises when it may not be saved.
+
+        On the provider's list: saved, verified. A list exists and the model is not on it:
+        refused. No list to check against: refused as ModelUnverified unless the caller says
+        `override`, and then saved as unverified. `kept` is given when the provider and the model
+        are the ones already saved (an effort or a limit is what changes): nothing is refused,
+        and the model stays as verified as it was unless the list now confirms it."""
+        check = self.model_check(provider_name, model)
+        if check["state"] == "verified":
+            return True
+        if kept is not None:
+            return kept
+        if check["state"] == "not_offered":
+            raise ModelError(f"{check['reason']}. Choose one from its list, or refresh the list if it was added since.")
+        if not override:
+            raise ModelUnverified(
+                f"{model!r} cannot be checked: {check['reason']}. Confirm to save it as an unverified model.")
+        return False
+
+    def set_model(self, provider: str, model: str, *, effort: str | None = None, override: bool = False) -> dict:
         provider = (provider or "anthropic").strip()
         model = (model or "").strip()
         spec = PROVIDERS.get(provider)
@@ -1159,10 +1372,13 @@ class Brain:
         if spec.needs_model and not model:
             raise ModelError(f"{spec.label} needs an explicit model id")
         next_effort = normalize_effort(effort) if effort is not None else self.effort
-        self.provider, self.model, self.effort = provider, model, next_effort
+        unchanged = provider == self.provider and model == self.model
+        verified = self.admit_model(provider, model, override=override, kept=self.model_verified if unchanged else None)
+        self.provider, self.model, self.effort, self.model_verified = provider, model, next_effort, verified
         with contextlib.suppress(OSError):
             self._model_file.write_text(
-                json.dumps({"provider": provider, "model": model, "effort": self.effort}), encoding="utf-8"
+                json.dumps({"provider": provider, "model": model, "effort": self.effort, "verified": verified}),
+                encoding="utf-8",
             )
         return {"provider": self.provider, "model": self.model, "effort": self.effort}
 
@@ -2042,6 +2258,7 @@ class ModelBody(BaseModel):
     provider: str = Field(default="anthropic", max_length=40)
     model: str = Field(default="", max_length=200)
     effort: str | None = Field(default=None, max_length=16)
+    override: bool = False  # save a model no list can confirm, as unverified
 
 
 class ConfigBody(BaseModel):
@@ -2055,6 +2272,7 @@ class ConfigBody(BaseModel):
     aws_secret_access_key: str | None = Field(default=None, max_length=400)
     activate: bool = False
     model: str | None = Field(default=None, max_length=200)
+    override: bool = False
 
 
 class TestBody(BaseModel):
@@ -2104,9 +2322,12 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             host, _, port = core.rpartition(":")
             server = await relay(8787, host, int(port))
         await brain.probe()
+        # the lists the saved models are checked against: read beside the service, never before it
+        warm = asyncio.get_running_loop().create_task(brain.warm_models(brain.provider, murder.provider))
         try:
             yield
         finally:
+            warm.cancel()
             await oauth.cancel()
             await codex_oauth.cancel()
             await local_manager.stop()
@@ -2146,10 +2367,20 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     async def model() -> dict:
         return brain.available()
 
+    @app.get("/models")
+    async def models(provider: str = "", refresh: bool = False) -> dict:
+        try:
+            return await brain.list_models(provider[:40] or None, refresh=refresh)
+        except ModelError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
     @app.post("/model")
     async def set_model(body: ModelBody) -> dict:
+        await brain.prepare_model(body.provider, body.model)
         try:
-            brain.set_model(body.provider, body.model, effort=body.effort)
+            brain.set_model(body.provider, body.model, effort=body.effort, override=body.override)
+        except ModelUnverified as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ModelError as exc:
             raise HTTPException(400, str(exc)) from exc
         return brain.available()
@@ -2157,7 +2388,9 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     @app.post("/config")
     async def update_config(body: ConfigBody) -> dict:
         try:
-            return brain.update_config(
+            # The settings are saved first: the list a model is checked against is read from the
+            # address and with the key they hold.
+            result = brain.update_config(
                 allow_third_party=body.allow_third_party,
                 provider=body.provider,
                 base_url=body.base_url,
@@ -2166,9 +2399,16 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
                 aws_region=body.aws_region,
                 aws_access_key_id=body.aws_access_key_id,
                 aws_secret_access_key=body.aws_secret_access_key,
-                activate=body.activate,
-                model=body.model,
             )
+            if body.activate and body.provider is not None:
+                name = body.provider.strip()
+                model = body.model if body.model is not None else brain.model
+                await brain.prepare_model(name, model)
+                brain.set_model(name, model, override=body.override)
+                result = brain.available()
+            return result
+        except ModelUnverified as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ModelError as exc:
             raise HTTPException(400, str(exc)) from exc
 

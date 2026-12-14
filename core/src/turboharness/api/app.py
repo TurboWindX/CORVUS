@@ -234,6 +234,7 @@ class AssistantModelBody(BaseModel):
     provider: str = "anthropic"
     model: str = ""
     effort: str | None = None
+    override: bool = False
 
 
 class AssistantConfigBody(BaseModel):
@@ -247,6 +248,7 @@ class AssistantConfigBody(BaseModel):
     aws_secret_access_key: str | None = None
     activate: bool = False
     model: str | None = None
+    override: bool = False
 
 
 class AssistantTestBody(BaseModel):
@@ -272,6 +274,7 @@ class MurderRoleBody(BaseModel):
     limits: dict | None = None
     thinking: bool | None = None
     effort: str | None = None
+    override: bool = False
 
 
 class MurderStopBody(BaseModel):
@@ -2427,7 +2430,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/assistant/model")
     async def assistant_set_model(body: AssistantModelBody, who: str = Depends(operator)) -> dict:
-        payload: dict = {"provider": body.provider, "model": body.model}
+        payload: dict = {"provider": body.provider, "model": body.model, "override": body.override}
         if body.effort is not None:
             payload["effort"] = body.effort
         result = await assistant_call("POST", "/model", json=payload)
@@ -2439,10 +2442,17 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 "model": result.get("model"),
                 "effort": result.get("effort"),
                 "third_party": bool(active_entry.get("third_party")) if active_entry else result.get("provider") not in ("", "anthropic"),
+                "model_verified": bool(result.get("model_verified")),
             },
             operator=who,
         )
         return result
+
+    @app.get("/api/assistant/models")
+    async def assistant_models(provider: str = "", refresh: bool = False, who: str = Depends(operator)) -> dict:
+        """The models a provider offers. Operator only: a refresh asks the provider's endpoint."""
+        return await assistant_call(
+            "GET", "/models", params={"provider": provider[:40], "refresh": "true" if refresh else "false"})
 
     @app.post("/api/assistant/config")
     async def assistant_config(body: AssistantConfigBody, who: str = Depends(operator)) -> dict:
@@ -2459,6 +2469,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 "token_updated": bool(body.token) or bool(body.aws_secret_access_key),
                 "token_cleared": bool(body.clear_token),
                 "activated": bool(body.activate),
+                "model_verified": bool(result.get("model_verified")),
             },
             operator=who,
         )
@@ -2529,7 +2540,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/murder/role")
     async def murder_set_role(body: MurderRoleBody, who: str = Depends(operator)) -> dict:
-        payload: dict = {"provider": body.provider, "model": body.model}
+        payload: dict = {"provider": body.provider, "model": body.model, "override": body.override}
         if body.limits is not None:
             payload["limits"] = body.limits
         if body.thinking is not None:
@@ -2546,6 +2557,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 "thinking": res.get("thinking"),
                 "effort": res.get("effort"),
                 "ready": bool(res.get("ready")),
+                "model_verified": bool(res.get("model_verified")),
             },
             operator=who,
         )

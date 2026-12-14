@@ -45,6 +45,11 @@ export type LootKind = "password" | "hash" | "key" | "ticket" | "certificate" | 
 
 export type LootStatus = "untested" | "valid" | "invalid" | "expired" | "locked_out";
 
+export interface ModelEntry {
+  id: string;
+  label: string | null;
+}
+
 export type NmapMode = "host_discovery" | "port_scan" | "service_detection";
 
 export interface NmapRequest {
@@ -352,4 +357,12 @@ export interface LootImport {
   merged: number;
   at: string;
   by: string;
+}
+
+export interface ModelList {
+  provider: string;
+  models: ModelEntry[];
+  source: "live" | "curated" | "unknown";
+  checked_at: string | null;
+  error: string;
 }

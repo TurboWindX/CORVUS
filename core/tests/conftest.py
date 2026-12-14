@@ -855,6 +855,29 @@ def roomy_lockout(request, monkeypatch, tmp_path: Path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def any_model(request, monkeypatch):
+    """Most tests are not about which models a provider offers. For them every model is one the
+    provider offers, and no endpoint is asked for its list: the save rule runs as it ships and
+    lets every model through. This stands in for a fact (what the provider lists), put in by the
+    tests; the assistant has no setting that does this.
+
+    A test marked `real_models` gets the rule with nothing stood in: curated lists as they are,
+    and for a list read from an endpoint the test gives the brain its own stand-in transport."""
+    if request.node.get_closest_marker("real_models") is not None:
+        return
+    from turboharness import assistant, model_list
+
+    async def no_endpoint(*args, **kwargs):
+        raise model_list.ModelListError("tests ask no endpoint for its models")
+
+    monkeypatch.setattr(model_list, "fetch", no_endpoint)
+    monkeypatch.setattr(
+        assistant.Brain, "model_check",
+        lambda self, provider_name, model: {"state": "verified", "verified": True, "source": "curated",
+                                            "reason": "", "checked_at": None})
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     engagement = tmp_path / "engagement"

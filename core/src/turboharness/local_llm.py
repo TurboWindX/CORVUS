@@ -601,7 +601,10 @@ class LocalModelManager:
                     base_url=openai_url,
                     activate=False,
                 )
-                crow_role = self.murder.set_role("custom_openai", matched)
+                # The model was seen installed on this endpoint a moment ago, by its own tag list.
+                # If its OpenAI-style list cannot be read as well, it is saved as unverified.
+                await self.brain.prepare_model("custom_openai", matched)
+                crow_role = self.murder.set_role("custom_openai", matched, override=True)
             except ModelError as exc:
                 raise LocalLLMError(str(exc), status=409) from exc
             return {
@@ -616,12 +619,10 @@ class LocalModelManager:
             }
 
         try:
-            brain_state = self.brain.update_config(
-                provider="custom_openai",
-                base_url=openai_url,
-                activate=True,
-                model=matched,
-            )
+            self.brain.update_config(provider="custom_openai", base_url=openai_url, activate=False)
+            await self.brain.prepare_model("custom_openai", matched)
+            self.brain.set_model("custom_openai", matched, override=True)
+            brain_state = self.brain.available()
         except ModelError as exc:
             raise LocalLLMError(str(exc), status=409) from exc
         advisory = entry.brain_note if entry else BRAIN_LOCAL_ADVISORY
