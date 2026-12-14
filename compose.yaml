@@ -199,17 +199,17 @@ services:
 
   # --- throwaway targets, profile "lab" ------------------------------------
   lab-web:
-    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.10 } }
 
   lab-cache:
-    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.11 } }
 
   lab-idle:
-    image: alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
     command: ["sleep", "infinity"]
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.12 } }
