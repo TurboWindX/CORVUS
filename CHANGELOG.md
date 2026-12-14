@@ -17,6 +17,13 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   the pattern was written for; with a pattern in the list that check is off, the Host header is
   held by the app's own check and the Origin header by a check of core's, so a page of a site
   core does not trust still cannot call the endpoint.
+- A Codex brain or crow can call the CORVUS tools again. The Codex CLI (0.177.3) has the current
+  models call tools from JavaScript they write, run by a second program the image does not carry,
+  so every call failed while the turn was recorded as a success. CORVUS now names its tools as
+  direct function calls and keeps that program switched off and uninstalled, approves calls to
+  its own MCP server alone, switches subagents off by their own key, and has the CLI read the
+  whole workspace guide. `core/scripts/codex_fence_check.py` replays the proof that the model
+  reaches nothing but the CORVUS tools. See `docs/known-gaps.md`.
 - `mythos` is no longer offered as a model name for the Claude subscription or the Anthropic API:
   Claude Code refuses it ("There's an issue with the selected model (mythos)", seen at 2.1.332),
   and a role saved with it was shown as verified while every turn failed. `claude-mythos-5-2` is

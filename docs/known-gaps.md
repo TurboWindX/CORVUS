@@ -161,6 +161,21 @@ When a change lands, update the row in the README and the section here in the sa
 - The format of that list was read from one account at 1.5.30.
 - An MCP server added to the CLI's own configuration in the volume would be offered to it beside CORVUS's, so the runtime reports itself not ready while one is there.
 
+## Codex CLI runtime
+
+**Proven:** At CLI 0.177.3, on GPT-6.3 Astra: the model calls the CORVUS tools and reaches nothing else, with a stand-in server and on a resumed conversation; one turn against `core` in the Compose stack called two tools.
+
+**Not proven or not built:** Nothing in CORVUS stops a run whose stream shows another tool: the restriction is the CLI's settings, proven at one version. No campaign has been run on it; other Codex models were not tried.
+
+- Until 2026-12-14 a Codex brain or crow could call no tool at all in the image. The CLI's models catalog makes the current models call tools from JavaScript they write, run by a second program (`codex-code-mode-host`) that the image did not carry; the model answered that its tools were unavailable and the turn was recorded as a success.
+- CORVUS does not install that program. It names its own tools as direct function calls, switches the program off, approves calls to its own MCP server alone (headless, the CLI cancels a call it would have to ask about), and switches subagents off by their own key, since the catalog turns them on even with the feature disabled.
+- Checked live with `core/scripts/codex_fence_check.py`: asked for a shell command, a file write and read, a fetch, a web search, a subagent, the same from code and an environment variable, the model called the stand-in tool and nothing else, in a new conversation and in a resumed one. With the program installed instead (tried, not kept), the same request reached a subagent and attempted a file patch, which the CLI refused only because it could not ask.
+- The model is still told of tools it cannot use: `exec` and `wait` (its code runner, which answers "code-mode host is disabled"), and two that ask or tell a user who is not there. A model can spend a call finding that out. Every turn also starts with the CLI's notice that code mode is unavailable; CORVUS does not show it.
+- What CORVUS reads of the CLI's stream is open: a kind of item it does not know is skipped, not treated as a breach. `codex_item_problem` names such items and the live check is judged with it, but a run is not ended by it (backlog P1-5).
+- A turn in which every tool call failed is still recorded as a success when the model says so politely.
+- The CLI read only the first 32,768 bytes of the workspace guide (34,618 bytes); the limit is raised.
+- One turn against `core` in the stack (Astra, `resume_brief` and `network_status`, a correct brief) was made with the new command line from a test script, not through the Assistant tab: the stack runs the old image until it is rebuilt.
+
 ## Build reproducibility
 
 **Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest.

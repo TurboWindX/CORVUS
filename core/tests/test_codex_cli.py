@@ -16,6 +16,7 @@ from turboharness.codex_cli import (
     CODEX_DISABLED_FEATURES,
     CodexLoginFlow,
     build_codex_argv,
+    codex_item_problem,
     codex_signed_in,
     normalize_codex_event,
     parse_device_auth,
@@ -67,6 +68,56 @@ def test_build_codex_argv_hardens_sandbox_and_disables_builtin_tools():
     assert "--sandbox" not in res
     assert 'sandbox_mode="read-only"' in res
     assert res[-2:] == ["0199a0b1-1234-7000-8000-000000000001", "-"]
+
+
+def test_codex_argv_makes_corvus_tools_direct_calls_and_runs_no_code_of_the_models():
+    fresh = build_codex_argv(model="gpt-6.3-astra", mcp_url="http://core:8787/mcp", bearer_env_var=CODEX_BEARER_ENV)
+    resumed = build_codex_argv(mcp_url="http://core:8787/mcp", session_id="0199a0b1-1234-7000-8000-000000000001")
+    for argv in (fresh, resumed):
+        settings = [argv[i + 1] for i, tok in enumerate(argv) if tok == "-c"]
+        disabled = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--disable"]
+        # the CLI has nobody to ask in `exec`: the tools of the CORVUS server, and of it alone, are not put to a human
+        assert 'mcp_servers.turboharness.default_tools_approval_mode="approve"' in settings
+        assert not any(s.startswith(("approval_policy", "approvals_reviewer")) for s in settings)
+        assert sum("approval" in s for s in settings) == 1
+        # plain function calls for the CORVUS tools, and the program that would run the model's own code is off
+        assert 'features.code_mode.direct_only_tool_namespaces=["mcp__turboharness"]' in settings
+        assert {"code_mode_host", "view_image", "goals"} <= set(disabled)
+        assert "code_mode_host" in CODEX_DISABLED_FEATURES
+        # subagents are switched off by their own key: the model's catalog entry overrides the feature flag
+        assert "agents.enabled=false" in settings and "multi_agent" in disabled
+        assert 'sandbox_mode="read-only"' in settings and 'web_search="disabled"' in settings
+        # the whole workspace guide is read: the CLI's own limit cut it short
+        guide = Path(__file__).resolve().parents[2] / "operator" / "CLAUDE.md"
+        limit = next(int(s.split("=", 1)[1]) for s in settings if s.startswith("project_doc_max_bytes="))
+        assert limit >= 2 * guide.stat().st_size
+
+
+def test_the_image_does_not_carry_the_program_that_runs_the_models_code():
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
+    code = [line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")]
+    assert any("codex-x86_64-unknown-linux-musl" in line for line in code)
+    assert not any("code-mode-host" in line for line in code)
+
+
+def test_an_item_of_the_codex_stream_is_harmless_only_when_it_is_known_to_be():
+    for item in (
+        {"type": "agent_message", "text": "hello"},
+        {"type": "reasoning", "text": "..."},
+        {"type": "todo_list", "items": []},
+        {"type": "error", "message": "Code Mode is unavailable because code-mode host is disabled."},
+        {"type": "mcp_tool_call", "server": "turboharness", "tool": "resume_brief", "status": "completed"},
+    ):
+        assert codex_item_problem(item) is None, item
+    # every one of these was seen from the real CLI at 0.177.3, or is a kind its stream can carry
+    assert codex_item_problem({"type": "file_change", "changes": [{"path": "/tmp/x", "kind": "add"}]}) == "file_change"
+    assert codex_item_problem({"type": "collab_tool_call", "tool": "spawn_agent"}) == "collab_tool_call spawn_agent"
+    assert codex_item_problem({"type": "command_execution", "command": "id"}) == "command_execution"
+    assert codex_item_problem({"type": "web_search", "query": "x"}) == "web_search"
+    assert codex_item_problem({"type": "mcp_tool_call", "server": "codex", "tool": "list_mcp_resources"}) == "mcp_tool_call codex/list_mcp_resources"
+    assert codex_item_problem({"type": "mcp_tool_call", "tool": "x"}) == "mcp_tool_call ?/x"
+    assert codex_item_problem({"type": "a_kind_of_a_later_version"}) == "a_kind_of_a_later_version"
+    assert codex_item_problem({}) == "an item with no type" and codex_item_problem("text") == "an item that is not an object"
 
 
 def test_normalize_codex_events_full_turn():

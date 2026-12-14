@@ -47,7 +47,10 @@ RUN HOME=/opt/claude bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s 
     && claude --version
 # OpenAI Codex CLI (rust-v0.177.3, static musl binary pinned by SHA-256) so ChatGPT Plus/Pro
 # subscribers can sign in with `codex login --device-auth` and run Raven or Crows under the
-# same MCP-only, zero-shell guardrails as Claude Code.
+# same MCP-only, zero-shell guardrails as Claude Code. The release also holds a second program,
+# codex-code-mode-host, that runs JavaScript the model writes. It is left out on purpose: CORVUS
+# has the model call its tools as plain functions (turboharness/codex_cli.py), and a test keeps
+# this file from installing that program. Before moving the version: core/scripts/codex_fence_check.py.
 ADD --checksum=sha256:bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a \
     https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz /tmp/codex.tar.gz
 RUN mkdir -p /tmp/codex-extract \

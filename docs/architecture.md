@@ -159,3 +159,13 @@ python core/scripts/agy_fence_check.py --model <a model the account has quota fo
 ```
 
 It runs the real CLI four times against a stand-in MCP server, on a request for a shell command, a file write, a file read, a fetch, a web search and a subagent, and exits 0 only if the fenced runs attempted nothing but the MCP tool and the unfenced ones were reported as denied. It uses a little of the account's quota and writes the raw streams it saw, which are where the samples in `core/tests/fixtures/agy/` come from. If it exits 1, do not move the pin.
+
+### Moving the Codex CLI pin
+
+What a model is offered by the Codex CLI is decided by the CLI's own models catalog as much as by the flags CORVUS passes. At 0.177.3 that catalog makes the current models call every tool from JavaScript they write, run by a second program of the release (`codex-code-mode-host`), and gives them subagents, whatever the feature flags say. CORVUS does not install that program and switches it off; it names its own tools as direct function calls, approves the calls to its own MCP server alone (headless, the CLI has nobody to ask and cancels them), and switches subagents off by their own key (`build_codex_argv` in `core/src/turboharness/codex_cli.py`). A later version can move any of this, so before the archive URL and digest in `core/Dockerfile` are moved, install the new version somewhere disposable, sign in (`codex login --device-auth`), and replay the proof:
+
+```sh
+python core/scripts/codex_fence_check.py --model <a model the account may use>
+```
+
+It runs the real CLI twice against a stand-in MCP server, a new conversation and the same one resumed, on a request for a shell command, a file write, a file read, a fetch, a web search, a subagent, the same again from code, and an environment variable. It exits 0 only if the server saw its tool called, the CLI's stream held nothing but messages and calls to that server, and no file was created. It uses a little of the account's quota and leaves one small session record in the CLI's home. If it exits 1, do not move the pin.

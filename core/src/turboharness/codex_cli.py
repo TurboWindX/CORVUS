@@ -10,6 +10,14 @@ MCP-only, zero-shell guardrails as Claude Code:
   * Streamable HTTP MCP server wired strictly to CORVUS (`mcp_servers.corvus.url`) with optional
     `bearer_token_env_var="TH_CORVUS_MCP_TOKEN"` for `TH_MCP_TOKEN` or per-crow bearer leases.
   * Device-code OAuth login (`codex login --device-auth`) driven headlessly from the Assistant tab.
+  * No code of the model's is run. The CLI's own models catalog makes the current models call
+    every tool from JavaScript they write ("code mode"), run by a second program,
+    `codex-code-mode-host`, that the image does not carry and that is switched off here as well.
+    The CORVUS tools are named as direct ones instead, so the model calls them as plain
+    functions; the tools that are left for its code alone (`exec`, and through it `apply_patch`)
+    answer "code-mode host is disabled". Proven live by core/scripts/codex_fence_check.py; run it
+    again before the pinned version of the CLI is moved, since what a model is offered comes
+    from that catalog and not from these flags alone.
 """
 
 from __future__ import annotations
@@ -36,7 +44,16 @@ CODEX_DISABLED_FEATURES: tuple[str, ...] = (
     "plugins",
     "daemon_auto_start",
     "sleep_tool",
+    "code_mode_host",  # the program that runs JavaScript the model writes: never started
+    "view_image",      # reads a local file
+    "goals",
 )
+
+# The name CORVUS's MCP server has in the CLI's configuration, and so in its tool names.
+CODEX_MCP_SERVER = "turboharness"
+# How much of the workspace guide (AGENTS.md) the CLI reads. Its own limit is 32768 bytes, and it
+# cut the guide short (34618 bytes on 2026-12-14) with a warning nobody saw.
+CODEX_GUIDE_MAX_BYTES = 131072
 
 CODEX_BEARER_ENV = "TH_CORVUS_MCP_TOKEN"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -194,10 +211,20 @@ def build_codex_argv(
     argv += [
         "-c", 'sandbox_mode="read-only"',
         "-c", 'web_search="disabled"',
-        "-c", f"mcp_servers.turboharness.url={_toml_str(mcp_url)}",
+        "-c", f"mcp_servers.{CODEX_MCP_SERVER}.url={_toml_str(mcp_url)}",
+        # A call to a CORVUS tool is not put to a human by the CLI: `codex exec` has nobody to
+        # ask and cancels it. What a tool may do is decided in core, where a plan waits for the
+        # operator. This approves the tools of this one server and nothing else of the CLI's.
+        "-c", f'mcp_servers.{CODEX_MCP_SERVER}.default_tools_approval_mode="approve"',
+        # The CORVUS tools are plain function calls, whatever the model's catalog entry says
+        # about calling tools from code (see the module's note).
+        "-c", f'features.code_mode.direct_only_tool_namespaces=["mcp__{CODEX_MCP_SERVER}"]',
+        # No subagents: a model's catalog entry turns them on even with `multi_agent` disabled.
+        "-c", "agents.enabled=false",
+        "-c", f"project_doc_max_bytes={CODEX_GUIDE_MAX_BYTES}",
     ]
     if bearer_env_var:
-        argv += ["-c", f"mcp_servers.turboharness.bearer_token_env_var={_toml_str(bearer_env_var)}"]
+        argv += ["-c", f"mcp_servers.{CODEX_MCP_SERVER}.bearer_token_env_var={_toml_str(bearer_env_var)}"]
     clean_effort = (effort or "").strip().lower()
     if clean_effort:
         codex_effort = "xhigh" if clean_effort == "max" else clean_effort
@@ -366,6 +393,29 @@ def normalize_codex_event(raw: dict) -> tuple[str | None, str | None, list[dict]
         ]
 
     return None, None, []
+
+
+# The kinds of item in `codex exec --json` that stay inside the conversation.
+CODEX_INERT_ITEMS = frozenset({"agent_message", "reasoning", "todo_list", "error"})
+
+
+def codex_item_problem(item: Any) -> str | None:
+    """What one item of the CLI's stream shows the model reaching for besides a CORVUS tool, as a
+    short name, or None when it is a message or a call to a CORVUS tool. The list of harmless
+    kinds is closed: a command, a file change, a subagent, a web search, a tool of another MCP
+    server (the CLI's own `codex` server among them) and a kind this version does not write are
+    all named. The live proof (core/scripts/codex_fence_check.py) is judged with it."""
+    if not isinstance(item, dict):
+        return "an item that is not an object"
+    kind = str(item.get("type") or "")
+    if kind in CODEX_INERT_ITEMS:
+        return None
+    if kind == "mcp_tool_call":
+        server = str(item.get("server") or "")
+        return None if server == CODEX_MCP_SERVER else f"mcp_tool_call {server or '?'}/{item.get('tool') or '?'}"
+    if kind == "collab_tool_call":
+        return f"collab_tool_call {item.get('tool') or '?'}"
+    return kind or "an item with no type"
 
 
 def parse_device_auth(text: str) -> tuple[str | None, str | None]:

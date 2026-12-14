@@ -282,6 +282,7 @@ What is proven and what is not, one line an area. The detail, with how each thin
 | [Web application surface](docs/known-gaps.md#web-application-surface) | `web_probe`, `web_map` and `web_request` are proven against a loopback HTTP server and a mocked transport. | Not yet run against a real internal application. No recording proxy, browser automation, JavaScript rendering or authenticated crawling. |
 | [Share classification](docs/known-gaps.md#share-classification) | `snaffle` has run against Samba lab servers, and its NFS walk against one lab server. | Never against a Windows file server or a real domain. Kerberos login, target discovery from the directory and DFS referrals are unit-tested only. |
 | [Antigravity CLI runtime](docs/known-gaps.md#antigravity-cli-runtime) | The restriction to the CORVUS tools is proven live at CLI 1.5.30, with stand-in tools, on one model. | **Not shown to work for engagement work:** with CORVUS's real tools offered, every request was blocked by Antigravity's content safety filters, on Claude Sonnet and on Gemini 4 Neon. Google's route for such work, its allowlisted cyber models, is not built or tried. The restriction rests on CLI behaviour Google does not document. |
+| [Codex CLI runtime](docs/known-gaps.md#codex-cli-runtime) | At CLI 0.177.3 on GPT-6.3 Astra the model calls the CORVUS tools and reaches nothing else, on a stand-in server, new and resumed; one turn against `core` called two tools. | The restriction is the CLI's settings, proven at one version; no run is ended when the stream shows another tool. No campaign run; other Codex models not tried. |
 | [Build reproducibility](docs/known-gaps.md#build-reproducibility) | Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest. | `apt` packages follow the distribution, so a rebuild can differ there. |
 | [No independent audit](docs/known-gaps.md#no-independent-audit) | The enforcement is tested in this repository. | It has not been reviewed by a third party. |
 
@@ -303,7 +304,7 @@ npm run dev                                             # GUI on :5173, proxies 
 npm run build                                           # tsc --noEmit && vite build
 ```
 
-Before the pinned version of the Antigravity CLI is moved, the proof of its restriction to the CORVUS tools has to be run again: see [Moving the Antigravity CLI pin](docs/architecture.md#moving-the-antigravity-cli-pin).
+Before the pinned version of the Antigravity CLI or of the Codex CLI is moved, the proof of its restriction to the CORVUS tools has to be run again: see [Moving the Antigravity CLI pin](docs/architecture.md#moving-the-antigravity-cli-pin) and [Moving the Codex CLI pin](docs/architecture.md#moving-the-codex-cli-pin).
 
 **Documenting a change.** This README is the front page and stays short. A change that adds a capability or a limit gets one row here (the component table, [Enforced controls](#enforced-controls) or [Known gaps](#known-gaps)) and its detail goes in `docs/`: how a component works in [docs/architecture.md](docs/architecture.md), what was proven and what was not in [docs/known-gaps.md](docs/known-gaps.md). Update the row and the detail in the same commit; do not grow a row into a paragraph.
 

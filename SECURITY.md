@@ -82,12 +82,13 @@ alert by themselves.
   part of the core's `uv.lock`; Dependabot has no manifest to read. Treat each pin as reviewed when
   the image is changed and check the project's advisories at that point.
 - **Source archives pinned by commit and SHA-256**: Claude Code (`2.1.332` installer), OpenAI Codex
-  (`rust-v0.177.3`), the Google Antigravity CLI (`1.5.30`; before moving it, run
-  `core/scripts/agy_fence_check.py`, see `docs/architecture.md`, "Moving the Antigravity CLI
-  pin"), caveman (also pinned as a Git `ref` in `operator/.claude/settings.json`), krbrelayx, `renameMachine.py` from the impacket PR, adidnsdump,
-  pyGPOAbuse, Responder, ligolo-ng (`v0.9.3`, proxy and agent), and `rockyou.txt`. A checksum
-  proves the bytes have not changed; it says nothing about a newer upstream version or an advisory.
-  These need a manual version review.
+  (`rust-v0.177.3`; before moving it, run `core/scripts/codex_fence_check.py`, see
+  `docs/architecture.md`, "Moving the Codex CLI pin"), the Google Antigravity CLI (`1.5.30`; before
+  moving it, run `core/scripts/agy_fence_check.py`, see `docs/architecture.md`, "Moving the
+  Antigravity CLI pin"), caveman (also pinned as a Git `ref` in `operator/.claude/settings.json`),
+  krbrelayx, `renameMachine.py` from the impacket PR, adidnsdump, pyGPOAbuse, Responder, ligolo-ng
+  (`v0.9.3`, proxy and agent), and `rockyou.txt`. A checksum proves the bytes have not changed; it
+  says nothing about a newer upstream version or an advisory. These need a manual version review.
 - **`skills-lock.json`**: GitLab-hosted Claude skills pinned by commit. Dependabot has no ecosystem
   for this file; refresh it with the skill installer and review the new commits.
 - **`ollama/ollama:latest`** in `compose.yaml`: floating tag, no version to update. Pinning it to a
