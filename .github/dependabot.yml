@@ -71,6 +71,13 @@ updates:
     groups:
       dockerfile-images:
         patterns: ["*"]
+    ignore:
+      # The runner copies NetExec's virtual environment out of NetExec's own image, and that
+      # environment is built for one Python (3.13 on 2026-12-14): on another, the runner image
+      # does not build. The Python images move to a new minor by hand, when NetExec's has.
+      # A new digest of the same minor is still proposed.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   # image: lines in compose.yaml, compose.vpn.yaml, compose.local-llm.gpu.yaml and the lab compose
   # files. Images built from this repository are ignored; ollama/ollama:latest is floating and has

@@ -565,7 +565,7 @@ export function LiveGraph({
               }}
               fitView
               fitViewOptions={{ padding: 0.24, maxZoom: 1.0 }}
-              colorMode="dark"
+              forceColorMode="dark"
               proOptions={{ hideAttribution: false }}
               onNodeClick={(_, clicked) => {
                 if (clicked.id.startsWith("ephemeral:")) {

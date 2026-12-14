@@ -1,6 +1,6 @@
 # Build context is the repository root (see compose.yaml).
 
-FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS gui
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS gui
 WORKDIR /gui
 COPY gui/package.json gui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -123,7 +123,7 @@ CMD ["python", "-m", "turboharness", "assistant"]
 # the offensive tool is never executed at build time. Pinned by digest so the image is
 # reproducible and cannot change under us. The argv in netexec.py, kerberoast.py and
 # certipy.py is verified against NetExec v1.5.x / its certipy-ad fork.
-FROM ghcr.io/pennyw0rth/netexec:latest@sha256:e890122547098ad02aaec2c59020d6f8f36132c4e81def200f871d1e858141ca AS nxc-src
+FROM ghcr.io/pennyw0rth/netexec:latest@sha256:fb6871f347f99233dfcb334b2bb4578f462c0d73499fff9ec59e24528b42c3f9 AS nxc-src
 
 # The tools, on the bare Python image and under a stage of their own. The harness's own code goes
 # in on top of them at the very end (the runner stage below): installing the tools takes minutes,

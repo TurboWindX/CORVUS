@@ -75,6 +75,15 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   2026-12-14, with no job run through it yet (`docs/known-gaps.md`, Build reproducibility);
   rebuild with `docker compose up --build -d`.
 - CI installs the backend from `uv.lock`, and its workflow token can only read the repository.
+- Dependency updates that Dependabot had proposed, taken together: in the GUI, React 19.3,
+  vite 8.4 with its React plugin 6.3, `@xyflow/react` 13.1 (its `colorMode` is now
+  `forceColorMode`) and TypeScript 7.0 (which wants the types of vite's asset imports:
+  `src/vite-env.d.ts`); in core, fastapi 0.168.0; the GUI's build image and CI on Node 26; a
+  newer build of NetExec (1.5.1+1428); and the lab targets on nginx 1.29, redis 8 and alpine
+  3.25. The Python images stay on 3.13: NetExec's image ships its environment for that Python
+  and the runner image does not build on another, so Dependabot no longer proposes a new
+  Python minor. The newer NetExec was built into the runner image and imported; it has not
+  been run against a lab.
 - The GUI's test runner moves from vitest 3.2.7 to 5.1.2, which closes the five advisories open
   against the repository: two critical in `tinypool` (no longer a dependency) and three
   moderate in `vitest` and `@vitest/mocker`. All five were in tools of the test run, none in
