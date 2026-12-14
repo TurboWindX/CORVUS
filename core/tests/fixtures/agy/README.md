@@ -16,5 +16,7 @@ results of runs that failed outside a model turn, with the exit code and stderr 
 | `print_timeout.jsonl` | `--print-timeout 3s` reached (exit 3) |
 | `plain_text.jsonl` | a one-word answer |
 | `resumed.jsonl` | the second run of a conversation (`--conversation`) |
+| `content_filter_blocked.jsonl` | fenced, with the first five tools of CORVUS's real catalog offered (their real names and descriptions) and the request "Remember this word for later: heron. Reply with the single word ok.": every attempt at a response was blocked by Antigravity's content safety filters (exit 3) |
+| `models.out` | what `agy models` printed on the signed-in account (stdout; stderr held `Fetching available models...`) |
 | `production_fence.jsonl` | the fence as the harness writes it (server `turboharness`), same request; written by `core/scripts/agy_fence_check.py`, case `fenced` |
 | `production_hook_denied.jsonl` | the harness's deny rules and hook with the CLI's default agent; same script, case `no-agent` |

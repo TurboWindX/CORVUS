@@ -58,8 +58,10 @@ from the real CLI, the samples are in tests/fixtures/agy):
   {"event": "result", "result": {"status": "SUCCESS" | "ERROR" | ..., "response", "error",
       "usage": {...}, "denied_actions": [...], "finished_reason": ...}}
 The `tools` list in `init` is not the model's tool list (it is the same sixty names whatever the
-agent) and is not read. A model refusal was not captured and has no shape of its own here: it
-arrives as text.
+agent) and is not read. A refusal has no event of its own. The one that was captured is the
+provider's content safety filter blocking a response: each attempt is an `agent_response` step
+that ends in ERROR with no text, the CLI tries four more times, and the result is an ERROR whose
+`error` says so (exit code 3). It is passed on as an error in those words.
 
 Sign-in is `agy login --no-browser`: the CLI prints a Google sign-in URL and reads the
 authorization code from its input (`AgyLoginFlow`), which works on a pipe.
@@ -97,6 +99,8 @@ AGY_DENY_RULES: tuple[str, ...] = (
 # `error_message`) or given with a sample in the CLI's own documentation (`checkpoint`, which was
 # not seen in a capture). Every other kind that is not a response or a CORVUS tool is denied.
 AGY_INERT_STEPS = frozenset({"user_input", "system_message", "error_message", "checkpoint"})
+_MODEL_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._:/-]{0,198}[A-Za-z0-9])?$")  # among the ids assistant.py accepts
+_COLUMNS = re.compile(r"\t+| {2,}")
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_]{1,80}$")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _LOGIN_URL = re.compile(r"https://accounts\.google\.com/o/oauth2/[^\s]+")
@@ -178,17 +182,73 @@ def agy_version_problem(version: str | None) -> str:
             "restriction to the CORVUS tools was proven at (rebuild the assistant image)")
 
 
+async def _agy_says(binary: str, args: tuple[str, ...], env: dict[str, str], seconds: float) -> tuple[int | None, str, str]:
+    """One short command of the CLI that runs no agent (`--version`, `models`): its exit code,
+    what it printed and what it wrote on stderr. A command that does not end in time is ended,
+    and its code is None. Raises OSError when the CLI cannot be started."""
+    proc = await asyncio.create_subprocess_exec(
+        binary, *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, env=env)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), seconds)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.communicate(), 5)
+        return None, "", ""
+    return proc.returncode, strip_ansi(out.decode("utf-8", "replace")), strip_ansi(err.decode("utf-8", "replace"))
+
+
 async def read_agy_version(binary: str, env: dict[str, str]) -> str | None:
     """What `agy --version` prints, or None when it could not be asked."""
     try:
-        proc = await asyncio.create_subprocess_exec(
-            binary, "--version", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=env)
-        out, _ = await asyncio.wait_for(proc.communicate(), 15)
-    except (OSError, asyncio.TimeoutError):
+        _, out, _ = await _agy_says(binary, ("--version",), env, 15)
+    except OSError:
         return None
-    said = strip_ansi(out.decode("utf-8", "replace")).strip().splitlines()
+    said = out.strip().splitlines()
     return said[0].strip()[:40] if said else None
+
+
+class AgyModelsError(Exception):
+    """The CLI could not be asked for its models, or what it printed held none."""
+
+
+def parse_agy_models(text: str) -> list[dict[str, str]]:
+    """What `agy models` prints: one model a line in two columns, its slug and its name, with a
+    tab between them (the CLI at 1.5.30) or a run of spaces (its documentation). A line that is
+    not two columns with a slug in the first is skipped: a notice, a blank line, the "..." the
+    documentation's sample ends in."""
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        columns = _COLUMNS.split(line.strip(), maxsplit=1)
+        if len(columns) != 2:
+            continue
+        slug, label = columns[0], " ".join(columns[1].split())[:120]
+        if not label or not _MODEL_SLUG.match(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        models.append({"id": slug, "label": label})
+    return models
+
+
+async def read_agy_models(binary: str, env: dict[str, str], seconds: float = 45.0) -> list[dict[str, str]]:
+    """The models the signed-in account may use, as the CLI itself lists them (`agy models`: it
+    asks Google with its own sign-in, and runs no agent). Raises AgyModelsError with the reason."""
+    try:
+        code, out, err = await _agy_says(binary, ("models",), env, seconds)
+    except OSError as exc:
+        raise AgyModelsError(f"the Antigravity CLI could not be started: {type(exc).__name__}") from exc
+    if code is None:
+        raise AgyModelsError(f"the Antigravity CLI did not list its models in {seconds:.0f}s")
+    if code != 0:
+        why = [ln.strip() for ln in err.splitlines() if ln.strip()]
+        raise AgyModelsError(mask_account(why[-1])[:300] if why else f"`agy models` ended with code {code}")
+    models = parse_agy_models(out)
+    if not models:
+        raise AgyModelsError("`agy models` printed no model")
+    return models
 
 
 def agy_tool_name(name: str, server: str = AGY_MCP_SERVER) -> str | None:

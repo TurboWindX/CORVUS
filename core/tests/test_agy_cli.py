@@ -365,6 +365,42 @@ def test_a_failed_run_is_an_error_with_the_clis_own_words(case, words):
     assert state.denied == "" and len(result["result"]) <= 2000 and result["total_cost_usd"] is None
 
 
+BLOCKED = "A response attempt was blocked by content safety filters"
+
+
+def test_a_response_blocked_by_the_providers_safety_filter_is_an_error_in_its_own_words():
+    """What a refusal looks like in this stream: no text and no refusal event, but each attempt at
+    a response ending in ERROR with nothing written, and a failed result. Captured with five of
+    CORVUS's real tool descriptions offered, on a harmless request."""
+    records = sample("content_filter_blocked")
+    attempts = [r["step_update"] for r in records if r["event"] == "step_update" and r["step_update"]["step_type"] == "agent_response"]
+    assert len(attempts) == 5 and all(a["state"] == "ERROR" and a["usage"]["output_tokens"] == 0 for a in attempts)
+    state, lines, previews = read(records, "turboharness")
+    assert state.denied == "" and previews == [] and blocks(lines, "tool_use") == [] and blocks(lines, "text") == []
+    (result,) = results(lines)
+    assert (result["subtype"], result["is_error"]) == ("error", True)
+    assert BLOCKED in result["result"] and "Output retries exhausted after 4 attempts" in result["result"]
+    # the attempts were paid for: their tokens are on the lines the caps are counted from
+    spent = [line["message"]["usage"]["input_tokens"] for line in lines if line["type"] == "assistant"]
+    assert sum(spent) == result["usage"]["input_tokens"] == 22605 and result["usage"]["output_tokens"] == 0
+
+
+def test_a_blocked_turn_fails_the_brain_and_the_crow_and_is_never_a_success(home, tmp_path, monkeypatch):
+    def script(child: Child) -> None:
+        child.say(ndjson(*sample("content_filter_blocked")))
+        child.stderr.feed_data(f"error: agent executor error: generating and executing: {BLOCKED}\n".encode())
+        asyncio.get_running_loop().call_soon(child.exit, 3)
+
+    Cli(monkeypatch, script)
+    brain = an_agy_brain(tmp_path, monkeypatch)
+    play(lambda: brain._turn("brief me"))
+    done = brain.events[-1]
+    assert done["kind"] == "done" and done["ok"] is False and BLOCKED in done["error"]
+    run = crow(an_agy_flock(tmp_path / "crows", monkeypatch))
+    assert run.status == FAILED and "code 3" in run.reason and BLOCKED in run.report
+    assert run.tokens_in == 22605 and run.calls == 0
+
+
 def test_a_print_timeout_is_an_error_that_keeps_what_was_done():
     _, lines, _ = read(sample("print_timeout"))
     assert [c["name"] for c in blocks(lines, "tool_use")] == ["mcp__corvus__probe_echo"]
@@ -428,21 +464,109 @@ def test_an_mcp_server_added_to_the_home_stops_the_runtime(home):
     assert not brain.agy_dir("brain").exists()
 
 
+class Said:
+    """A short command of the CLI (`models`, `--version`) as asyncio hands it over."""
+
+    def __init__(self, out: bytes = b"", err: bytes = b"", code: int = 0, hangs: bool = False) -> None:
+        self.out, self.err, self.returncode, self.hangs, self.killed = out, err, code, hangs, False
+
+    async def communicate(self):
+        if self.hangs and not self.killed:
+            await asyncio.sleep(3600)
+        return self.out, self.err
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def an_asked_cli(monkeypatch, *answers: Said) -> list:
+    asked, left = [], list(answers)
+
+    async def spawn(*argv, **kwargs):
+        asked.append((argv[1:], kwargs))
+        return left.pop(0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    return asked
+
+
+MODELS_OUT = (SAMPLES / "models.out").read_bytes()       # `agy models` on a signed-in account, 1.5.30
+
+
+def test_the_models_are_read_from_what_the_cli_prints():
+    models = agy_cli.parse_agy_models(MODELS_OUT.decode())
+    assert len(models) == 20 and models[0] == {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}
+    assert {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"} in models
+    assert {"id": "claude-sonnet-5-5-low", "label": "Claude Sonnet 5.5 (Low)"} in models
+    # as the CLI's documentation shows it: padded with spaces, cut short with "..."
+    documented = ("gemini-4-neon-xhigh           Gemini 4 Neon (XHigh)\ngemini-3.8-flash-high         Gemini 3.8 Flash (High)\n"
+                  "...\n\ngemini-4-neon-xhigh           again\n")
+    assert agy_cli.parse_agy_models(documented) == [
+        {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"}, {"id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)"}]
+    for notice in ("Fetching available models...\n\n  \n", "Fetching...\n", "Error: not signed in\n", "models\n",
+                   "Usage: agy models [flags]\n\nList available models\n\nFlags:\n  -h      Show help\n  --help  Show help\n"):
+        assert agy_cli.parse_agy_models(notice) == [], notice
+
+
 @pytest.mark.real_models
-def test_the_provider_has_no_model_list_and_says_why(home, tmp_path):
+def test_the_model_is_checked_against_the_signed_in_accounts_own_list(home, tmp_path, monkeypatch):
     spec = PROVIDERS["antigravity"]
-    assert spec.listing == "none" and not spec.curated and "agy models" in spec.no_list
+    assert spec.listing == "agy_cli" and not spec.curated and not spec.no_list
+    monkeypatch.setenv("TH_MCP_TOKEN", "must-not-reach-the-cli")
     brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
     brain.agy, brain.agy_version = sys.executable, AGY_PROVEN_VERSION
     assert brain.model_check("antigravity", "")["state"] == "verified"            # the CLI's own default
+    assert brain.model_check("antigravity", "gemini-4-neon-high")["state"] == "unverified"   # not read yet
+
+    asked = an_asked_cli(monkeypatch, Said(MODELS_OUT, b"Fetching available models...\n"))
+    listed = asyncio.run(brain.list_models("antigravity"))
+    assert listed["source"] == "live" and len(listed["models"]) == 20 and listed["error"] == ""
+    assert asyncio.run(brain.list_models("antigravity")) is listed                 # kept: the CLI is asked once
+    ((argv, kwargs),) = asked
+    assert argv == ("models",) and "TH_MCP_TOKEN" not in kwargs["env"]
+
+    assert brain.model_check("antigravity", "claude-sonnet-5-5-low")["state"] == "verified"
+    missing = brain.model_check("antigravity", "gemini-3.8-flash-high")            # in the documentation, not on this account
+    assert missing["state"] == "not_offered" and "is not a model Google Antigravity" in missing["reason"]
+    with pytest.raises(Exception, match="is not a model"):
+        brain.set_model("antigravity", "gemini-3.8-flash-high", override=True)   # a list exists: no override past it
+    brain.set_model("antigravity", "gemini-4-neon-high")
+    assert (brain.model, brain.model_verified) == ("gemini-4-neon-high", True)
+
+
+@pytest.mark.real_models
+@pytest.mark.parametrize(("answer", "why"), [
+    (Said(b"", b"Fetching available models...\nError: not signed in; run 'agy login' to sign in\n", 1), "Error: not signed in"),
+    (Said(b"", b"Error: quota of someone.else@example.org\n", 1), "Error: quota of <account>"),
+    (Said(b"", b"", 3), "`agy models` ended with code 3"),
+    (Said(b"Fetching...\n"), "`agy models` printed no model"),
+    (Said(hangs=True), "did not list its models"),
+])
+def test_a_list_the_cli_could_not_give_leaves_the_model_unverified(home, tmp_path, monkeypatch, answer, why):
+    brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+    brain.agy, brain.agy_version = sys.executable, AGY_PROVEN_VERSION
+    an_asked_cli(monkeypatch, answer)
+    real = agy_cli.read_agy_models
+    monkeypatch.setattr("turboharness.assistant.read_agy_models", lambda binary, env: real(binary, env, 0.05))
+    listed = asyncio.run(brain.list_models("antigravity"))
+    assert listed["source"] == "unknown" and listed["models"] == [] and why in listed["error"]
+    assert answer.killed is answer.hangs                       # one that does not answer is ended, not left
     check = brain.model_check("antigravity", "gemini-4-neon-high")
-    assert check["state"] == "unverified" and "agy models" in check["reason"]
+    assert check["state"] == "unverified" and why in check["reason"]
     with pytest.raises(Exception, match="cannot be checked"):
         brain.set_model("antigravity", "gemini-4-neon-high")
     brain.set_model("antigravity", "gemini-4-neon-high", override=True)
-    assert (brain.model, brain.model_verified, brain.available()["model_verified"]) == ("gemini-4-neon-high", False, False)
-    brain.set_model("antigravity", "")
-    assert brain.model_verified is True
+    assert brain.model_verified is False and brain.available()["model_verified"] is False
+
+
+@pytest.mark.real_models
+def test_a_cli_that_is_not_signed_in_is_not_asked_for_its_models(home, tmp_path, monkeypatch):
+    (home / ".gemini" / "antigravity-cli" / agy_cli.AGY_TOKEN_FILE).unlink()
+    brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+    brain.agy, brain.agy_version = sys.executable, AGY_PROVEN_VERSION
+    asked = an_asked_cli(monkeypatch)
+    listed = asyncio.run(brain.list_models("antigravity"))
+    assert asked == [] and listed["source"] == "unknown" and "sign in with Google" in listed["error"]
 
 
 def test_a_run_directory_left_by_a_killed_service_is_removed_at_start(home, tmp_path):
@@ -497,16 +621,6 @@ def test_the_image_pins_the_version_the_fence_was_proven_at():
     assert "AGY_CLI_DISABLE_AUTO_UPDATE=true" in dockerfile
 
 
-class Version:
-    """`agy --version` as asyncio hands it over."""
-
-    def __init__(self, said: bytes) -> None:
-        self.said = said
-
-    async def communicate(self):
-        return self.said, b""
-
-
 @pytest.mark.parametrize(("said", "why"), [
     (b"1.6.0\n", "is version 1.6.0"), (b"1.5.29\n", "is version 1.5.29"), (b"", "did not say its version"),
     (b"\x1b[1m1.5.30-beta\x1b[0m\n", "is version 1.5.30-beta"),
@@ -516,7 +630,7 @@ def test_another_version_of_the_cli_is_never_started(home, tmp_path, monkeypatch
 
     async def spawn(*argv, **kwargs):
         started.append(argv)
-        return Version(said)
+        return Said(said)
 
     brain = an_agy_brain(tmp_path, monkeypatch)
     murder = workers.Murder(brain)
@@ -542,7 +656,7 @@ def test_the_proven_version_is_read_once_and_run(home, tmp_path, monkeypatch):
 
     async def spawn(*argv, **kwargs):
         assert argv[1:] == ("--version",) and "TH_MCP_TOKEN" not in kwargs["env"]
-        return Version(AGY_PROVEN_VERSION.encode() + b"\n")
+        return Said(AGY_PROVEN_VERSION.encode() + b"\n")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     argv, root = play(lambda: brain.agy_command(session_id=None))

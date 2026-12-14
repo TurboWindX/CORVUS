@@ -190,7 +190,7 @@ def test_the_subscriptions_have_closed_lists_and_ask_nobody(tmp_path):
 
 def test_every_provider_says_how_its_models_are_found():
     for name, spec in PROVIDERS.items():
-        assert spec.listing in ("none", "curated", "ollama", "v1_models", "models", "anthropic"), name
+        assert spec.listing in ("none", "curated", "ollama", "v1_models", "models", "anthropic", "agy_cli"), name
         assert bool(spec.curated) == (spec.listing == "curated"), name
         assert bool(spec.no_list) == (spec.listing == "none"), name
         for model in spec.curated + spec.aliases:

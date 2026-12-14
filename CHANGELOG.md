@@ -19,8 +19,10 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   denied at the first step that is not a CORVUS tool. A run the CLI refused without asking is
   reported as denied, never as a success. Tokens are reported; the cost of a subscription run is
   unknown, not zero. Sign-in is from the Assistant tab (a link and a pasted code).
-  `core/scripts/agy_fence_check.py` replays the proof of the fence on a signed-in CLI. Proven on
-  one model in a throwaway container; see the README's Known gaps.
+  `core/scripts/agy_fence_check.py` replays the proof of the fence on a signed-in CLI. The models
+  offered are the ones the signed-in CLI lists (`agy models`). Proven on one model in a throwaway
+  container with stand-in tools; with CORVUS's real tool descriptions offered, that model's
+  responses were blocked by Antigravity's content safety filters. See the README's Known gaps.
 - Account lockout governor (`core/src/turboharness/lockout.py`): the runner keeps a count, per
   account, of the logins it has sent, and holds every job that logs in to it, below approval. An
   account with no attempt to spare is skipped; jobs on one domain take turns; the count survives

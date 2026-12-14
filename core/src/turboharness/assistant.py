@@ -53,11 +53,13 @@ from . import model_list
 from .agy_cli import (
     AgyEvents,
     AgyLoginFlow,
+    AgyModelsError,
     agy_ambient_problem,
     agy_signed_in,
     agy_stdin,
     agy_version_problem,
     build_agy_argv,
+    read_agy_models,
     read_agy_version,
     remove_agy_workspace,
     write_agy_workspace,
@@ -365,9 +367,10 @@ class Provider:
     runtime: Literal["claude_cli", "codex_cli", "agy_cli", "augur_openai"] = "claude_cli"
     note: str = ""  # short operator-facing guidance shown in the Assistant tab
     # How the models this provider offers are found (model_list.py): "curated" is the closed list
-    # in `curated`; "ollama", "v1_models", "models" and "anthropic" ask the endpoint; "none" has
-    # no list, and a model saved for it is stored as unverified.
-    listing: Literal["none", "curated", "ollama", "v1_models", "models", "anthropic"] = "none"
+    # in `curated`; "ollama", "v1_models", "models" and "anthropic" ask the endpoint; "agy_cli"
+    # asks the Antigravity CLI, which lists what the signed-in account may use (agy_cli.py);
+    # "none" has no list, and a model saved for it is stored as unverified.
+    listing: Literal["none", "curated", "ollama", "v1_models", "models", "anthropic", "agy_cli"] = "none"
     curated: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()  # names the runtime takes besides the ids an endpoint lists
     no_list: str = ""  # for "none": why there is no list
@@ -404,12 +407,13 @@ PROVIDERS: dict[str, Provider] = {
         category="subscription",
         # each of these is in the CLI's documentation or was run; none is promised to an account
         suggested=("gemini-4-neon-high", "gemini-4-carbon-medium", "gemini-4-hydrogen-medium", "claude-sonnet-5-5-low"),
-        no_list=("the models an Antigravity account may use depend on the account and are listed only by the CLI "
-                 "itself (`agy models`), which this harness does not ask; leave the model empty for the CLI's own "
-                 "default. A model the account does not have fails the run with the CLI's list of the ones it has"),
+        listing="agy_cli",  # the models depend on the account: the signed-in CLI is asked (`agy models`)
         needs_model=False,
         runtime="agy_cli",
-        note="Uses your Google Antigravity plan via the official Antigravity CLI in headless mode (sign in with a pasted code; the CLI's own tools are removed and every run is checked) — works for both Raven and Murder of Crows. No price per run is reported.",
+        note=("Experimental. Runs the official Antigravity CLI headless on your Google Antigravity plan, with the CORVUS tools "
+              "and none of its own, for both Raven and Murder of Crows. In testing, with CORVUS's real tools offered, "
+              "Antigravity's content safety filters blocked every response on the one model tried: expect turns to fail. "
+              "No price per run is reported."),
     ),
     "glm": Provider(
         "glm",
@@ -1287,9 +1291,10 @@ class Brain:
     async def list_models(self, provider_name: str | None = None, *, refresh: bool = False) -> dict:
         """The models a provider offers: {"provider", "models": [{"id", "label"?}], "source",
         "checked_at", "error"}. `source` is "curated" (this harness's own closed list), "live"
-        (the endpoint was asked) or "unknown" (there is no list, or it could not be read: `error`
-        says which). A list read from an endpoint answers for MODEL_LIST_TTL_S before it is read
-        again; `refresh` reads it now. Never a token or an address."""
+        (the endpoint was asked, or for Antigravity its signed-in CLI) or "unknown" (there is no
+        list, or it could not be read: `error` says which). A list that was read answers for
+        MODEL_LIST_TTL_S before it is read again; `refresh` reads it now. Never a token or an
+        address."""
         name = (provider_name or self.provider).strip()
         spec = PROVIDERS.get(name)
         if spec is None:
@@ -1302,6 +1307,15 @@ class Brain:
         held = self._model_lists.get(name)
         if held is not None and not refresh and now - held[0] < MODEL_LIST_TTL_S:
             return held[1]
+        if spec.listing == "agy_cli":
+            # not an endpoint of ours to ask: the CLI asks Google itself, on its own sign-in
+            at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            try:
+                result = self._listed(spec, await read_agy_models(self.agy, self.agy_env()), "live", at=at)
+            except AgyModelsError as exc:
+                result = self._listed(spec, [], "unknown", at=at, error=str(exc))
+            self._model_lists[name] = (now, result)
+            return result
         base = self._resolved_base_url(spec)[0] or spec.default_base_url
         token, _ = self._resolved_token(spec)
         # An AUGUR provider is asked under the rule its own requests run under. A provider the
@@ -2623,6 +2637,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     @app.post("/agy/oauth/code")
     async def agy_oauth_code(body: dict) -> dict:
         # the authorization code goes to the CLI's stdin and is not kept anywhere
+        brain._model_lists.pop("antigravity", None)  # another account may be offered other models
         return await agy_oauth.submit(str(body.get("code") or ""))
 
     @app.post("/agy/oauth/cancel")
@@ -2631,6 +2646,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
 
     @app.post("/agy/oauth/logout")
     async def agy_oauth_logout() -> dict:
+        brain._model_lists.pop("antigravity", None)
         return await agy_oauth.logout()
 
     @app.post("/stop")
