@@ -856,6 +856,17 @@ def roomy_lockout(request, monkeypatch, tmp_path: Path):
 
 
 @pytest.fixture(autouse=True)
+def isolated_cli_auth(tmp_path: Path, monkeypatch):
+    """Keep tests off the host's own Codex/Claude sign-in files and env tokens, so a test
+    that needs a signed-in subscription sets one up itself instead of passing only on a
+    signed-in workstation."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-codex-home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "empty-claude-home"))
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def any_model(request, monkeypatch):
     """Most tests are not about which models a provider offers. For them every model is one the
     provider offers, and no endpoint is asked for its list: the save rule runs as it ships and

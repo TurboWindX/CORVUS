@@ -48,6 +48,13 @@ class Endpoint:
         return httpx.MockTransport(self)
 
 
+def sign_in_codex(tmp_path, monkeypatch) -> None:
+    codex_dir = tmp_path / "codex-home"
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    (codex_dir / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok"}}), encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_dir))
+
+
 def brain_at(tmp_path, endpoint: Endpoint | None = None, *, address: str = PUBLIC, **kw) -> Brain:
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
@@ -259,7 +266,8 @@ def test_an_augur_provider_is_asked_under_its_own_network_rule_and_a_bridge_may_
 
 # -- saving a model ----------------------------------------------------------------------------
 
-def test_a_model_the_subscription_does_not_offer_is_refused_for_both_roles(tmp_path):
+def test_a_model_the_subscription_does_not_offer_is_refused_for_both_roles(tmp_path, monkeypatch):
+    sign_in_codex(tmp_path, monkeypatch)
     brain = brain_at(tmp_path)
     murder = Murder(brain)
     for provider in ("anthropic", "codex"):
@@ -399,7 +407,8 @@ def test_changing_the_effort_or_a_limit_does_not_ask_for_the_model_again(tmp_pat
 
 # -- what was saved before the check existed -----------------------------------------------------
 
-def test_a_model_saved_before_the_check_loads_and_is_reported_not_ready_until_it_is_corrected(tmp_path):
+def test_a_model_saved_before_the_check_loads_and_is_reported_not_ready_until_it_is_corrected(tmp_path, monkeypatch):
+    sign_in_codex(tmp_path, monkeypatch)
     state = tmp_path / "state"
     state.mkdir()
     old_model = json.dumps({"provider": "anthropic", "model": "Astra-123123", "effort": "high"})
