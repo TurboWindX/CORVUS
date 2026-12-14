@@ -28,10 +28,11 @@ import re
 import threading
 import zipfile
 from collections import defaultdict
+from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .depot import is_text_find
+from .depot import LootItem, is_text_find
 from .evidence.log import EvidenceLog
 
 MAX_ARCHIVE = 512 * 1024 * 1024  # bytes of zip accepted
@@ -76,28 +77,36 @@ MAX_FILE_SERVER_ROWS = 256
 
 
 class DirectoryError(ValueError):
+    """Bad or unreadable collection data; `status` is the HTTP status to answer with."""
+
     def __init__(self, message: str, status: int = 422) -> None:
+        """Store the message and the HTTP status to answer with."""
         super().__init__(message)
         self.status = status
 
 
-def _results(value) -> list[dict]:
+def _results(value: dict | list | None) -> list[dict]:
     """SharpHound wraps collected lists as {"Results": [...], "Collected": bool}; older files use a bare list."""
     if isinstance(value, dict):
         value = value.get("Results")
     return [item for item in (value or []) if isinstance(item, dict)]
 
 
-def _collected(value) -> bool:
+def _collected(value: object) -> bool:
+    """Whether the collector marked a field as collected."""
     return bool(value.get("Collected")) if isinstance(value, dict) else bool(value)
 
 
-def _text(value) -> str:
+def _text(value: object) -> str:
+    """A free-text property cut to MAX_TEXT characters, or empty for None or an empty value."""
     return str(value)[:MAX_TEXT] if value not in (None, "") else ""
 
 
 class Directory:
+    """The collected directory: objects, membership, local groups, sessions and ACLs, kept in directory.json."""
+
     def __init__(self, directory: Path, evidence: EvidenceLog) -> None:
+        """Open the store under `directory`, load directory.json if it exists, and build the indexes."""
         self.path = directory / "directory.json"
         self.imports_dir = directory / "directory"
         self.evidence = evidence
@@ -116,6 +125,7 @@ class Directory:
     # -- reading a collection ------------------------------------------------
 
     def import_archive(self, content: bytes, filename: str, operator: str) -> dict:
+        """Import a SharpHound zip or JSON file; returns the import record and the current summary."""
         if not content:
             raise DirectoryError("empty file")
         if len(content) > MAX_ARCHIVE:
@@ -170,7 +180,9 @@ class Directory:
 
     @staticmethod
     def _documents(content: bytes) -> list[tuple[str, dict]]:
+        """Read the JSON documents from a SharpHound zip or a single JSON file; returns (name, document) pairs."""
         def parse(name: str, raw: bytes) -> tuple[str, dict]:
+            """Decode one file as a JSON object; raises DirectoryError when it is not valid JSON or not an object."""
             try:
                 document = json.loads(raw.decode("utf-8-sig"))
             except (UnicodeDecodeError, ValueError) as exc:
@@ -320,6 +332,7 @@ class Directory:
         return True, len(rights)
 
     def _save(self) -> None:
+        """Write the collected data to directory.json through a temporary file and replace it."""
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, separators=(",", ":")), encoding="utf-8")
         tmp.replace(self.path)
@@ -327,6 +340,7 @@ class Directory:
     # -- derived lookups -----------------------------------------------------
 
     def _index(self) -> None:
+        """Rebuild the in-memory indexes and derived sets from the collected data."""
         objects = self.data["objects"]
         parents: dict[str, set[str]] = defaultdict(set)
         for group, members in self.data["members"].items():
@@ -511,6 +525,7 @@ class Directory:
 
     @property
     def loaded(self) -> bool:
+        """Whether the collection holds any object."""
         return bool(self.data["objects"])
 
     def groups_of(self, sid: str) -> frozenset[str]:
@@ -529,9 +544,11 @@ class Directory:
         return self._groups_cache[sid]
 
     def is_tier_zero(self, sid: str) -> bool:
+        """Whether the SID is in the collected tier-zero set."""
         return sid in self._tier_zero
 
     def name(self, sid: str) -> str:
+        """A display name for a SID: the object's name, a well-known group name, or the SID itself."""
         item = self.data["objects"].get(sid)
         if item:
             return item["name"]
@@ -558,6 +575,7 @@ class Directory:
         return hits[0] if len(set(hits)) == 1 else None
 
     def find(self, wanted: str) -> str | None:
+        """Resolve a SID, name, domain\\account or sAMAccountName to exactly one object SID."""
         wanted = wanted.strip()
         if wanted.upper() in self.data["objects"]:
             return wanted.upper()
@@ -567,7 +585,7 @@ class Directory:
         hits = self._by_sam.get(account, [])
         return hits[0] if len(hits) == 1 else None
 
-    def held(self, items) -> dict[str, list[str]]:
+    def held(self, items: Iterable[LootItem]) -> dict[str, list[str]]:
         """Directory accounts the depot holds a usable secret for: {sid: [loot ids]}.
 
         Usable means a password that is known to work, a key, a ticket, an NT hash, or a
@@ -578,7 +596,7 @@ class Directory:
         """
         return {sid: opens for sid, (opens, _) in self._by_account(items).items() if opens}
 
-    def candidates(self, items) -> dict[str, list[str]]:
+    def candidates(self, items: Iterable[LootItem]) -> dict[str, list[str]]:
         """Directory accounts the depot holds only a candidate password for: {sid: [loot ids]}.
 
         Passwords read as text (depot.is_text_find) that nothing has logged in with yet. They
@@ -586,7 +604,7 @@ class Directory:
         share file does not become the first step of an attack path."""
         return {sid: found for sid, (_, found) in self._by_account(items).items() if found}
 
-    def _by_account(self, items) -> dict[str, tuple[list[str], list[str]]]:
+    def _by_account(self, items: Iterable[LootItem]) -> dict[str, tuple[list[str], list[str]]]:
         """{sid: ([loot ids that open the account], [candidate password ids])}."""
         out: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
         for item in items:
@@ -606,6 +624,7 @@ class Directory:
         return dict(out)
 
     def _account(self, account: str, realm: str) -> str | None:
+        """The unique user or computer SID for an account and realm, or None when it is not unique."""
         account, realm = account.strip().lower(), realm.strip().lower()
         if "@" in account and account in self._by_name:
             return self._by_name[account]
@@ -650,7 +669,7 @@ class Directory:
             })
         return out
 
-    def held_admins(self, items) -> list[dict]:
+    def held_admins(self, items: Iterable[LootItem]) -> list[dict]:
         """The accounts the depot holds a usable secret for that are local administrator somewhere,
         and where each is (computers by SID, domain controllers first). Nothing is revealed: held()
         reads the depot's metadata."""
@@ -700,6 +719,7 @@ class Directory:
         return {"users": kept, "total": len(kept), "by": dict(sorted(by.items()))}
 
     def _brief(self, sid: str) -> dict:
+        """The short {sid, name, type, tier_zero, enabled} view of an object, or an unknown stub."""
         item = self.data["objects"].get(sid)
         if item is None:
             return {"sid": sid, "name": sid, "type": "unknown"}
@@ -709,9 +729,11 @@ class Directory:
         }
 
     def summary(self) -> dict:
+        """Counts, name lists and domain details for the directory view."""
         objects = self.data["objects"]
 
-        def names(test, limit: int = 100) -> dict:
+        def names(test: Callable[[dict], bool], limit: int = 100) -> dict:
+            """Count and list, up to `limit`, the object names whose item satisfies `test`."""
             hits = sorted(item["name"] for item in objects.values() if test(item))
             return {"total": len(hits), "names": hits[:limit]}
 
@@ -771,6 +793,7 @@ class Directory:
         }
 
     def computer_view(self, sid: str) -> dict:
+        """The full view of a collected computer: properties, groups, sessions and rights."""
         item = self.data["objects"][sid]
         local = self.data["local"].get(sid, {})
         seen = self.data["collected"].get(sid, {})
@@ -793,6 +816,7 @@ class Directory:
         }
 
     def principal_view(self, sid: str) -> dict:
+        """The view of any collected object: computers use computer_view, other types add their fields."""
         item = self.data["objects"][sid]
         if item["t"] == "computer":
             return self.computer_view(sid)

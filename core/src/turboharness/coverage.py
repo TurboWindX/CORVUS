@@ -25,6 +25,7 @@ def _overlap_size(left: list, right: list) -> int:
 
 
 def _covers(targets: list[str], address: str) -> bool:
+    """Whether `address` falls inside any target network of the same IP version."""
     ip = ipaddress.ip_address(address)
     return any(
         ip in net
@@ -34,6 +35,7 @@ def _covers(targets: list[str], address: str) -> bool:
 
 
 def coverage_report(engine: ScopeEngine, store: Store) -> dict:
+    """Compare completed checks with scope and hosts; returns verdict, ranges, hosts, gaps and counts."""
     discovery = [c for c in store.coverage if c.check == "host_discovery"]
     port_scans = [c for c in store.coverage if c.check == "port_scan"]
     service_runs = [c for c in store.coverage if c.check == "service_detection"]

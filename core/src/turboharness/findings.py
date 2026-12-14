@@ -54,11 +54,13 @@ RACY_NS = 2_000_000_000
 
 
 class FindingError(ValueError):
-    pass
+    """A finding, retest or evidence reference the harness refused; the message is for the operator."""
 
 
 @dataclass
 class _RawEntry:
+    """One decoded raw-output file, with the file stamp it was read from and lazily built hash and lines."""
+
     stamp: tuple[int, int, int]  # modification time (ns), size, file id: what the text was read from
     settled: bool  # False: the file was too fresh, or changed under the read, to be trusted later
     text: str
@@ -67,6 +69,7 @@ class _RawEntry:
 
     @property
     def sha256(self) -> str:
+        """The SHA-256 hex digest of the decoded text, computed once."""
         if self._sha256 is None:
             self._sha256 = hashlib.sha256(self.text.encode("utf-8")).hexdigest()
         return self._sha256
@@ -97,6 +100,7 @@ class RawCache:
     """
 
     def __init__(self, max_bytes: int = RAW_CACHE_BYTES) -> None:
+        """Keep up to `max_bytes` of decoded text, dropping the least recently used."""
         self.max_bytes = max_bytes
         self.reads = 0  # times a file was read from the disk
         self.hits = 0  # times a kept text was served instead
@@ -104,6 +108,7 @@ class RawCache:
         self._lock = threading.Lock()
 
     def get(self, path: Path) -> _RawEntry:
+        """The decoded entry for a file, read again when the file changed or was fresh at the last read."""
         seen = path.stat()
         stamp = (seen.st_mtime_ns, seen.st_size, seen.st_ino)
         with self._lock:
@@ -140,14 +145,18 @@ class RawCache:
         return entry
 
     def clear(self) -> None:
+        """Drop every kept text."""
         with self._lock:
             self._entries.clear()
 
 
 class FindingService:
+    """Propose, decide and retest findings whose evidence quotes live in a step's raw output."""
+
     def __init__(
         self, store: Store, evidence: EvidenceLog, raw_dir: Path, knowledge: KnowledgePack | None = None
     ) -> None:
+        """Bind the service to its store, evidence log, raw-output directory and knowledge pack."""
         self.store = store
         self.evidence = evidence
         self.raw_dir = raw_dir
@@ -157,6 +166,7 @@ class FindingService:
     # -- raw evidence --------------------------------------------------------
 
     def _raw(self, plan_id: str, step_id: str) -> _RawEntry:
+        """The cached raw output for a completed step; raises FindingError when it is missing or unreadable."""
         if not (_ID_RE.match(plan_id) and _ID_RE.match(step_id)):
             raise FindingError("bad plan or step id")
         plan = self.store.plans.get(plan_id)
@@ -175,6 +185,7 @@ class FindingService:
             raise FindingError(f"raw output for {plan_id}/{step_id} cannot be read: {exc}") from exc
 
     def raw_text(self, plan_id: str, step_id: str) -> str:
+        """The decoded raw output of a completed step."""
         return self._raw(plan_id, step_id).text
 
     def search(self, plan_id: str, step_id: str, text: str, limit: int = 10) -> list[str]:
@@ -216,6 +227,7 @@ class FindingService:
         return refs
 
     def _check_asset(self, asset: str) -> str:
+        """Validate a discovered asset address or address:port/proto and return it canonicalized."""
         match = _ASSET_RE.match(asset.strip())
         if not match:
             raise FindingError("asset must be an address, or address:port/proto (10.0.0.5:80/tcp)")
@@ -243,6 +255,7 @@ class FindingService:
         proposed_by: str,
         references: list[str] | None = None,
     ) -> Finding:
+        """Check and store a new finding; returns it after recording the proposal in the evidence log."""
         title, description = title.strip(), description.strip()
         if not 4 <= len(title) <= 200:
             raise FindingError("title must be 4 to 200 characters")
@@ -295,6 +308,7 @@ class FindingService:
         return finding
 
     def decide(self, finding_id: str, confirm: bool, operator: str) -> Finding:
+        """Confirm or dismiss a finding; returns it after saving and recording the decision."""
         finding = self.store.findings.get(finding_id)
         if finding is None:
             raise FindingError(f"unknown finding: {finding_id}")
