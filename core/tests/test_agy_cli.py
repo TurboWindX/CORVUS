@@ -454,6 +454,14 @@ def test_an_mcp_server_added_to_the_home_stops_the_runtime(home):
     assert not ready and "github" in why
     (config / "mcp_config.json").write_text("{not json", encoding="utf-8")
     assert "not readable JSON" in agy_ambient_problem()
+    # The CLI makes this file itself, empty, when it first starts in a home (seen live on 1.5.30,
+    # right after a sign-in): an empty file configures nothing and must not stop the runtime.
+    for empty in ("", "\n", "  \n\t"):
+        (config / "mcp_config.json").write_text(empty, encoding="utf-8")
+        assert agy_ambient_problem() == ""
+    brain.agy_version = AGY_PROVEN_VERSION
+    ready, why = brain.ready_for("antigravity")
+    assert ready, why
     (config / "mcp_config.json").unlink()
     (config / "agents").mkdir()
     (config / "agents" / f"{AGY_AGENT}.md").write_text("---\nname: corvus-mcp-only\ntools: [run_command]\n---\n", encoding="utf-8")

@@ -161,9 +161,16 @@ def agy_ambient_problem() -> str:
         return f"{shadow} would stand in for the agent CORVUS defines for each run; remove it"
     path = agy_config_dir() / "mcp_config.json"
     try:
-        held = json.loads(path.read_text(encoding="utf-8"))
+        held_text = path.read_text(encoding="utf-8")
     except OSError:
         return ""
+    if not held_text.strip():
+        # The CLI makes this file itself, empty, the first time it starts in a home (seen live on
+        # 1.5.30: after the sign-in, `agy models` recreated it empty as soon as it was removed).
+        # An empty file configures nothing.
+        return ""
+    try:
+        held = json.loads(held_text)
     except ValueError:
         return f"{path} is not readable JSON; remove it"
     servers = held.get("mcpServers") if isinstance(held, dict) else None
