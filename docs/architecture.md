@@ -98,6 +98,18 @@ The worker runner and its caps live in the assistant service; `core` mints and r
 - Such a client (an editor, a second assistant) is given a token in the **Assistant** tab, under *Your own MCP client*: **Make a token** shows it once, with the entry to paste into the client's `.mcp.json`. `core` keeps its SHA-256 only (`mcp-client.token` in its data directory), so it cannot be shown again; **Replace token** ends the one in use at once, **Revoke** ends it with no successor, and both are written to the evidence log without the token. A client that brings it is served as the brain is, with or without workers running, and also where the deployment sets `TH_MCP_TOKEN`. There is one such token at a time.
 - A lease ends when its worker ends, or is revoked. One that nobody ends (the assistant service restarted) runs out by itself: a worker that has reached `core` has its run's seconds and ten minutes from its first request; one still waiting for its turn is kept for as long as the assistant service lists it, and for two hours after.
 
+### Local models
+
+Code: `core/src/turboharness/assistant_gate.py`, `local_llm.py`, `gate_client.py`
+
+Two settings of the local models are the operator's to make in the **Assistant** tab while the stack runs. Each was an environment variable and a restart.
+
+- **Models on this machine.** The assistant's firewall lets nothing through to the operator's own machine until the operator opens the ports of a model server there (Ollama 11434, LM Studio 1234, vLLM 8000). The card *Models on this machine* opens and closes them: at most eight ports, none below 1024.
+- The choice goes from `core` to `assistant-gate` over a control socket on the volume `th-assistant-gate-ctl`, which `core` and `assistant-gate` mount and `assistant` does not. The assistant shares the gate's network namespace and reaches its loopback port, where it reads the state and changes nothing.
+- The gate keeps the choice in a file beside that socket and replaces its rules in one step; when the rules cannot be put in place, the choice before it stays. Until the operator has chosen once, `TH_ASSISTANT_ALLOW_HOST_LLM` and `TH_ASSISTANT_LOCAL_PORTS` decide; after that they do not. Each change is in the evidence log.
+- **Keep a model loaded for.** How long a model of the bundled engine stays in memory after its last use. Ollama keeps that time for each loaded model, and the clients the brain and the workers use do not name one, so the assistant service names it: it looks at the loaded models every 20 seconds and gives each the operator's time once, with a request that has no prompt. A model unloaded and loaded again is given it again.
+- Set to the engine's own, nothing is asked of the engine (`OLLAMA_KEEP_ALIVE`, 2 h in `compose.yaml`). The setting is for the bundled engine only: an Ollama on the operator's machine keeps its own.
+
 ## State, evidence and findings
 
 ### Coverage & Mission

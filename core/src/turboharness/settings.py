@@ -34,6 +34,9 @@ class Settings(BaseModel):
     # The other private socket: core and the pivot-ssh container only (never gate, never runner). An
     # `ssh_tun` pivot's login goes down it; unset: only ligolo pivots can be made.
     pivot_ctl_sock: str | None = None
+    # The control socket of the assistant's own firewall (assistant_gate.py): on a volume core and
+    # assistant-gate mount and the assistant does not.
+    assistant_gate_ctl_sock: str | None = None
     # Pinned ligolo-ng proxy binary path inside the gate container.
     ligolo_proxy_bin: str = "/usr/local/bin/ligolo-proxy"
     # The assistant service (Claude Code in its own container). Unset: no chat panel.
@@ -70,6 +73,7 @@ class Settings(BaseModel):
             "TH_GATE_PORT": "gate_port",
             "TH_GATE_CTL_SOCK": "gate_ctl_sock",
             "TH_PIVOT_CTL_SOCK": "pivot_ctl_sock",
+            "TH_ASSISTANT_GATE_CTL_SOCK": "assistant_gate_ctl_sock",
             "TH_LIGOLO_PROXY": "ligolo_proxy_bin",
             "TH_ASSISTANT_URL": "assistant_url",
             "TH_ASSISTANT_BIND": "assistant_bind",

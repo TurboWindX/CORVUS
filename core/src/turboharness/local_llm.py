@@ -17,8 +17,10 @@ import ipaddress
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Literal
 from urllib.parse import urlsplit
 
@@ -36,6 +38,68 @@ BRAIN_LOCAL_ADVISORY = (
     "summarization, and file analysis). Using a local model as the main Raven planner "
     "can reduce multi-step planning accuracy and tool-calling reliability — especially below 14B."
 )
+
+
+# How long a model of the bundled engine stays loaded after its last use, when the operator sets
+# it in the GUI. Ollama keeps that time for each loaded model: it is the engine's own
+# (OLLAMA_KEEP_ALIVE) when a model is loaded by a request that names none, and a request that
+# names one replaces it until the model is unloaded (server/sched.go, read 2026-12-14). The
+# brain and the crows reach the engine through three clients that name none, so this module
+# names it for them: it looks at the loaded models every KEEP_ALIVE_TICK_S and gives each the
+# operator's time once, with a request that has no prompt. Naming it restarts the count, which
+# is why it is not done on every look.
+KEEP_ALIVE_MIN_S = 60
+KEEP_ALIVE_MAX_S = 7 * 86400
+KEEP_ALIVE_TICK_S = 20.0
+KEEP_ALIVE_SLACK_S = 30.0
+_FRACTION_RE = re.compile(r"\.(\d+)")
+
+
+def check_keep_alive(seconds: Any) -> int | None:
+    """The operator's time in seconds, None for the engine's own, or `LocalLLMError`."""
+    if seconds is None:
+        return None
+    if isinstance(seconds, bool) or not isinstance(seconds, int):
+        raise LocalLLMError("keep-alive is a whole number of seconds")
+    if not KEEP_ALIVE_MIN_S <= seconds <= KEEP_ALIVE_MAX_S:
+        raise LocalLLMError(f"keep-alive is between {KEEP_ALIVE_MIN_S} and {KEEP_ALIVE_MAX_S} seconds")
+    return seconds
+
+
+def expiry_epoch(raw: Any) -> float | None:
+    """`expires_at` of a loaded model (RFC 3339, up to nine digits of a second) as a time."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    text = _FRACTION_RE.sub(lambda m: "." + m.group(1)[:6], raw.strip(), count=1)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    return when.timestamp()
+
+
+def keep_alive_due(seconds: int, *, known: bool, changed: bool, remaining: float | None,
+                   tick: float = KEEP_ALIVE_TICK_S) -> bool:
+    """Whether a loaded model is to be given the operator's time now.
+
+    `known`: it was given this time at an earlier look and has been loaded at every look since.
+    `changed`: its expiry is not the one of the look before (it was used, or loaded again).
+    `remaining`: seconds until that expiry, None when it cannot be read.
+
+    A model unloaded and loaded again between two looks has the engine's own time back and is
+    still `known`; its expiry tells: later than the operator's time allows, or, after a use,
+    sooner than a count that started within the last look would be."""
+    if not known:
+        return True
+    if remaining is None:
+        return False
+    if remaining > seconds + KEEP_ALIVE_SLACK_S:
+        return True
+    return changed and remaining < seconds - tick - KEEP_ALIVE_SLACK_S
 
 
 class LocalLLMError(ValueError):
@@ -266,6 +330,8 @@ class LocalModelManager:
         bundled_url: str | None = None,
         host_url: str | None = None,
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        state_file: Path | None = None,
+        wall: Callable[[], float] = time.time,
     ) -> None:
         self.brain = brain
         self.murder = murder
@@ -287,6 +353,94 @@ class LocalModelManager:
         self._client_factory = client_factory or (lambda: httpx.AsyncClient(follow_redirects=False))
         self._pull_task: asyncio.Task[None] | None = None
         self._pull_state: dict[str, Any] | None = None
+        # the operator's keep-alive (None: the engine's own), and for each loaded model the expiry
+        # seen at the last look and the time it was given
+        self._state_file = state_file
+        self._wall = wall
+        self._keep_alive_s: int | None = self._load_keep_alive()
+        self._kept: dict[str, tuple[str, int]] = {}
+        self._keep_task: asyncio.Task[None] | None = None
+
+    def _load_keep_alive(self) -> int | None:
+        if self._state_file is None:
+            return None
+        try:
+            saved = json.loads(self._state_file.read_text(encoding="utf-8"))
+            return check_keep_alive(saved.get("keep_alive_s")) if isinstance(saved, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    @property
+    def keep_alive_s(self) -> int | None:
+        return self._keep_alive_s
+
+    def set_keep_alive(self, seconds: Any) -> dict[str, Any]:
+        """Keep the operator's time (None: back to the engine's own). Loaded models get it at
+        the next look; one that was given a time keeps that one until it is unloaded."""
+        clean = check_keep_alive(seconds)
+        if self._state_file is not None:
+            try:
+                self._state_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._state_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"keep_alive_s": clean}), encoding="utf-8")
+                os.replace(tmp, self._state_file)
+            except OSError as exc:
+                raise LocalLLMError(f"the setting could not be stored ({type(exc).__name__})", status=500) from exc
+        self._keep_alive_s = clean
+        self._kept.clear()
+        return self.keep_alive_view()
+
+    def keep_alive_view(self) -> dict[str, Any]:
+        return {"seconds": self._keep_alive_s, "min_seconds": KEEP_ALIVE_MIN_S, "max_seconds": KEEP_ALIVE_MAX_S,
+                "applies_to": "bundled" if "bundled" in self._endpoints else ""}
+
+    async def keep_alive_tick(self) -> list[str]:
+        """One look at the bundled engine's loaded models. Returns the models given the time."""
+        seconds = self._keep_alive_s
+        ep = self._endpoints.get("bundled")
+        if seconds is None or ep is None:
+            self._kept.clear()
+            return []
+        given: list[str] = []
+        async with self._client_factory() as client:
+            res = await client.get(f"{ep.base_url}/api/ps", timeout=3.0)
+            if res.status_code != 200:
+                return []
+            loaded: dict[str, str] = {}
+            for m in (res.json() or {}).get("models") or []:
+                if isinstance(m, dict) and m.get("name"):
+                    loaded[str(m["name"])] = str(m.get("expires_at") or "")
+            for name in [n for n in self._kept if n not in loaded]:
+                del self._kept[name]
+            now = self._wall()
+            for name, raw in loaded.items():
+                last = self._kept.get(name)
+                known = last is not None and last[1] == seconds
+                expires = expiry_epoch(raw)
+                due = keep_alive_due(
+                    seconds, known=known, changed=known and last[0] != raw,
+                    remaining=None if expires is None else expires - now)
+                if due:
+                    # no prompt: nothing is generated, the loaded model is given the time
+                    reply = await client.post(
+                        f"{ep.base_url}/api/generate",
+                        json={"model": name, "keep_alive": f"{seconds}s", "stream": False}, timeout=10.0)
+                    if reply.status_code != 200:
+                        continue                      # not given: it is tried again at the next look
+                    given.append(name)
+                self._kept[name] = (raw, seconds)
+        return given
+
+    async def _keep_alive_loop(self) -> None:
+        while True:
+            with contextlib.suppress(Exception):      # an engine that is down is looked at again
+                await self.keep_alive_tick()
+            await asyncio.sleep(KEEP_ALIVE_TICK_S)
+
+    def start(self) -> None:
+        """Start looking at the loaded models. Called once, by the assistant service."""
+        if self._keep_task is None or self._keep_task.done():
+            self._keep_task = asyncio.get_running_loop().create_task(self._keep_alive_loop())
 
     def _endpoint(self, endpoint_id: str | None) -> LocalEndpoint:
         if endpoint_id:
@@ -428,6 +582,7 @@ class LocalModelManager:
             "catalog": catalog_views,
             "custom_installed": custom_installed,
             "pull": dict(self._pull_state) if self._pull_state else None,
+            "keep_alive": self.keep_alive_view(),
             "brain_local_advisory": BRAIN_LOCAL_ADVISORY,
             "brain_is_local": brain_is_local,
             "crow_is_local": crow_is_local,
@@ -638,6 +793,11 @@ class LocalModelManager:
         }
 
     async def stop(self) -> None:
+        if self._keep_task is not None:
+            self._keep_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._keep_task
+            self._keep_task = None
         await self.cancel_pull()
 
 
@@ -649,6 +809,10 @@ class PullBody(BaseModel):
 class DeleteBody(BaseModel):
     model: str = Field(min_length=1, max_length=128)
     endpoint: str | None = Field(default=None, max_length=20)
+
+
+class KeepAliveBody(BaseModel):
+    seconds: int | None = None
 
 
 class UseBody(BaseModel):
@@ -680,6 +844,13 @@ def mount(app: FastAPI, manager: LocalModelManager) -> None:
     async def local_llm_delete(body: DeleteBody) -> dict[str, Any]:
         try:
             return await manager.delete_model(body.model, endpoint=body.endpoint)
+        except LocalLLMError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+
+    @app.post("/local-llm/keep-alive")
+    async def local_llm_keep_alive(body: KeepAliveBody) -> dict[str, Any]:
+        try:
+            return manager.set_keep_alive(body.seconds)
         except LocalLLMError as exc:
             raise HTTPException(exc.status, str(exc)) from exc
 

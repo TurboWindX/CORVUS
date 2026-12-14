@@ -803,6 +803,8 @@ export interface LocalLLMStatus {
   catalog: LocalCatalogModel[];
   custom_installed: LocalCustomInstalledModel[];
   pull: LocalPullState | null;
+  /** How long a model of the bundled engine stays loaded (localModels.ts). */
+  keep_alive?: { seconds: number | null; min_seconds: number; max_seconds: number; applies_to: string };
   brain_local_advisory?: string;
   brain_is_local?: boolean;
   crow_is_local?: boolean;

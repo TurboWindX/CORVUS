@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, CrowRole, errorStatus, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { HostModelsCard, KeepAliveField } from "./HostModels";
+import { keepAliveLabel } from "./localModels";
 import { McpClientCard } from "./McpClientCard";
 import { ModelField } from "./ModelField";
 import { modelBadge } from "./modelChoice";
@@ -546,6 +548,17 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       }
     });
 
+  const setKeepAlive = (seconds: number | null) =>
+    act(async () => {
+      await api("/local-llm/keep-alive", { seconds });
+      await localPoll.refresh();
+      setSavedNotice(
+        seconds === null
+          ? "Local models stay loaded for the engine's own time again."
+          : `Local models now stay loaded for ${keepAliveLabel(seconds)} after their last use.`,
+      );
+    });
+
   const cancelLocalPull = () =>
     act(async () => {
       setLocalBusy("cancel");
@@ -943,6 +956,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             {" "}For NVIDIA GPU acceleration in Docker, start with <code>docker compose -f compose.yaml -f compose.local-llm.gpu.yaml up</code>.
           </div>
 
+          <KeepAliveField keepAlive={localInfo.keep_alive} signedIn={signedIn} onSet={(s) => void setKeepAlive(s)} />
+
           {/* Active / recent download progress */}
           {localInfo.pull && (localInfo.pull.status === "pulling" || localInfo.pull.status === "error") && (
             <div className={`local-pull-box${localInfo.pull.status === "error" ? " is-error" : ""}`}>
@@ -1183,6 +1198,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           </form>
         </section>
       )}
+
+      <HostModelsCard act={act} signedIn={signedIn} />
 
       {/* Third-party data boundary opt-in */}
       <section className="card assistant-policy">

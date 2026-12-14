@@ -180,6 +180,18 @@ When a change lands, update the row in the README and the section here in the sa
 - The CLI read only the first 32,768 bytes of the workspace guide (34,618 bytes); the limit is raised.
 - The turns against `core` in the stack (Astra, `resume_brief` and `network_status`, a correct brief each time) were made from a test script with the new code, the last one through the brain's own loop, and none through the Assistant tab: the stack runs the old image until it is rebuilt.
 
+## Local models
+
+**Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes; the keep-alive against a stand-in for Ollama's scheduler.
+
+**Not proven or not built:** Neither has run in the stack. The control socket between `core` and `assistant-gate`, and the keep-alive against a real Ollama, are untested.
+
+- The control socket needs the stack rebuilt (`docker compose up --build -d`): a stack from before it says so in the card and changes nothing.
+- The socket is made by `assistant-gate` as root and opened to `core`'s user with mode 666 on a volume of the two, the way `gate`'s is. That it works for this pair of containers has not been seen.
+- What the keep-alive relies on was read in Ollama's source on 2026-12-14 (`server/sched.go`): a loaded model keeps the time of the last request that named one, and a request with no prompt names it without generating. An Ollama that changes this would make the setting do nothing, or restart the count more often; neither is detected.
+- Giving a model the time restarts its count once per load.
+- An open port reaches whatever listens there on the operator's machine, not only a model server. `core` refuses ports below 1024 and more than eight; it cannot tell what a port serves.
+
 ## Build reproducibility
 
 **Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest.

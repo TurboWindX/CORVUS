@@ -4993,3 +4993,38 @@ table.scope td {
   border-radius: 6px;
   padding: 8px;
 }
+
+/* Models on the operator's machine, and the keep-alive of the bundled engine (HostModels) */
+.host-models-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.host-models-card .config-actions {
+  margin-top: 0;
+  align-items: center;
+}
+
+.host-models-ports {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-models-ports input {
+  width: 190px;
+}
+
+.local-keep-alive {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  font-size: 12.5px;
+}
+
+.local-keep-alive select {
+  width: auto;
+}

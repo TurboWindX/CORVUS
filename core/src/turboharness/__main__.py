@@ -74,10 +74,43 @@ def main() -> None:
         # reached by the core only, on the network the two share
         uvicorn.run(create_assistant_app(), host=settings.assistant_bind, port=settings.assistant_port, log_level="warning")
     elif role == "assistant-gate":
-        from .assistant_gate import ASSISTANT_GATE_PORT, create_assistant_gate_app
+        import asyncio
+        import os
+        from pathlib import Path
+        from .assistant_gate import (ASSISTANT_GATE_PORT, HOST_LLM_STATE, AssistantGate, create_assistant_gate_app,
+                                     create_assistant_gate_ctl_app)
 
-        # loopback only: the assistant shares this network namespace, nobody else does
-        uvicorn.run(create_assistant_gate_app(), host="127.0.0.1", port=ASSISTANT_GATE_PORT, log_level="warning")
+        ctl = os.environ.get("TH_ASSISTANT_GATE_CTL_SOCK", "").strip()
+        if not ctl:
+            # loopback only: the assistant shares this network namespace, nobody else does
+            uvicorn.run(create_assistant_gate_app(), host="127.0.0.1", port=ASSISTANT_GATE_PORT, log_level="warning")
+        else:
+            # The control socket is on a volume `core` mounts and `assistant` does not: the operator's
+            # choice of host ports comes over it, and is kept in a file beside it.
+            ctl_path = Path(ctl)
+            ctl_path.parent.mkdir(parents=True, exist_ok=True)
+            if ctl_path.exists():
+                ctl_path.unlink()
+            assistant_gate = AssistantGate(state_path=ctl_path.parent / HOST_LLM_STATE)
+            status_app = create_assistant_gate_app(assistant_gate)
+            control_app = create_assistant_gate_ctl_app(assistant_gate)
+
+            async def _serve_gate() -> None:
+                status_srv = uvicorn.Server(
+                    uvicorn.Config(status_app, host="127.0.0.1", port=ASSISTANT_GATE_PORT, log_level="warning")
+                )
+                control_srv = uvicorn.Server(uvicorn.Config(control_app, uds=str(ctl_path), log_level="warning"))
+
+                async def _open_sock() -> None:
+                    for _ in range(50):
+                        if ctl_path.exists():
+                            os.chmod(ctl_path, 0o666)  # core is another uid; the volume is core's and this gate's only
+                            return
+                        await asyncio.sleep(0.1)
+
+                await asyncio.gather(status_srv.serve(), control_srv.serve(), _open_sock())
+
+            asyncio.run(_serve_gate())
     elif role == "assistant-gate-check":
         import json
         import sys

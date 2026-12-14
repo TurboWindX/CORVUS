@@ -13,9 +13,14 @@ What `assistant-gate` allows out of the assistant container:
    that IP and port, never `runner` or any other port on `core`.
 4. Optional host-local LLM endpoints (`host.docker.internal`) on explicitly allowlisted TCP ports
    (`11434` Ollama, `1234` LM Studio, `8000` vLLM, configurable via `TH_ASSISTANT_LOCAL_PORTS`).
-   Off unless `TH_ASSISTANT_ALLOW_HOST_LLM=1`: the assistant is steered by text that comes off
+   Off unless the operator turns it on: the assistant is steered by text that comes off
    targets, and this is a channel from it to whatever listens on those ports of the operator's
    own machine. Turn it on when the Crow runs on a model on the host, and name its ports.
+   The operator does that in the GUI (Assistant tab): `core` sends the choice over a control
+   socket on a volume the `assistant` container does not mount, and this gate keeps it in a
+   file beside that socket. Until the operator has chosen, `TH_ASSISTANT_ALLOW_HOST_LLM=1` and
+   `TH_ASSISTANT_LOCAL_PORTS` decide, as before. The assistant shares this network namespace
+   and reaches the loopback port below: it reads the state there and can change nothing.
 5. DNS (UDP/TCP 53) and HTTPS (TCP 443) to **public** IP addresses ONLY — all private RFC1918,
    link-local/cloud-metadata (`169.254.0.0/16`), CGNAT, loopback, and IPv4-mapped IPv6 ranges are
    dropped before the public HTTPS rule so a compromised assistant cannot reach lab/client targets,
@@ -34,12 +39,50 @@ import socket
 import subprocess
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
 TABLE = "th_assistant_egress"
 ASSISTANT_GATE_PORT = 8793
 DEFAULT_LOCAL_LLM_PORTS: tuple[int, ...] = (11434, 1234, 8000)
+# What the operator may open from the GUI: a few ports, none of them a system port. A model
+# server listens above 1024; SSH, SMB and the like do not, and are not what this is for.
+HOST_LLM_MAX_PORTS = 8
+HOST_LLM_MIN_PORT = 1024
+HOST_LLM_STATE = "host-llm.json"
+
+
+class HostLLMError(ValueError):
+    """The operator's choice was refused, or could not be put in place."""
+
+
+def check_operator_ports(ports) -> tuple[int, ...]:
+    """The ports of a choice made in the GUI, in order and once each, or `HostLLMError`."""
+    clean: set[int] = set()
+    for raw in ports or ():
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise HostLLMError(f"not a port: {raw!r}")
+        if not HOST_LLM_MIN_PORT <= raw <= 65535:
+            raise HostLLMError(f"port {raw} is outside {HOST_LLM_MIN_PORT}-65535")
+        clean.add(raw)
+    if len(clean) > HOST_LLM_MAX_PORTS:
+        raise HostLLMError(f"at most {HOST_LLM_MAX_PORTS} ports")
+    return tuple(sorted(clean))
+
+
+def read_host_llm(path: Path | None) -> tuple[bool, tuple[int, ...]] | None:
+    """The operator's saved choice, or None when there is none that can be read as one."""
+    if path is None:
+        return None
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict) or not isinstance(saved.get("allow"), bool):
+            return None
+        return saved["allow"], check_operator_ports(saved.get("ports"))
+    except (OSError, ValueError):
+        return None
 
 _PRIVATE_V4 = (
     "0.0.0.0/8",
@@ -231,10 +274,16 @@ def _blocked_packets() -> int | None:
 class AssistantGate:
     """Applies and reports the assistant container's `nftables` egress lock."""
 
-    def __init__(self, *, apply_fn=_apply_nft, counter_fn=_blocked_packets) -> None:
+    def __init__(self, *, apply_fn=_apply_nft, counter_fn=_blocked_packets, state_path: Path | None = None,
+                 resolve_fn=resolve_host_llm_ips) -> None:
         self._apply_fn = apply_fn
         self._counter_fn = counter_fn
+        self._resolve_fn = resolve_fn
+        self._state_path = state_path
         self._lock = threading.Lock()
+        self._choice_lock = threading.Lock()
+        self.host_llm_allowed = False
+        self.host_llm_source = "environment"
         self.locked = False
         self.problem = ""
         self.core_ip = ""
@@ -255,9 +304,16 @@ class AssistantGate:
                     self.local_llm_ip, self.local_llm_port = parse_addr_port(raw_local_llm, 11434)
                 else:
                     self.local_llm_ip, self.local_llm_port = "", 11434
-                allow_host = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "0").strip().lower() in ("1", "true", "yes")
-                self.host_llm_ports = parse_local_ports(os.environ.get("TH_ASSISTANT_LOCAL_PORTS"))
-                self.host_llm_ips = resolve_host_llm_ips() if allow_host else ()
+                saved = read_host_llm(self._state_path)
+                if saved is not None:        # the operator has chosen: the environment no longer decides
+                    allow_host, self.host_llm_ports = saved
+                    self.host_llm_source = "operator"
+                else:
+                    allow_host = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "0").strip().lower() in ("1", "true", "yes")
+                    self.host_llm_ports = parse_local_ports(os.environ.get("TH_ASSISTANT_LOCAL_PORTS"))
+                    self.host_llm_source = "environment"
+                self.host_llm_allowed = allow_host
+                self.host_llm_ips = tuple(self._resolve_fn()) if allow_host else ()
                 text = assistant_ruleset(
                     core_ip=self.core_ip,
                     core_port=self.core_port,
@@ -280,10 +336,51 @@ class AssistantGate:
                 self.problem = ""
             return self.status()
 
+    def set_host_llm(self, allow: bool, ports) -> dict:
+        """Put the operator's choice in place and keep it. The rules are replaced in one step; if
+        they cannot be, the choice before this one is put back and the error says why."""
+        if self._state_path is None:
+            raise HostLLMError("this gate keeps no choice of the operator's (no control socket)")
+        clean = check_operator_ports(ports)
+        if allow and not clean:
+            raise HostLLMError("name at least one port")
+        with self._choice_lock:
+            try:
+                before = self._state_path.read_bytes()
+            except OSError:
+                before = None
+            self._write_choice(json.dumps({"allow": bool(allow), "ports": list(clean)}).encode("utf-8"))
+            state = self.apply()
+            if not state["locked"]:
+                problem = state["problem"]
+                self._write_choice(before)
+                self.apply()
+                raise HostLLMError(f"the rules could not be changed: {problem}")
+            return state
+
+    def _write_choice(self, data: bytes | None) -> None:
+        path = self._state_path
+        try:
+            if data is None:
+                path.unlink(missing_ok=True)
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise HostLLMError(f"the choice could not be stored ({type(exc).__name__})") from exc
+
     def status(self) -> dict:
         return {
             "locked": self.locked,
             "problem": self.problem,
+            "host_llm_allowed": self.host_llm_allowed,
+            "host_llm_source": self.host_llm_source,
             "core": f"{self.core_ip}:{self.core_port}" if self.core_ip else "",
             "local_llm": f"{self.local_llm_ip}:{self.local_llm_port}" if self.local_llm_ip else "",
             "host_llm_ips": list(self.host_llm_ips),
@@ -293,8 +390,33 @@ class AssistantGate:
         }
 
 
-def create_assistant_gate_app() -> FastAPI:
-    gate = AssistantGate()
+class HostLLMBody(BaseModel):
+    allow: bool
+    ports: list[int] = Field(default_factory=list, max_length=64)
+
+
+def create_assistant_gate_ctl_app(gate: AssistantGate) -> FastAPI:
+    """What `core` reaches over the control socket, and nobody else: the one thing about this
+    gate that the operator may change while it runs."""
+    app = FastAPI(title="CORVUS Assistant Egress Gate control", docs_url=None, redoc_url=None)
+
+    @app.get("/host-llm")
+    def host_llm() -> dict:
+        return gate.status()
+
+    @app.post("/host-llm")
+    def set_host_llm(body: HostLLMBody) -> dict:
+        try:
+            return gate.set_host_llm(body.allow, body.ports)
+        except HostLLMError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    return app
+
+
+def create_assistant_gate_app(gate: AssistantGate | None = None) -> FastAPI:
+    if gate is None:
+        gate = AssistantGate()
     gate.apply()
     app = FastAPI(title="CORVUS Assistant Egress Gate", docs_url=None, redoc_url=None)
     app.state.gate = gate

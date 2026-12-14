@@ -77,6 +77,15 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Added
 
+- Two settings of the local models are made in the **Assistant** tab, where each was an
+  environment variable and a restart. *Models on this machine* opens and closes the ports of a
+  model server on the operator's own machine (Ollama, LM Studio, vLLM) in the assistant's
+  firewall: core sends the choice to `assistant-gate` over a control socket on a volume the
+  assistant container does not mount, at most eight ports and none below 1024, each change in
+  the evidence log. `TH_ASSISTANT_ALLOW_HOST_LLM` and `TH_ASSISTANT_LOCAL_PORTS` decide only
+  until the operator has chosen once. *Keep a model loaded for* sets how long a model of the
+  bundled engine stays in memory after its last use, with no restart of the engine. Neither has
+  run in the stack yet (docs/known-gaps.md).
 - A token for an MCP client of the operator's own (an editor, a second assistant), made in the
   **Assistant** tab under *Your own MCP client*: no environment variable. It is shown once,
   with the entry for the client's `.mcp.json`; core keeps its SHA-256 only. **Replace token**

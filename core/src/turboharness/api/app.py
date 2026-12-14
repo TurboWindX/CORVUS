@@ -22,12 +22,14 @@ from starlette.responses import PlainTextResponse
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .. import __version__, plugins as plugin_sdk
+from ..assistant_gate import HostLLMError, check_operator_ports
 from ..auth import AuthError
 from ..autonomy import AutonomyError, MandateRequest
 from ..depot import DepotError
 from ..engagements import EngagementError
 from ..exploration import ExplorationError, build_exploration_graph, record_exploration_note
 from ..findings import FindingError
+from ..gate_client import GateClientError
 from ..intel import IntelError
 from ..lab_ludus import LabError, LudusLab, lab_engagement_name
 from ..mission import mission_report
@@ -324,6 +326,16 @@ class LocalLLMUseBody(BaseModel):
     model: str
     role: str
     endpoint: str | None = None
+
+
+class LocalLLMKeepAliveBody(BaseModel):
+    # seconds a model of the bundled engine stays loaded after its last use; None: the engine's own
+    seconds: int | None = None
+
+
+class HostLLMBody(BaseModel):
+    allow: bool
+    ports: list[int] = Field(default_factory=list, max_length=64)
 
 
 class EngagementSaveBody(BaseModel):
@@ -971,9 +983,10 @@ class McpOriginCheck:
         await self.app(scope, receive, send)
 
 
-def create_app(settings: Settings | None = None, runner: Runner | None = None, gate=None) -> FastAPI:
+def create_app(settings: Settings | None = None, runner: Runner | None = None, gate=None,
+               assistant_gate=None) -> FastAPI:
     settings = settings or Settings.from_env()
-    harness = Harness(settings, runner=runner, gate=gate)
+    harness = Harness(settings, runner=runner, gate=gate, assistant_gate=assistant_gate)
 
     expected_mcp = settings.mcp_token
     brain_mcp_token = expected_mcp or secrets.token_urlsafe(32)
@@ -2821,6 +2834,49 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         )
         return {"ok": True}
 
+    # -- Models on the operator's own machine: the one opening in the assistant's firewall that
+    # the operator may change while the stack runs (assistant_gate.py). core asks the gate over a
+    # socket the assistant container does not have.
+
+    def host_llm_view(state: dict) -> dict:
+        return {
+            "available": True,
+            "reason": "",
+            "allowed": bool(state.get("host_llm_allowed")),
+            "ports": [int(p) for p in state.get("host_llm_ports") or []],
+            "addresses": [str(a) for a in state.get("host_llm_ips") or []],
+            "source": str(state.get("host_llm_source") or ""),
+            "locked": bool(state.get("locked")),
+            "problem": str(state.get("problem") or ""),
+        }
+
+    @app.get("/api/assistant/host-llm")
+    async def host_llm_state(who: str = Depends(operator)) -> dict:
+        try:
+            return host_llm_view(await harness.assistant_gate.host_llm())
+        except GateClientError as exc:
+            return {"available": False, "reason": str(exc)[:300], "allowed": False, "ports": [], "addresses": [],
+                    "source": "", "locked": False, "problem": ""}
+
+    @app.post("/api/assistant/host-llm")
+    async def host_llm_set(body: HostLLMBody, who: str = Depends(operator)) -> dict:
+        try:
+            ports = list(check_operator_ports(body.ports))
+        except HostLLMError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if body.allow and not ports:
+            raise HTTPException(400, "name at least one port")
+        try:
+            view = host_llm_view(await harness.assistant_gate.set_host_llm(body.allow, ports))
+        except GateClientError as exc:
+            raise HTTPException(502, str(exc)[:300]) from exc
+        harness.evidence.append(
+            "assistant_host_llm_changed",
+            {"allowed": view["allowed"], "ports": view["ports"], "addresses": view["addresses"]},
+            operator=who,
+        )
+        return view
+
     # -- Local Models (one-click Ollama management & activation) --
 
     @app.get("/api/local-llm/status")
@@ -2860,6 +2916,12 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             {"model": res.get("model"), "endpoint": res.get("endpoint")},
             operator=who,
         )
+        return res
+
+    @app.post("/api/local-llm/keep-alive")
+    async def local_llm_keep_alive(body: LocalLLMKeepAliveBody, who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/local-llm/keep-alive", json={"seconds": body.seconds}, timeout=15.0)
+        harness.evidence.append("local_llm_keep_alive_set", {"seconds": body.seconds}, operator=who)
         return res
 
     @app.post("/api/local-llm/use")

@@ -44,13 +44,16 @@ class GateClient(Protocol):
 class UnixGateClient:
     """Async HTTP-over-AF_UNIX client targeting `gate`'s private control socket."""
 
+    _what = "gate"
+    _env = "TH_GATE_CTL_SOCK"
+
     def __init__(self, socket_path: str | Path | None, timeout: float = 10.0) -> None:
         self.socket_path = str(socket_path) if socket_path else ""
         self.timeout = timeout
 
     def _client(self) -> httpx.AsyncClient:
         if not self.socket_path:
-            raise GateClientError("gate control socket is not configured (TH_GATE_CTL_SOCK)")
+            raise GateClientError(f"{self._what} control socket is not configured ({self._env})")
         return httpx.AsyncClient(
             transport=httpx.AsyncHTTPTransport(uds=self.socket_path),
             base_url="http://gate-ctl",
@@ -62,9 +65,9 @@ class UnixGateClient:
             async with self._client() as client:
                 reply = await client.request(method, path, json=json_body)
         except httpx.HTTPError as exc:
-            raise GateClientError(f"gate control socket unreachable ({self.socket_path}): {exc}") from exc
+            raise GateClientError(f"{self._what} control socket unreachable ({self.socket_path}): {exc}") from exc
         except OSError as exc:
-            raise GateClientError(f"gate control socket error ({self.socket_path}): {exc}") from exc
+            raise GateClientError(f"{self._what} control socket error ({self.socket_path}): {exc}") from exc
         if reply.status_code >= 400:
             detail = ""
             try:
@@ -72,7 +75,7 @@ class UnixGateClient:
                 detail = str(data.get("detail") or data)
             except ValueError:
                 detail = reply.text[:300]
-            raise GateClientError(detail or f"gate refused request ({reply.status_code})")
+            raise GateClientError(detail or f"{self._what} refused request ({reply.status_code})")
         return reply.json()
 
     async def info(self) -> dict:
@@ -198,3 +201,22 @@ class UnixPivotSshClient(PivotSshClient):
 
     async def stop_all(self) -> dict:
         return await self._req("POST", "/stop-all")
+
+
+class AssistantGateClient(Protocol):
+    async def host_llm(self) -> dict: ...
+    async def set_host_llm(self, allow: bool, ports: list[int]) -> dict: ...
+
+
+class UnixAssistantGateClient(UnixGateClient):
+    """The same, to `assistant-gate`: its socket is on a volume the `assistant` container does not
+    mount, so what the assistant runs cannot ask its own firewall for anything."""
+
+    _what = "assistant-gate"
+    _env = "TH_ASSISTANT_GATE_CTL_SOCK"
+
+    async def host_llm(self) -> dict:
+        return await self._req("GET", "/host-llm")
+
+    async def set_host_llm(self, allow: bool, ports: list[int]) -> dict:
+        return await self._req("POST", "/host-llm", {"allow": bool(allow), "ports": list(ports)})

@@ -2575,7 +2575,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     from . import local_llm, workers
 
     murder = workers.Murder(brain)
-    local_manager = local_llm.LocalModelManager(brain, murder)
+    local_manager = local_llm.LocalModelManager(brain, murder, state_file=brain.state_dir / "local-llm.json")
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -2589,6 +2589,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
         remove_agy_workspace(brain.state_dir / "agy")
         # the lists the saved models are checked against: read beside the service, never before it
         warm = asyncio.get_running_loop().create_task(brain.warm_models(brain.provider, murder.provider))
+        local_manager.start()   # gives loaded models the operator's keep-alive, when one is set
         try:
             yield
         finally:

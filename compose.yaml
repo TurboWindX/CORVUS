@@ -21,6 +21,7 @@ services:
       TH_CONTROL_NET: 10.213.250.0/29
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
       TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
+      TH_ASSISTANT_GATE_CTL_SOCK: /run/corvus-assistant-gate/ctl.sock
       TH_ASSISTANT_URL: http://10.213.251.3:8792
       # The assistant reaches core's MCP endpoint on its address on the `brain` network
       # (TH_CORE_ADDR, below), and the Host header of such a request is that address. Left at the
@@ -40,6 +41,7 @@ services:
       - ${TH_PLUGINS:-./plugins}:/plugins:ro
       - th-gate-ctl:/run/corvus-gate
       - th-pivot-ctl:/run/corvus-pivot
+      - th-assistant-gate-ctl:/run/corvus-assistant-gate
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
@@ -55,6 +57,9 @@ services:
   # nftables default-drop ruleset allowing ONLY core:8787 (MCP), DNS/HTTPS (443) to public
   # LLM endpoints (blocking all private/metadata/target subnets), and optional host local
   # LLM ports (11434/1234/8000). The assistant container has no NET_ADMIN and cannot alter it.
+  # The host ports are the operator's to open and close in the GUI (Assistant tab): core sends the
+  # choice over the socket on `th-assistant-gate-ctl`, a volume the assistant does NOT mount, and
+  # this gate keeps it there. The two variables below decide only until the operator has chosen.
   assistant-gate:
     build: { <<: *build, target: assistant-gate }
     command: ["python", "-m", "turboharness", "assistant-gate"]
@@ -63,6 +68,9 @@ services:
       TH_LOCAL_LLM_ADDR: 10.213.252.3:11434
       TH_ASSISTANT_ALLOW_HOST_LLM: ${TH_ASSISTANT_ALLOW_HOST_LLM:-0}
       TH_ASSISTANT_LOCAL_PORTS: ${TH_ASSISTANT_LOCAL_PORTS:-11434,1234,8000}
+      TH_ASSISTANT_GATE_CTL_SOCK: /run/corvus-assistant-gate/ctl.sock
+    volumes:
+      - th-assistant-gate-ctl:/run/corvus-assistant-gate
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     security_opt: ["no-new-privileges:true"]
@@ -110,6 +118,7 @@ services:
       OLLAMA_HOST: 0.0.0.0:11434
       # How long a model stays in memory after its last use. Loading qwen3:4b from this disk took
       # 85 s cold (measured 2026-12-12), and every first crow turn after an idle gap paid it.
+      # The engine's own time: the operator sets another in the GUI (Assistant tab, local models).
       OLLAMA_KEEP_ALIVE: ${TH_LOCAL_LLM_KEEP_ALIVE:-2h}
     volumes:
       - th-local-llm:/root/.ollama
@@ -256,6 +265,7 @@ volumes:
   th-assistant: {}
   th-gate-ctl: {}
   th-pivot-ctl: {}
+  th-assistant-gate-ctl: {}
   th-local-llm: {}
   th-runner-files: {}
   th-runner-ledger: {}
