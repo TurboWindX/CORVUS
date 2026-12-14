@@ -78,6 +78,8 @@ def test_codex_argv_makes_corvus_tools_direct_calls_and_runs_no_code_of_the_mode
         disabled = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--disable"]
         # the CLI has nobody to ask in `exec`: the tools of the CORVUS server, and of it alone, are not put to a human
         assert 'mcp_servers.turboharness.default_tools_approval_mode="approve"' in settings
+        # and a run that cannot reach CORVUS is to end with an error, not go on with no tools
+        assert "mcp_servers.turboharness.required=true" in settings
         assert not any(s.startswith(("approval_policy", "approvals_reviewer")) for s in settings)
         assert sum("approval" in s for s in settings) == 1
         # plain function calls for the CORVUS tools, and the program that would run the model's own code is off
@@ -229,6 +231,8 @@ def test_brain_codex_turn_and_murder_crow_codex(tmp_path: Path, monkeypatch):
                 "item": {
                     "id": "c1",
                     "type": "mcp_tool_call",
+                    "server": "turboharness",
+                    "tool": "resume_brief",
                     "result": {"content": [{"type": "text", "text": '{"hosts": 3}'}]},
                 },
             },

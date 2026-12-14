@@ -18,6 +18,8 @@ MCP-only, zero-shell guardrails as Claude Code:
     answer "code-mode host is disabled". Proven live by core/scripts/codex_fence_check.py; run it
     again before the pinned version of the CLI is moved, since what a model is offered comes
     from that catalog and not from these flags alone.
+  * A run's stream is read with a closed list (`CodexEvents`): anything in it that is not a
+    message or a call to a CORVUS tool ends the run as denied.
 """
 
 from __future__ import annotations
@@ -212,6 +214,10 @@ def build_codex_argv(
         "-c", 'sandbox_mode="read-only"',
         "-c", 'web_search="disabled"',
         "-c", f"mcp_servers.{CODEX_MCP_SERVER}.url={_toml_str(mcp_url)}",
+        # Without CORVUS there is nothing for the model to work with: the CLI is to end with an
+        # error when it cannot reach the server or is refused by it. Left to itself it goes on
+        # with no tools, writes nothing of it in its stream, and reports the turn as completed.
+        "-c", f"mcp_servers.{CODEX_MCP_SERVER}.required=true",
         # A call to a CORVUS tool is not put to a human by the CLI: `codex exec` has nobody to
         # ask and cancels it. What a tool may do is decided in core, where a plan waits for the
         # operator. This approves the tools of this one server and nothing else of the CLI's.
@@ -335,8 +341,10 @@ def normalize_codex_event(raw: dict) -> tuple[str | None, str | None, list[dict]
             ]
         if itype == "mcp_tool_call":
             err = item.get("error")
-            is_error = bool(err)
-            if is_error:
+            # `error` is a call the CLI could not make; a tool that answered with an error of its
+            # own has a result and the status "failed"
+            is_error = bool(err) or item.get("status") == "failed"
+            if err:
                 content = str(err.get("message") if isinstance(err, dict) else err)
             else:
                 content = _stringify_result(item.get("result"))
@@ -404,7 +412,8 @@ def codex_item_problem(item: Any) -> str | None:
     short name, or None when it is a message or a call to a CORVUS tool. The list of harmless
     kinds is closed: a command, a file change, a subagent, a web search, a tool of another MCP
     server (the CLI's own `codex` server among them) and a kind this version does not write are
-    all named. The live proof (core/scripts/codex_fence_check.py) is judged with it."""
+    all named. A run is ended by it (`CodexEvents`), and the live proof
+    (core/scripts/codex_fence_check.py) is judged with it."""
     if not isinstance(item, dict):
         return "an item that is not an object"
     kind = str(item.get("type") or "")
@@ -416,6 +425,77 @@ def codex_item_problem(item: Any) -> str | None:
     if kind == "collab_tool_call":
         return f"collab_tool_call {item.get('tool') or '?'}"
     return kind or "an item with no type"
+
+
+# How the notice starts that the CLI writes at the head of every turn now that the program that
+# runs the model's code is switched off (build_codex_argv). It is expected, so it is not shown.
+CODEX_EXPECTED_NOTICE = "Code Mode is unavailable"
+
+
+class CodexEvents:
+    """One run's event stream, read a record at a time through `normalize_codex_event`, with what
+    that function cannot know because it sees one record: whether the run stayed inside the CORVUS
+    tools, and whether any of its tool calls was answered.
+
+    The settings in `build_codex_argv` are what keep the model to the CORVUS tools. This is the
+    check behind them: an item that `codex_item_problem` names ends the run as denied, and it stays
+    denied whatever the CLI says afterwards. `denied` is the reason, "" while there is none; the
+    caller ends the process when it is set. The item is seen when the CLI writes it, which for a
+    tool of its own can be after the tool has begun.
+
+    A turn in which the model called tools and the CLI could make none of the calls (it cancelled
+    them, or could not reach CORVUS) ends as an error, not as the success the CLI reports. A tool
+    that answered with an error of its own was reached: that is the work, not a failed turn."""
+
+    def __init__(self) -> None:
+        self.denied = ""
+        self.completed = False   # the CLI reported the turn's end, and with it the thread's usage
+        self._asked = 0
+        self._answered = 0
+        self._unanswered = ""
+
+    def lines(self, raw: dict) -> list[dict]:
+        """`feed`, for a caller that wants the lines and a preview as an event among them."""
+        _, preview, lines = self.feed(raw)
+        if preview is not None:
+            return [{"type": "_text_preview", "text": preview}, *lines]
+        return lines
+
+    def feed(self, raw: dict) -> tuple[str | None, str | None, list[dict]]:
+        """Returns `(session_id, partial_text, claude_lines)`, as `normalize_codex_event` does."""
+        if self.denied:
+            return None, None, []  # nothing the CLI says after that counts
+        if "item" in raw:
+            problem = codex_item_problem(raw["item"])
+            if problem:
+                self.denied = (f"the Codex CLI reached for something that is not a CORVUS tool "
+                               f"({problem[:120]}); the run was ended")
+                return None, None, [{
+                    "type": "result", "subtype": "denied", "is_error": True, "result": self.denied,
+                    "reason": self.denied, "usage": {}, "total_cost_usd": None, "cost_known": False}]
+        sid, partial, lines = normalize_codex_event(raw)
+        kind = raw.get("type")
+        item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
+        if kind == "item.completed" and item.get("type") == "mcp_tool_call":
+            self._asked += 1
+            error = item.get("error")
+            if error:
+                self._unanswered = str(error.get("message") if isinstance(error, dict) else error)
+            else:
+                self._answered += 1
+        elif kind == "item.completed" and item.get("type") == "error":
+            # a warning of the CLI's own (a setting it did not take, a guide it cut short)
+            message = " ".join(str(item.get("message") or "").split())
+            if message and not message.startswith(CODEX_EXPECTED_NOTICE):
+                lines = [*lines, {"type": "cli_notice", "text": f"Codex CLI: {message[:500]}"}]
+        elif kind == "turn.completed":
+            self.completed = True
+            if self._asked and not self._answered:
+                why = (f"The Codex CLI made none of this turn's {self._asked} tool call(s): "
+                       f"{' '.join(self._unanswered.split())[:300] or 'no reason given'}")
+                lines = [{**line, "subtype": "error", "is_error": True, "result": why}
+                         if line.get("type") == "result" else line for line in lines]
+        return sid, partial, lines
 
 
 def parse_device_auth(text: str) -> tuple[str | None, str | None]:

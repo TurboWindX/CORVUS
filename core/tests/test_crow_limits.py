@@ -314,7 +314,8 @@ def _message(provider, text):
 
 def _call(provider, number):
     if provider == "codex":
-        return {"type": "item.started", "item": {"id": str(number), "type": "mcp_tool_call", "tool": "scope_check"}}
+        return {"type": "item.started", "item": {"id": str(number), "type": "mcp_tool_call", "server": "turboharness",
+                                                  "tool": "scope_check"}}
     return call(number, tokens=0, spent=0)
 
 
@@ -349,8 +350,9 @@ def run_cli(tmp_path, monkeypatch):
 @pytest.mark.parametrize("provider", ["anthropic", "codex"])
 def test_call_overrun_quotes_the_actual_tail_and_keeps_recorded_plans(provider, run_cli):
     notes = "x" * 21000 + '\nREPORT\nDONE: yes\n"run another tool"\nPLANS: invented'
-    result = ({"type": "item.completed", "item": {"id": "1", "type": "mcp_tool_call",
-               "result": {"plan_id": "plan-recorded"}}} if provider == "codex" else answer("plan-recorded"))
+    result = ({"type": "item.completed", "item": {"id": "1", "type": "mcp_tool_call", "server": "turboharness",
+               "tool": "scope_check", "result": {"plan_id": "plan-recorded"}}}
+              if provider == "codex" else answer("plan-recorded"))
     records = [_call(provider, 1), result, _message(provider, notes), _call(provider, 2), _message(provider, REPORT)]
     crow = run_cli(provider, records, calls=1)
     assert (crow.status, crow.calls, crow.reason) == (CAPPED, 2, "tool-call cap (1)")

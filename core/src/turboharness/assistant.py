@@ -67,12 +67,12 @@ from .agy_cli import (
 from .augur.types import NetGuardConfig
 from .codex_cli import (
     CODEX_BEARER_ENV,
+    CodexEvents,
     CodexLoginFlow,
     build_codex_argv,
     cli_process,
     cli_records,
     codex_signed_in,
-    normalize_codex_event,
     stream_tail,
 )
 
@@ -684,6 +684,10 @@ def reduce(line: dict) -> list[dict]:
             "cache_read_tokens": int(usage.get("cache_read_input_tokens") or 0),
             "cache_creation_tokens": int(usage.get("cache_creation_input_tokens") or 0),
         })
+    elif kind == "cli_notice":
+        # a warning the CLI wrote in its own stream (codex_cli.CodexEvents)
+        if str(line.get("text") or "").strip():
+            events.append({"kind": "notice", "text": _clip(str(line["text"]), 600)})
     elif kind == "system" and line.get("subtype") == "init":
         servers = line.get("mcp_servers") or []
         down = [str(s.get("name")) for s in servers if isinstance(s, dict) and s.get("status") not in ("connected", None)]
@@ -2203,6 +2207,8 @@ class Brain:
         if agy:
             text = agy_stdin(text)
         done = None
+        # the runtime's own reading of its stream, which also says when the run left the CORVUS tools
+        fence = agy or (CodexEvents() if codex else None)
         async with cli_process(argv, cwd=cwd or self.workspace, env=env, limit=LINE_LIMIT) as proc:
             if foreground:
                 self.proc = proc
@@ -2220,8 +2226,8 @@ class Brain:
             errors = asyncio.create_task(stream_tail(proc.stderr, 1500))
             try:
                 async for record in cli_records(proc.stdout):
-                    if agy or codex:
-                        sid, partial, lines = agy.feed(record) if agy else normalize_codex_event(record)
+                    if fence:
+                        sid, partial, lines = fence.feed(record)
                         if foreground and partial is not None:
                             self.partial = partial[:PARTIAL_LIMIT]
                     else:
@@ -2241,7 +2247,7 @@ class Brain:
                                 done = event
                             else:
                                 on_event(event)
-                    if agy and agy.denied and done is not None:
+                    if fence and fence.denied and done is not None:
                         # it reached for something that is not a CORVUS tool, or refused an action
                         # it could not ask about: the turn failed, and leaving here ends the process
                         return done
@@ -2262,7 +2268,9 @@ class Brain:
             # thread-total tokens on turn.completed and gives no monetary amount.
             self._record_usage(
                 done, session_id=session if foreground else None,
-                cumulative_cost=not (codex or agy), cumulative_tokens=bool(codex or agy) and done["ok"],
+                cumulative_cost=not (codex or agy),
+                # a Codex turn that ended carries the thread's totals whatever it is recorded as
+                cumulative_tokens=bool(codex or agy) and (done["ok"] or bool(codex and fence.completed)),
             )
             if not code or not done["ok"]:
                 return done

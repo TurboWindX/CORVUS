@@ -76,7 +76,7 @@ from .assistant import (
 )
 from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
 from .agy_cli import AgyEvents, agy_stdin, remove_agy_workspace
-from .codex_cli import cli_process, cli_records, normalize_codex_event, stream_tail, strip_ansi
+from .codex_cli import CodexEvents, cli_process, cli_records, stream_tail, strip_ansi
 from .crowfence import REFUSED_BY_CORE
 
 MAX_TEXT = 20000     # characters of a crow's text kept for the console
@@ -821,13 +821,9 @@ class Murder:
         )
         env = self.brain.codex_env(bearer_token=run.token or "")
         prompt = f"{CROW_RULES.strip()}\n\n{self.prompt(run)}"
-        def events(record: dict) -> list[dict]:
-            _, preview, lines = normalize_codex_event(record)
-            if preview is not None:
-                return [{"type": "_text_preview", "text": preview}]
-            return lines
-
-        return self._process_source(run, argv, env, prompt, events)
+        # the stream's own check: a run that reaches for anything but a CORVUS tool is ended as
+        # denied by `_run`, which closes this source and with it the process
+        return self._process_source(run, argv, env, prompt, CodexEvents().lines)
 
     async def _agy_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         """Event source for the Antigravity CLI (`agy`, headless): each record is turned into the
@@ -956,8 +952,9 @@ class Murder:
                         reason = str(event["reason"])[:200]
                         break
                     if event.get("subtype") == "denied":
-                        # the runtime's own fence (agy_cli): the CLI reached for something that
-                        # is not a CORVUS tool, or refused an action it could not ask about
+                        # the runtime's own fence (agy_cli, codex_cli): the CLI reached for
+                        # something that is not a CORVUS tool, or refused an action it could not
+                        # ask about
                         denied = str(event.get("reason") or "an action outside the CORVUS tools")[:300]
                         break
                 # the caps, counted here: end the source the moment one is reached

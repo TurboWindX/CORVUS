@@ -24,6 +24,12 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   its own MCP server alone, switches subagents off by their own key, and has the CLI read the
   whole workspace guide. `core/scripts/codex_fence_check.py` replays the proof that the model
   reaches nothing but the CORVUS tools. See `docs/known-gaps.md`.
+- A Codex run that reaches for anything but a CORVUS tool is ended as denied, for the brain and
+  for a crow, as an Antigravity run is: its stream is read with a closed list, where an item
+  CORVUS did not know was skipped. A turn in which the CLI made none of the model's tool calls,
+  and a run that cannot reach CORVUS's MCP server, end as errors and are no longer recorded as
+  successes. A tool's own error answer is shown as failed, and a warning of the CLI's is shown in
+  the Assistant tab.
 - `mythos` is no longer offered as a model name for the Claude subscription or the Anthropic API:
   Claude Code refuses it ("There's an issue with the selected model (mythos)", seen at 2.1.332),
   and a role saved with it was shown as verified while every turn failed. `claude-mythos-5-2` is
