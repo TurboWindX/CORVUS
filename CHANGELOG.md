@@ -68,6 +68,16 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Changed
 
+- The Assistant tab is split into four sections: **Roles** (the provider, model and effort of
+  Raven and of the crows, side by side, each saved with its own button), **Providers**
+  (sign-in, keys, the third-party switch), **Local Engine** (the bundled models, the keep-alive
+  time, *Models on this machine*) and **MCP Access** (*Your own MCP client*). A provider's
+  credentials are saved under Providers and the provider is given to a role under Roles: two
+  steps where *Save & Activate* was one. Raven's effort is saved with **Save Raven**, no longer
+  at once on change. A role can be saved only on a provider that is ready. Nothing changed in
+  `core`: the same routes are called. Seen in the built GUI without sign-in (the four sections
+  render, no console error); no save was made through it.
+
 - In the Compose stack, `core` and `local-llm` drop every capability, and every service runs
   with `no-new-privileges`. `local-llm` is on a network of its own with the assistant
   (`10.213.252.0/29`), off the network `core` is on. `assistant-gate` is built as an image of

@@ -62,7 +62,7 @@ const PAGE_SUBTITLE: Partial<Record<Tab, string>> = {
   Findings: "Evidence-bound findings quoted verbatim from tool output",
   Evidence: "Append-only, hash-chained audit trail of every action and decision",
   Scope: "Create, switch, or edit engagements, target CIDRs, exclusions, and VPN tunnels",
-  Assistant: "Configure LLM providers, subscriptions, API keys, and local servers",
+  Assistant: "Assign Raven & Crows models, connect LLM providers, manage local engines, and MCP access",
   Network: "Egress firewall lock, VPN chain, and in-scope routing",
   Autonomy: "Approval ceiling and signed mandates for unattended execution",
 };

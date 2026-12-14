@@ -2787,11 +2787,315 @@ button.primary {
 }
 
 /* --- Assistant / Models configuration tab --- */
+.assistant-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.assistant-page [hidden] {
+  display: none !important;
+}
+
+.assistant-page .card {
+  margin-bottom: 0;
+}
+
+.assistant-section-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.assistant-subnav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.assistant-subnav .seg-group {
+  padding: 3px;
+  gap: 2px;
+}
+
+.assistant-subnav .seg-group button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  text-transform: none;
+}
+
+.assistant-tab-count {
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+}
+
+.assistant-subnav .seg-group button.active .assistant-tab-count {
+  background: rgba(229, 57, 69, 0.18);
+  color: var(--text);
+}
+
+.assistant-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ask);
+}
+
+.assistant-glance {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.assistant-glance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.assistant-glance-pill:hover {
+  border-color: #3a4654;
+  background: #1b222a;
+}
+
+.assistant-glance-pill strong {
+  font-weight: 550;
+}
+
+.assistant-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.assistant-status-dot.ok {
+  background: var(--allow);
+}
+
+.assistant-status-dot.warn {
+  background: var(--ask);
+}
+
+.assistant-status-dot.live {
+  background: var(--accent);
+  animation: th-pulse 1.4s ease-out infinite;
+}
+
+.assistant-top-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+}
+
+.assistant-top-banner button {
+  padding: 2px 7px;
+  font-size: 12px;
+  flex: none;
+}
+
+.assistant-roles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.assistant-roles-grid.single {
+  grid-template-columns: minmax(0, 680px);
+}
+
+.assistant-role-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.assistant-role-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(41, 49, 59, 0.75);
+}
+
+.assistant-role-model {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.assistant-meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.assistant-boundary-dot.tone-allow {
+  color: var(--allow);
+}
+
+.assistant-boundary-dot.tone-ask {
+  color: var(--ask);
+}
+
+.assistant-role-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.assistant-role-body .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.assistant-role-body .field input,
+.assistant-role-body .field select {
+  width: 100%;
+  background: var(--bg);
+}
+
+.assistant-inline-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 0;
+}
+
+.assistant-inline-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 12px;
+}
+
+.assistant-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.assistant-check-row input {
+  width: auto;
+  margin-top: 3px;
+  flex: none;
+}
+
+.assistant-limits-block {
+  padding-top: 10px;
+  border-top: 1px solid rgba(41, 49, 59, 0.75);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.assistant-limits-title {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
+.assistant-limits-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.assistant-role-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(41, 49, 59, 0.75);
+}
+
+.assistant-footer-right {
+  margin-left: auto;
+}
+
+.assistant-config-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.assistant-config-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.assistant-assign-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(41, 49, 59, 0.75);
+  font-size: 12px;
+}
+
+.assistant-assign-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .assistant-summary-main {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.assistant-summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -3054,6 +3358,18 @@ button.primary {
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid rgba(41, 49, 59, 0.75);
+}
+
+@media (max-width: 1220px) {
+  .assistant-limits-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1020px) {
+  .assistant-roles-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 900px) {
@@ -4535,8 +4851,9 @@ table.scope td {
 /* -- Murder of Crows (worker role + live crow pills + stream cards) -- */
 
 .murder-role-card {
-  display: grid;
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
   border-color: rgba(229, 57, 69, 0.28);
 }
 
