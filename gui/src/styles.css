@@ -1758,8 +1758,8 @@ main.work {
 
 .graph-hint {
   position: absolute;
-  bottom: 10px;
-  right: 12px;
+  bottom: 12px;
+  left: 56px;
   z-index: 5;
   font-size: 11.5px;
   color: rgba(139, 151, 165, 0.72);
@@ -1941,14 +1941,43 @@ main.work {
 /* -- console -- */
 
 .console {
+  position: relative;
   flex: none;
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-height: 0;
-  padding: 8px 12px 10px;
+  padding: 10px 12px 10px;
   border-top: 1px solid var(--line);
   background: var(--panel);
+}
+
+.console-resize-handle {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 7px;
+  cursor: ns-resize;
+  z-index: 4;
+}
+
+.console-resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 36px;
+  height: 2px;
+  border-radius: 999px;
+  background: transparent;
+  transition: background 0.15s ease, width 0.15s ease;
+}
+
+.console-resize-handle:hover::after {
+  width: 56px;
+  background: var(--accent);
 }
 
 .console.normal {
@@ -1963,7 +1992,7 @@ main.work {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   font-size: 12.5px;
 }
 
@@ -3099,6 +3128,151 @@ button.primary {
   flex-wrap: wrap;
 }
 
+.assistant-budget-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.assistant-budget-left {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.assistant-budget-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 12.5px;
+}
+
+/* --- Shared sub-tab navigation (Depot, Network, Scope) --- */
+.tab-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tab-page [hidden] {
+  display: none !important;
+}
+
+.tab-page .card {
+  margin-bottom: 0;
+}
+
+.tab-section-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tab-subnav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tab-subnav .seg-group {
+  padding: 3px;
+  gap: 2px;
+}
+
+.tab-subnav .seg-group button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  text-transform: none;
+}
+
+.tab-count {
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+}
+
+.tab-subnav .seg-group button.active .tab-count {
+  background: rgba(229, 57, 69, 0.18);
+  color: var(--text);
+}
+
+.tab-subnav-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* --- Network: structured Propose pivot form --- */
+.pivot-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.pivot-form-grid .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pivot-form-grid .field input,
+.pivot-form-grid .field select {
+  width: 100%;
+  background: var(--bg);
+}
+
+.pivot-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(41, 49, 59, 0.75);
+  font-size: 12px;
+}
+
+/* --- Scope editor sub-nav + danger zone --- */
+.scope-editor-nav {
+  padding-bottom: 2px;
+}
+
+.scope-editor-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.scope-editor-title h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.scope-danger-card {
+  border-color: rgba(248, 81, 73, 0.28);
+}
+
+.scope-danger-card .reset-zone {
+  margin-left: 0;
+}
+
 .assistant-summary-eyebrow {
   font-size: 11px;
   text-transform: uppercase;
@@ -3780,11 +3954,22 @@ button.primary {
 }
 
 .scope-footer-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 4px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.32);
+}
+
+.scope-footer-bar.is-dirty {
+  border-color: rgba(224, 169, 59, 0.5);
 }
 
 .reset-zone {

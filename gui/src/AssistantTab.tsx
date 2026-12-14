@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, CrowRole, errorStatus, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { api, AutonomyStatus, CrowRole, errorStatus, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
 import { AssistantLocal } from "./AssistantLocal";
 import { AssistantProviders } from "./AssistantProviders";
 import {
@@ -66,7 +66,15 @@ function ProviderSelect({
   );
 }
 
-export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
+export function AssistantTab({
+  act,
+  signedIn,
+  openView,
+}: {
+  act: Act;
+  signedIn: boolean;
+  openView?: (view: string) => void;
+}) {
   const [section, setSection] = useState<AssistantSection | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<string>("");
   const [localEndpoint, setLocalEndpoint] = useState<string>("");
@@ -78,6 +86,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
 
   const modelPoll = usePoll<ModelChoice>("/assistant/model", 5000);
   const crowRolePoll = usePoll<CrowRole>("/murder/role", 5000);
+  const autonomyPoll = usePoll<AutonomyStatus>("/autonomy", 8000);
   const localPath = localEndpoint
     ? `/local-llm/status?endpoint=${encodeURIComponent(localEndpoint)}`
     : "/local-llm/status";
@@ -371,6 +380,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
 
   const activeRavenBoundary = activeRavenEntry ? boundaryInfo(activeRavenEntry) : { label: "Anthropic", cls: "done" };
   const activeCrowBoundary = activeCrowEntry ? boundaryInfo(activeCrowEntry) : { label: "Anthropic", cls: "done" };
+  const budget = autonomyPoll.data?.budget;
 
   return (
     <div className="assistant-page">
@@ -471,8 +481,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         </div>
       )}
 
-      {/* SUB-TAB 1: ROLES (Symmetric Raven + Murder of Crows cards) */}
-      <div hidden={activeSection !== "roles"}>
+      {/* SUB-TAB 1: ROLES (Symmetric Raven + Murder of Crows cards + Budget summary) */}
+      <div className="assistant-section-stack" hidden={activeSection !== "roles"}>
         <div className={`assistant-roles-grid${hasCrows ? "" : " single"}`}>
           {/* Raven (Main Planner) */}
           <section className="card assistant-role-card">
@@ -892,6 +902,43 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             </section>
           )}
         </div>
+
+        {/* Spend & Budget summary linked to Autonomy caps */}
+        {budget && (
+          <section className="card assistant-budget-strip">
+            <div className="assistant-budget-left">
+              <div className="assistant-summary-eyebrow" style={{ marginBottom: 2 }}>
+                Engagement Spend &amp; Budget Caps
+              </div>
+              <div className="assistant-budget-metrics">
+                <span className={`badge ${budget.exceeded ? "deny" : "allow"}`}>
+                  {budget.exceeded ? `capped: ${budget.reasons.join(" · ")}` : "within budget"}
+                </span>
+                <span>
+                  Turns: <strong>{budget.usage.turns}</strong>
+                  {budget.budget.max_turns !== null && <span className="muted"> / {budget.budget.max_turns}</span>}
+                </span>
+                <span>
+                  Spend: <strong>${budget.usage.cost_usd.toFixed(2)}</strong>
+                  {budget.budget.max_cost_usd !== null && (
+                    <span className="muted"> / ${budget.budget.max_cost_usd.toFixed(2)}</span>
+                  )}
+                </span>
+                <span>
+                  Tokens: <strong>{budget.usage.total_tokens.toLocaleString()}</strong>
+                  {budget.budget.max_tokens !== null && (
+                    <span className="muted"> / {budget.budget.max_tokens.toLocaleString()}</span>
+                  )}
+                </span>
+              </div>
+            </div>
+            {openView && (
+              <button type="button" className="ghost-btn" onClick={() => openView("Autonomy")}>
+                Edit budget caps in Autonomy →
+              </button>
+            )}
+          </section>
+        )}
       </div>
 
       {/* SUB-TAB 2: PROVIDERS (Connections, OAuth, API keys, Third-party boundary) */}

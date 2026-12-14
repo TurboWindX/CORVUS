@@ -64,6 +64,7 @@ const PAGE_SUBTITLE: Partial<Record<Tab, string>> = {
   Scope: "Create, switch, or edit engagements, target CIDRs, exclusions, and VPN tunnels",
   Assistant: "Assign Raven & Crows models, connect LLM providers, manage local engines, and MCP access",
   Network: "Egress firewall lock, VPN chain, and in-scope routing",
+  Lab: "Connect to a Ludus server, deploy cyber ranges, and manage VM snapshots",
   Autonomy: "Approval ceiling and signed mandates for unattended execution",
 };
 const RAIL_COLLAPSE_KEY = "turboharness.rail.collapsed";
@@ -584,7 +585,9 @@ export function App() {
                     {tab === "Scope" && (
                       <EngagementTab act={act} signedIn={signedIn} onChanged={refreshAllAfterEngagementChange} />
                     )}
-                    {tab === "Assistant" && <AssistantTab act={act} signedIn={signedIn} />}
+                    {tab === "Assistant" && (
+                      <AssistantTab act={act} signedIn={signedIn} openView={(view) => setTab(view as Tab)} />
+                    )}
                     {tab === "Network" && <NetworkTab scope={engagement.data?.scope} act={act} signedIn={signedIn} />}
                     {tab === "Lab" && <LabTab signedIn={signedIn} engagementKind={engagement.data?.kind}
                       engagementName={engagement.data?.name} onChanged={refreshAllAfterEngagementChange} />}

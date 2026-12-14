@@ -83,6 +83,7 @@ export function EngagementTab({
   const data = engPoll.data;
 
   const [creating, setCreating] = useState(false);
+  const [editorTab, setEditorTab] = useState<"scope" | "egress" | "basics">("scope");
   const [name, setName] = useState("");
   const [kind, setKind] = useState<"client" | "lab" | "ctf">("lab");
   const [purpose, setPurpose] = useState("");
@@ -166,6 +167,36 @@ const toLocalInputValue = (iso: string | null | undefined): string => {
   const vpnFiles = creating ? [] : data.detail.vpn_files;
   const parsedInScope = splitLines(inScopeCidrs);
   const ipv4Total = approxIpv4Count(parsedInScope);
+
+  const normalizeForDiff = (cfg: ScopeConfigData): string =>
+    JSON.stringify({
+      engagement: cfg.engagement.trim(),
+      kind: cfg.kind,
+      authorization: {
+        purpose: (cfg.authorization.purpose ?? "").trim(),
+        authorized_by: (cfg.authorization.authorized_by ?? "").trim(),
+        reference: (cfg.authorization.reference ?? "").trim(),
+        contact: (cfg.authorization.contact ?? "").trim(),
+      },
+      window: {
+        not_before: toLocalInputValue(cfg.window.not_before),
+        not_after: toLocalInputValue(cfg.window.not_after),
+      },
+      egress: {
+        adapter: (cfg.egress.adapter ?? "").trim() || null,
+        chain: (cfg.egress.chain ?? []).map((h) => ({
+          name: h.name.trim(),
+          type: h.type,
+          config: h.config.trim(),
+          adapter: h.adapter.trim(),
+          auth: h.type === "openvpn" && h.auth?.trim() ? h.auth.trim() : null,
+        })),
+      },
+      in_scope: { cidrs: cfg.in_scope.cidrs, domains: cfg.in_scope.domains },
+      excluded: { cidrs: cfg.excluded.cidrs, domains: cfg.excluded.domains },
+      auth_dependency: { domains: cfg.auth_dependency.domains },
+      third_party_infra: { domains: cfg.third_party_infra.domains },
+    });
 
   const buildPayload = (overrideEgress?: ScopeConfigData["egress"]): ScopeConfigData => ({
     engagement: name.trim(),
@@ -466,6 +497,7 @@ const toLocalInputValue = (iso: string | null | undefined): string => {
                   disabled={!canWrite}
                   onClick={() => {
                     setCreating(true);
+                    setEditorTab("basics");
                     setBannerOk(null);
                     loadIntoForm(PRESETS.blank());
                   }}
@@ -558,7 +590,7 @@ const toLocalInputValue = (iso: string | null | undefined): string => {
         </aside>
 
         {/* Right: Structured Scope & VPN Editor */}
-        <div className="scope-editor">
+        <div className="scope-editor tab-page">
           {creating && (
             <div className="card preset-bar">
               <span className="muted">Start from a preset:</span>
@@ -570,529 +602,596 @@ const toLocalInputValue = (iso: string | null | undefined): string => {
             </div>
           )}
 
-          {/* Basics & Authorization */}
-          <section className="card">
-            <div className="card-head">
-              <h3>{creating ? "New engagement" : `Engagement: ${name}`}</h3>
-              {!creating && data.detail.active && <span className="badge allow">Active</span>}
-              {creating && (
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  style={{ marginLeft: "auto" }}
-                  onClick={() => {
-                    setCreating(false);
-                    loadedKey.current = "";
-                  }}
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-
-            <div className="form-grid">
-              <label className="field">
-                <span>Engagement name</span>
-                <input
-                  value={name}
-                  disabled={!canWrite || !creating}
-                  placeholder="e.g. goad-lab or acme-q1"
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Kind</span>
-                <select value={kind} disabled={!canWrite} onChange={(e) => setKind(e.target.value as "client" | "lab" | "ctf")}>
-                  <option value="lab">Lab (own range — supports L3 & reset)</option>
-                  <option value="ctf">CTF / training</option>
-                  <option value="client">Client audit (strictest guardrails)</option>
-                </select>
-              </label>
-              <label className="field span-2">
-                <span>Purpose</span>
-                <input value={purpose} disabled={!canWrite} placeholder="Authorized internal security audit…" onChange={(e) => setPurpose(e.target.value)} />
-              </label>
-              <label className="field">
-                <span>Authorized by</span>
-                <input value={authorizedBy} disabled={!canWrite} placeholder="Client CISO / operator" onChange={(e) => setAuthorizedBy(e.target.value)} />
-              </label>
-              <label className="field">
-                <span>RoE / Reference</span>
-                <input value={reference} disabled={!canWrite} placeholder="SOW-2026-01 / own lab" onChange={(e) => setReference(e.target.value)} />
-              </label>
-              <label className="field">
-                <span>Window start (optional, local time)</span>
-                <input type="datetime-local" value={notBefore} disabled={!canWrite} onChange={(e) => setNotBefore(e.target.value)} />
-              </label>
-              <label className="field">
-                <span>Window end (optional, local time)</span>
-                <input type="datetime-local" value={notAfter} disabled={!canWrite} onChange={(e) => setNotAfter(e.target.value)} />
-              </label>
-            </div>
-          </section>
-
-          {/* Target Scope */}
-          <section className="card">
-            <div className="card-head">
-              <h3>Scope</h3>
-              <span className="muted">
-                {parsedInScope.length} in-scope CIDR{parsedInScope.length === 1 ? "" : "s"}
-                {ipv4Total > 0 ? ` (~${ipv4Total.toLocaleString()} IPv4 addresses)` : ""}
-              </span>
-            </div>
-
-            <div className="form-grid">
-              <label className="field">
-                <span>In-scope CIDRs / IPs (one per line)</span>
-                <textarea
-                  rows={4}
-                  value={inScopeCidrs}
-                  disabled={!canWrite}
-                  placeholder={"10.2.10.0/24\n10.2.20.15/32"}
-                  onChange={(e) => setInScopeCidrs(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Excluded CIDRs / IPs — hard deny (one per line)</span>
-                <textarea
-                  rows={4}
-                  value={excludedCidrs}
-                  disabled={!canWrite}
-                  placeholder={"10.2.10.254/32"}
-                  onChange={(e) => setExcludedCidrs(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>In-scope domains (optional)</span>
-                <textarea
-                  rows={2}
-                  value={inScopeDomains}
-                  disabled={!canWrite}
-                  placeholder={"*.corp.example"}
-                  onChange={(e) => setInScopeDomains(e.target.value)}
-                />
-              </label>
-              <label className="field">
-                <span>Excluded domains (optional)</span>
-                <textarea
-                  rows={2}
-                  value={excludedDomains}
-                  disabled={!canWrite}
-                  placeholder={"prod-pay.corp.example"}
-                  onChange={(e) => setExcludedDomains(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <details className="fold" style={{ marginTop: 10 }}>
-              <summary>Advanced tiers (auth dependencies & third-party infra)</summary>
-              <div className="form-grid" style={{ marginTop: 8 }}>
-                <label className="field">
-                  <span>Auth dependency domains (login allowed, scanning denied)</span>
-                  <textarea rows={2} value={authDepDomains} disabled={!canWrite} placeholder="login.microsoftonline.com" onChange={(e) => setAuthDepDomains(e.target.value)} />
-                </label>
-                <label className="field">
-                  <span>Third-party infra domains (passive only)</span>
-                  <textarea rows={2} value={thirdPartyDomains} disabled={!canWrite} placeholder="*.cloudflare.com" onChange={(e) => setThirdPartyDomains(e.target.value)} />
-                </label>
-              </div>
-            </details>
-          </section>
-
-          {/* Egress & VPN */}
-          <section className="card">
-            <div className="card-head">
-              <h3>Egress & VPN</h3>
-              <div className="seg-group" style={{ marginLeft: "auto" }}>
-                <button
-                  type="button"
-                  className={egressMode === "adapter" ? "active" : ""}
-                  disabled={!canWrite}
-                  onClick={() => setEgressMode("adapter")}
-                >
-                  Adapter / Network
-                </button>
-                <button
-                  type="button"
-                  className={egressMode === "chain" ? "active" : ""}
-                  disabled={!canWrite}
-                  onClick={() => setEgressMode("chain")}
-                >
-                  VPN Chain ({hops.length})
-                </button>
-              </div>
-            </div>
-
-            {egressMode === "adapter" ? (
-              <div className="config-fields">
-                {!creating && /^(wg|tun)\d+$/.test(adapter.trim()) && vpnFiles.some((f) => f.name.endsWith(".conf") || f.name.endsWith(".ovpn")) && (
-                  <div className="banner warn static">
-                    <span>
-                      <strong>{adapter.trim()}</strong> is configured as an existing adapter, not a VPN chain — so the gate will not start your uploaded profile automatically.
-                    </span>
+          {/* Right-pane header + sub-tabs */}
+          {(() => {
+            const isDirty = creating || normalizeForDiff(buildPayload()) !== normalizeForDiff(data.detail.config);
+            return (
+              <>
+                <div className="tab-subnav scope-editor-nav">
+                  <div className="scope-editor-title">
+                    <h3>{creating ? "New engagement" : name}</h3>
+                    {!creating && data.detail.active && <span className="badge allow">Active</span>}
+                    {!creating && !data.detail.active && <span className="badge">Inactive</span>}
+                    {isDirty && !creating && <span className="badge ask">Unsaved changes</span>}
+                  </div>
+                  <div className="seg-group" role="tablist" aria-label="Engagement editor sections">
                     <button
                       type="button"
-                      className="console-setup-btn"
-                      disabled={!canWrite || busy}
-                      onClick={() => {
-                        const first = vpnFiles.find((f) => f.name.endsWith(".conf") || f.name.endsWith(".ovpn"));
-                        if (first) applyHopAndSave(first.path);
-                      }}
+                      role="tab"
+                      aria-selected={editorTab === "scope"}
+                      className={editorTab === "scope" ? "active" : ""}
+                      onClick={() => setEditorTab("scope")}
                     >
-                      Start {vpnFiles.find((f) => f.name.endsWith(".conf") || f.name.endsWith(".ovpn"))?.name} as VPN hop →
+                      Scope
+                      <span className="tab-count">{parsedInScope.length}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={editorTab === "egress"}
+                      className={editorTab === "egress" ? "active" : ""}
+                      onClick={() => setEditorTab("egress")}
+                    >
+                      Egress &amp; VPN
+                      {egressMode === "chain" && <span className="tab-count">{hops.length}</span>}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={editorTab === "basics"}
+                      className={editorTab === "basics" ? "active" : ""}
+                      onClick={() => setEditorTab("basics")}
+                    >
+                      {creating ? "Basics" : "Basics & Reset"}
                     </button>
                   </div>
-                )}
-                <label className="field">
-                  <span>Pick a detected runner interface or type an adapter / CIDR</span>
-                  <div className="adapter-pick-row">
-                    <select
-                      disabled={!canWrite}
-                      value={
-                        (netPoll.data?.vantage.interfaces ?? []).some((i) => i.name === adapter)
-                          ? adapter
-                          : ""
-                      }
-                      onChange={(e) => {
-                        if (e.target.value) setAdapter(e.target.value);
+                  {creating && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => {
+                        setCreating(false);
+                        setEditorTab("scope");
+                        loadedKey.current = "";
                       }}
                     >
-                      <option value="">Detected interfaces…</option>
-                      {(netPoll.data?.vantage.interfaces ?? []).map((iface) => (
-                        <option key={iface.name} value={iface.name}>
-                          {iface.name} ({iface.state}){iface.addresses.length ? ` — ${iface.addresses.join(", ")}` : ""}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      value={adapter}
-                      disabled={!canWrite}
-                      placeholder="10.213.77.0/24 or tun0"
-                      onChange={(e) => setAdapter(e.target.value)}
-                    />
-                  </div>
-                </label>
-              </div>
-            ) : (
-              <div className="vpn-section">
-                {/* Upload VPN profiles */}
-                <div className="vpn-upload-box">
-                  <div className="vpn-upload-head">
-                    <strong>VPN profiles ({vpnFiles.length})</strong>
-                    {creating ? (
-                      <span className="muted">Save the new engagement first, then upload or paste WireGuard (.conf) or OpenVPN (.ovpn / .auth) configs.</span>
-                    ) : (
-                      <div className="vpn-upload-actions">
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          disabled={!canWrite || busy}
-                          onClick={() => setShowPasteVpn((v) => !v)}
-                        >
-                          {showPasteVpn ? "Hide paste" : "Paste config"}
-                        </button>
-                        <label className={`vpn-upload-btn${!canWrite ? " disabled" : ""}`}>
-                          Upload file
-                          <input
-                            type="file"
-                            accept=".conf,.ovpn,.auth,.crt,.key,.pem"
-                            disabled={!canWrite || busy}
-                            onChange={(e) => {
-                              const f = e.target.files?.[0];
-                              if (f) void handleVpnUpload(f);
-                              e.target.value = "";
-                            }}
-                          />
-                        </label>
-                      </div>
-                    )}
-                  </div>
-                  {showPasteVpn && !creating && (
-                    <div className="vpn-paste-box">
-                      <div className="vpn-paste-head">
-                        <label className="field" style={{ flex: "1 1 180px" }}>
-                          <span>Filename (.conf for WireGuard, .ovpn for OpenVPN, .auth for credentials)</span>
-                          <input
-                            value={pasteVpnName}
-                            disabled={!canWrite || busy}
-                            placeholder="ludus.conf"
-                            onChange={(e) => setPasteVpnName(e.target.value)}
-                          />
-                        </label>
-                        <div className="chips" style={{ alignSelf: "flex-end" }}>
-                          <button type="button" onClick={() => setPasteVpnName("ludus.conf")}>ludus.conf</button>
-                          <button type="button" onClick={() => setPasteVpnName("client.ovpn")}>client.ovpn</button>
-                          <button type="button" onClick={() => setPasteVpnName("client.auth")}>client.auth</button>
-                        </div>
-                      </div>
-                      <textarea
-                        rows={7}
-                        value={pasteVpnText}
-                        disabled={!canWrite || busy}
-                        placeholder={"[Interface]\nPrivateKey = ...\nAddress = ...\n\n[Peer]\nPublicKey = ...\nEndpoint = ...\nAllowedIPs = ..."}
-                        onChange={(e) => setPasteVpnText(e.target.value)}
-                      />
-                      <div className="vpn-paste-actions">
-                        <button
-                          type="button"
-                          className="send-btn"
-                          disabled={!canWrite || busy || !pasteVpnText.trim() || !pasteVpnName.trim()}
-                          onClick={() => handleVpnPasteSave(true)}
-                        >
-                          Save & Use as Hop
-                        </button>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          disabled={!canWrite || busy || !pasteVpnText.trim() || !pasteVpnName.trim()}
-                          onClick={() => handleVpnPasteSave(false)}
-                        >
-                          Save file only
-                        </button>
-                        <button type="button" className="ghost-btn" onClick={() => setShowPasteVpn(false)}>
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {vpnFiles.length > 0 && (
-                    <div className="vpn-file-list">
-                      {vpnFiles.map((f) => (
-                        <div key={f.path} className="vpn-file-row">
-                          <code>{f.path}</code>
-                          <span className="muted">{f.size} B</span>
-                          <span className="spacer" />
-                          {(f.name.endsWith(".conf") || f.name.endsWith(".ovpn")) && (
-                            <button
-                              type="button"
-                              className="ghost-btn"
-                              disabled={!canWrite || busy || hops.length >= 4}
-                              onClick={() => applyHopAndSave(f.path)}
-                            >
-                              Use & Start
-                            </button>
-                          )}
-                          <button type="button" className="ghost-btn" disabled={!canWrite || busy} onClick={() => void handleVpnDelete(f.name)}>
-                            Remove
-                          </button>
-                        </div>
-                      ))}
-                    </div>
+                      Cancel
+                    </button>
                   )}
                 </div>
 
-                {/* Hops list */}
-                <div className="hops-list">
-                  {hops.map((hop, idx) => (
-                    <div key={idx} className="hop-card">
-                      <div className="hop-head">
-                        <strong>Hop {idx + 1}</strong>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          disabled={!canWrite}
-                          onClick={() => setHops(hops.filter((_, i) => i !== idx))}
-                        >
-                          Remove
-                        </button>
-                      </div>
-                      <div className="form-grid">
-                        <label className="field">
-                          <span>Hop name</span>
-                          <input
-                            value={hop.name}
-                            disabled={!canWrite}
-                            onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, name: e.target.value } : h)))}
-                          />
-                        </label>
-                        <label className="field">
-                          <span>Protocol</span>
-                          <select
-                            value={hop.type}
-                            disabled={!canWrite}
-                            onChange={(e) => {
-                              const nextType = e.target.value as "wireguard" | "openvpn";
-                              const nextAdapter = nextType === "wireguard" ? `wg${idx}` : `tun${idx}`;
-                              setHops(hops.map((h, i) => (i === idx ? { ...h, type: nextType, adapter: nextAdapter, auth: nextType === "wireguard" ? null : h.auth } : h)));
+                {/* Target Scope */}
+                <section className="card" hidden={editorTab !== "scope"}>
+                  <div className="card-head">
+                    <h3>Scope</h3>
+                    <span className="muted">
+                      {parsedInScope.length} in-scope CIDR{parsedInScope.length === 1 ? "" : "s"}
+                      {ipv4Total > 0 ? ` (~${ipv4Total.toLocaleString()} IPv4 addresses)` : ""}
+                    </span>
+                  </div>
+
+                  <div className="form-grid">
+                    <label className="field">
+                      <span>In-scope CIDRs / IPs (one per line)</span>
+                      <textarea
+                        rows={5}
+                        value={inScopeCidrs}
+                        disabled={!canWrite}
+                        placeholder={"10.2.10.0/24\n10.2.20.15/32"}
+                        onChange={(e) => setInScopeCidrs(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Excluded CIDRs / IPs — hard deny (one per line)</span>
+                      <textarea
+                        rows={5}
+                        value={excludedCidrs}
+                        disabled={!canWrite}
+                        placeholder={"10.2.10.254/32"}
+                        onChange={(e) => setExcludedCidrs(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>In-scope domains (optional)</span>
+                      <textarea
+                        rows={2}
+                        value={inScopeDomains}
+                        disabled={!canWrite}
+                        placeholder={"*.corp.example"}
+                        onChange={(e) => setInScopeDomains(e.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Excluded domains (optional)</span>
+                      <textarea
+                        rows={2}
+                        value={excludedDomains}
+                        disabled={!canWrite}
+                        placeholder={"prod-pay.corp.example"}
+                        onChange={(e) => setExcludedDomains(e.target.value)}
+                      />
+                    </label>
+                  </div>
+
+                  <details className="fold" style={{ marginTop: 10 }}>
+                    <summary>Advanced tiers (auth dependencies &amp; third-party infra)</summary>
+                    <div className="form-grid" style={{ marginTop: 8 }}>
+                      <label className="field">
+                        <span>Auth dependency domains (login allowed, scanning denied)</span>
+                        <textarea rows={2} value={authDepDomains} disabled={!canWrite} placeholder="login.microsoftonline.com" onChange={(e) => setAuthDepDomains(e.target.value)} />
+                      </label>
+                      <label className="field">
+                        <span>Third-party infra domains (passive only)</span>
+                        <textarea rows={2} value={thirdPartyDomains} disabled={!canWrite} placeholder="*.cloudflare.com" onChange={(e) => setThirdPartyDomains(e.target.value)} />
+                      </label>
+                    </div>
+                  </details>
+                </section>
+
+                {/* Egress & VPN */}
+                <section className="card" hidden={editorTab !== "egress"}>
+                  <div className="card-head">
+                    <h3>Egress &amp; VPN</h3>
+                    <div className="seg-group" style={{ marginLeft: "auto" }}>
+                      <button
+                        type="button"
+                        className={egressMode === "adapter" ? "active" : ""}
+                        disabled={!canWrite}
+                        onClick={() => setEgressMode("adapter")}
+                      >
+                        Adapter / Network
+                      </button>
+                      <button
+                        type="button"
+                        className={egressMode === "chain" ? "active" : ""}
+                        disabled={!canWrite}
+                        onClick={() => setEgressMode("chain")}
+                      >
+                        VPN Chain ({hops.length})
+                      </button>
+                    </div>
+                  </div>
+
+                  {egressMode === "adapter" ? (
+                    <div className="config-fields">
+                      {!creating && /^(wg|tun)\d+$/.test(adapter.trim()) && vpnFiles.some((f) => f.name.endsWith(".conf") || f.name.endsWith(".ovpn")) && (
+                        <div className="banner warn static">
+                          <span>
+                            <strong>{adapter.trim()}</strong> is configured as an existing adapter, not a VPN chain — so the gate will not start your uploaded profile automatically.
+                          </span>
+                          <button
+                            type="button"
+                            className="console-setup-btn"
+                            disabled={!canWrite || busy}
+                            onClick={() => {
+                              const first = vpnFiles.find((f) => f.name.endsWith(".conf") || f.name.endsWith(".ovpn"));
+                              if (first) applyHopAndSave(first.path);
                             }}
                           >
-                            <option value="wireguard">WireGuard (.conf)</option>
-                            <option value="openvpn">OpenVPN (.ovpn)</option>
+                            Start {vpnFiles.find((f) => f.name.endsWith(".conf") || f.name.endsWith(".ovpn"))?.name} as VPN hop →
+                          </button>
+                        </div>
+                      )}
+                      <label className="field">
+                        <span>Pick a detected runner interface or type an adapter / CIDR</span>
+                        <div className="adapter-pick-row">
+                          <select
+                            disabled={!canWrite}
+                            value={
+                              (netPoll.data?.vantage.interfaces ?? []).some((i) => i.name === adapter)
+                                ? adapter
+                                : ""
+                            }
+                            onChange={(e) => {
+                              if (e.target.value) setAdapter(e.target.value);
+                            }}
+                          >
+                            <option value="">Detected interfaces…</option>
+                            {(netPoll.data?.vantage.interfaces ?? []).map((iface) => (
+                              <option key={iface.name} value={iface.name}>
+                                {iface.name} ({iface.state}){iface.addresses.length ? ` — ${iface.addresses.join(", ")}` : ""}
+                              </option>
+                            ))}
                           </select>
-                        </label>
-                        <label className="field">
-                          <span>Tunnel adapter</span>
                           <input
-                            value={hop.adapter}
+                            value={adapter}
                             disabled={!canWrite}
-                            placeholder={hop.type === "wireguard" ? "wg0" : "tun0"}
-                            onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, adapter: e.target.value } : h)))}
+                            placeholder="10.213.77.0/24 or tun0"
+                            onChange={(e) => setAdapter(e.target.value)}
                           />
-                        </label>
-                        <label className="field">
-                          <span>Profile path</span>
-                          <input
-                            list="vpn-files-suggest"
-                            value={hop.config}
-                            disabled={!canWrite}
-                            placeholder={hop.type === "wireguard" ? "vpn/ludus.conf" : "vpn/client.ovpn"}
-                            onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, config: e.target.value } : h)))}
-                          />
-                        </label>
-                        {hop.type === "openvpn" && (
-                          <label className="field span-2">
-                            <span>OpenVPN auth file (optional)</span>
-                            <input
-                              list="vpn-files-suggest"
-                              value={hop.auth ?? ""}
-                              disabled={!canWrite}
-                              placeholder="vpn/client.auth"
-                              onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, auth: e.target.value || null } : h)))}
+                        </div>
+                      </label>
+                    </div>
+                  ) : (
+                    <div className="vpn-section">
+                      {/* Upload VPN profiles */}
+                      <div className="vpn-upload-box">
+                        <div className="vpn-upload-head">
+                          <strong>VPN profiles ({vpnFiles.length})</strong>
+                          {creating ? (
+                            <span className="muted">Save the new engagement first, then upload or paste WireGuard (.conf) or OpenVPN (.ovpn / .auth) configs.</span>
+                          ) : (
+                            <div className="vpn-upload-actions">
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                disabled={!canWrite || busy}
+                                onClick={() => setShowPasteVpn((v) => !v)}
+                              >
+                                {showPasteVpn ? "Hide paste" : "Paste config"}
+                              </button>
+                              <label className={`vpn-upload-btn${!canWrite ? " disabled" : ""}`}>
+                                Upload file
+                                <input
+                                  type="file"
+                                  accept=".conf,.ovpn,.auth,.crt,.key,.pem"
+                                  disabled={!canWrite || busy}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    if (f) void handleVpnUpload(f);
+                                    e.target.value = "";
+                                  }}
+                                />
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                        {showPasteVpn && !creating && (
+                          <div className="vpn-paste-box">
+                            <div className="vpn-paste-head">
+                              <label className="field" style={{ flex: "1 1 180px" }}>
+                                <span>Filename (.conf for WireGuard, .ovpn for OpenVPN, .auth for credentials)</span>
+                                <input
+                                  value={pasteVpnName}
+                                  disabled={!canWrite || busy}
+                                  placeholder="ludus.conf"
+                                  onChange={(e) => setPasteVpnName(e.target.value)}
+                                />
+                              </label>
+                              <div className="chips" style={{ alignSelf: "flex-end" }}>
+                                <button type="button" onClick={() => setPasteVpnName("ludus.conf")}>ludus.conf</button>
+                                <button type="button" onClick={() => setPasteVpnName("client.ovpn")}>client.ovpn</button>
+                                <button type="button" onClick={() => setPasteVpnName("client.auth")}>client.auth</button>
+                              </div>
+                            </div>
+                            <textarea
+                              rows={7}
+                              value={pasteVpnText}
+                              disabled={!canWrite || busy}
+                              placeholder={"[Interface]\nPrivateKey = ...\nAddress = ...\n\n[Peer]\nPublicKey = ...\nEndpoint = ...\nAllowedIPs = ..."}
+                              onChange={(e) => setPasteVpnText(e.target.value)}
                             />
-                          </label>
+                            <div className="vpn-paste-actions">
+                              <button
+                                type="button"
+                                className="send-btn"
+                                disabled={!canWrite || busy || !pasteVpnText.trim() || !pasteVpnName.trim()}
+                                onClick={() => handleVpnPasteSave(true)}
+                              >
+                                Save &amp; Use as Hop
+                              </button>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                disabled={!canWrite || busy || !pasteVpnText.trim() || !pasteVpnName.trim()}
+                                onClick={() => handleVpnPasteSave(false)}
+                              >
+                                Save file only
+                              </button>
+                              <button type="button" className="ghost-btn" onClick={() => setShowPasteVpn(false)}>
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {vpnFiles.length > 0 && (
+                          <div className="vpn-file-list">
+                            {vpnFiles.map((f) => (
+                              <div key={f.path} className="vpn-file-row">
+                                <code>{f.path}</code>
+                                <span className="muted">{f.size} B</span>
+                                <span className="spacer" />
+                                {(f.name.endsWith(".conf") || f.name.endsWith(".ovpn")) && (
+                                  <button
+                                    type="button"
+                                    className="ghost-btn"
+                                    disabled={!canWrite || busy || hops.length >= 4}
+                                    onClick={() => applyHopAndSave(f.path)}
+                                  >
+                                    Use &amp; Start
+                                  </button>
+                                )}
+                                <button type="button" className="ghost-btn" disabled={!canWrite || busy} onClick={() => void handleVpnDelete(f.name)}>
+                                  Remove
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Hops list */}
+                      <div className="hops-list">
+                        {hops.map((hop, idx) => (
+                          <div key={idx} className="hop-card">
+                            <div className="hop-head">
+                              <strong>Hop {idx + 1}</strong>
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                disabled={!canWrite}
+                                onClick={() => setHops(hops.filter((_, i) => i !== idx))}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                            <div className="form-grid">
+                              <label className="field">
+                                <span>Hop name</span>
+                                <input
+                                  value={hop.name}
+                                  disabled={!canWrite}
+                                  onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, name: e.target.value } : h)))}
+                                />
+                              </label>
+                              <label className="field">
+                                <span>Protocol</span>
+                                <select
+                                  value={hop.type}
+                                  disabled={!canWrite}
+                                  onChange={(e) => {
+                                    const nextType = e.target.value as "wireguard" | "openvpn";
+                                    const nextAdapter = nextType === "wireguard" ? `wg${idx}` : `tun${idx}`;
+                                    setHops(hops.map((h, i) => (i === idx ? { ...h, type: nextType, adapter: nextAdapter, auth: nextType === "wireguard" ? null : h.auth } : h)));
+                                  }}
+                                >
+                                  <option value="wireguard">WireGuard (.conf)</option>
+                                  <option value="openvpn">OpenVPN (.ovpn)</option>
+                                </select>
+                              </label>
+                              <label className="field">
+                                <span>Tunnel adapter</span>
+                                <input
+                                  value={hop.adapter}
+                                  disabled={!canWrite}
+                                  placeholder={hop.type === "wireguard" ? "wg0" : "tun0"}
+                                  onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, adapter: e.target.value } : h)))}
+                                />
+                              </label>
+                              <label className="field">
+                                <span>Profile path</span>
+                                <input
+                                  list="vpn-files-suggest"
+                                  value={hop.config}
+                                  disabled={!canWrite}
+                                  placeholder={hop.type === "wireguard" ? "vpn/ludus.conf" : "vpn/client.ovpn"}
+                                  onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, config: e.target.value } : h)))}
+                                />
+                              </label>
+                              {hop.type === "openvpn" && (
+                                <label className="field span-2">
+                                  <span>OpenVPN auth file (optional)</span>
+                                  <input
+                                    list="vpn-files-suggest"
+                                    value={hop.auth ?? ""}
+                                    disabled={!canWrite}
+                                    placeholder="vpn/client.auth"
+                                    onChange={(e) => setHops(hops.map((h, i) => (i === idx ? { ...h, auth: e.target.value || null } : h)))}
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                        <datalist id="vpn-files-suggest">
+                          {vpnFiles.map((f) => (
+                            <option key={f.path} value={f.path} />
+                          ))}
+                        </datalist>
+                        {hops.length < 4 && (
+                          <button type="button" className="ghost-btn" disabled={!canWrite} onClick={() => addHopForFile()}>
+                            + Add VPN hop
+                          </button>
                         )}
                       </div>
                     </div>
-                  ))}
-                  <datalist id="vpn-files-suggest">
-                    {vpnFiles.map((f) => (
-                      <option key={f.path} value={f.path} />
-                    ))}
-                  </datalist>
-                  {hops.length < 4 && (
-                    <button type="button" className="ghost-btn" disabled={!canWrite} onClick={() => addHopForFile()}>
-                      + Add VPN hop
-                    </button>
                   )}
-                </div>
-              </div>
-            )}
 
-            {/* Live gate status for the active engagement */}
-            {!creating && data.detail.active && egressLive && (
-              <div className="gate-live-wrap">
-                <div className={`gate-live-strip ${egressLive.problem ? "bad" : "ok"}`}>
-                  <span className={`chip-dot ${egressLive.problem ? "deny" : "allow"}`} />
-                  <span>
-                    {egressLive.problem
-                      ? `Gate: ${egressLive.problem}`
-                      : `Gate active on ${egressLive.interface}${egressLive.addresses?.length ? ` (${egressLive.addresses.join(", ")})` : ""}`}
-                  </span>
-                  <button type="button" className="ghost-btn" style={{ marginLeft: "auto" }} onClick={() => void netPoll.refresh()}>
-                    Refresh gate
-                  </button>
-                </div>
-                {egressLive.chain && egressLive.chain.length > 0 && (
-                  <div className="gate-chain-list">
-                    {egressLive.chain.map((hop) => (
-                      <div key={hop.name} className="gate-chain-row">
-                        <span className={`badge ${hop.state === "connected" ? "allow" : hop.state === "failed" ? "failed" : "ask"}`}>
-                          {hop.state}
+                  {/* Live gate status for the active engagement */}
+                  {!creating && data.detail.active && egressLive && (
+                    <div className="gate-live-wrap">
+                      <div className={`gate-live-strip ${egressLive.problem ? "bad" : "ok"}`}>
+                        <span className={`chip-dot ${egressLive.problem ? "deny" : "allow"}`} />
+                        <span>
+                          {egressLive.problem
+                            ? `Gate: ${egressLive.problem}`
+                            : `Gate active on ${egressLive.interface}${egressLive.addresses?.length ? ` (${egressLive.addresses.join(", ")})` : ""}`}
                         </span>
-                        <strong>{hop.name}</strong>
-                        <span className="muted">
-                          {hop.type} · {hop.adapter}
-                          {hop.addresses?.length ? ` · ${hop.addresses.join(", ")}` : ""}
-                          {hop.remotes?.length ? ` → ${hop.remotes.join(", ")}` : ""}
-                        </span>
-                        {hop.problem && <div className="error-text" style={{ width: "100%", margin: "2px 0 0" }}>{hop.problem}</div>}
-                        {hop.log?.length > 0 && hop.state !== "connected" && (
-                          <pre className="gate-hop-log">{hop.log.slice(-4).join("\n")}</pre>
+                        <button type="button" className="ghost-btn" style={{ marginLeft: "auto" }} onClick={() => void netPoll.refresh()}>
+                          Refresh gate
+                        </button>
+                      </div>
+                      {egressLive.chain && egressLive.chain.length > 0 && (
+                        <div className="gate-chain-list">
+                          {egressLive.chain.map((hop) => (
+                            <div key={hop.name} className="gate-chain-row">
+                              <span className={`badge ${hop.state === "connected" ? "allow" : hop.state === "failed" ? "failed" : "ask"}`}>
+                                {hop.state}
+                              </span>
+                              <strong>{hop.name}</strong>
+                              <span className="muted">
+                                {hop.type} · {hop.adapter}
+                                {hop.addresses?.length ? ` · ${hop.addresses.join(", ")}` : ""}
+                                {hop.remotes?.length ? ` → ${hop.remotes.join(", ")}` : ""}
+                              </span>
+                              {hop.problem && <div className="error-text" style={{ width: "100%", margin: "2px 0 0" }}>{hop.problem}</div>}
+                              {hop.log?.length > 0 && hop.state !== "connected" && (
+                                <pre className="gate-hop-log">{hop.log.slice(-4).join("\n")}</pre>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+
+                {/* Basics, Authorization & Danger Zone */}
+                <div className="tab-section-stack" hidden={editorTab !== "basics"}>
+                  <section className="card">
+                    <div className="card-head">
+                      <h3>Basics &amp; Authorization</h3>
+                    </div>
+
+                    <div className="form-grid">
+                      <label className="field">
+                        <span>Engagement name</span>
+                        <input
+                          value={name}
+                          disabled={!canWrite || !creating}
+                          placeholder="e.g. goad-lab or acme-q1"
+                          onChange={(e) => setName(e.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Kind</span>
+                        <select value={kind} disabled={!canWrite} onChange={(e) => setKind(e.target.value as "client" | "lab" | "ctf")}>
+                          <option value="lab">Lab (own range — supports L3 &amp; reset)</option>
+                          <option value="ctf">CTF / training</option>
+                          <option value="client">Client audit (strictest guardrails)</option>
+                        </select>
+                      </label>
+                      <label className="field span-2">
+                        <span>Purpose</span>
+                        <input value={purpose} disabled={!canWrite} placeholder="Authorized internal security audit…" onChange={(e) => setPurpose(e.target.value)} />
+                      </label>
+                      <label className="field">
+                        <span>Authorized by</span>
+                        <input value={authorizedBy} disabled={!canWrite} placeholder="Client CISO / operator" onChange={(e) => setAuthorizedBy(e.target.value)} />
+                      </label>
+                      <label className="field">
+                        <span>RoE / Reference</span>
+                        <input value={reference} disabled={!canWrite} placeholder="SOW-2026-01 / own lab" onChange={(e) => setReference(e.target.value)} />
+                      </label>
+                      <label className="field">
+                        <span>Window start (optional, local time)</span>
+                        <input type="datetime-local" value={notBefore} disabled={!canWrite} onChange={(e) => setNotBefore(e.target.value)} />
+                      </label>
+                      <label className="field">
+                        <span>Window end (optional, local time)</span>
+                        <input type="datetime-local" value={notAfter} disabled={!canWrite} onChange={(e) => setNotAfter(e.target.value)} />
+                      </label>
+                    </div>
+                  </section>
+
+                  {!creating && (kind !== "client" || (data.multi && data.engagements.length > 1)) && (
+                    <section className="card scope-danger-card">
+                      <div className="card-head">
+                        <h3>Reset &amp; Danger Zone</h3>
+                      </div>
+                      <div className="reset-zone">
+                        {kind !== "client" && (
+                          confirmReset ? (
+                            <>
+                              <span className="muted">Archive old data &amp; start fresh?</span>
+                              <button type="button" className="kill" disabled={!canWrite || busy} onClick={() => void doReset()}>
+                                Confirm reset
+                              </button>
+                              <button type="button" className="ghost-btn" onClick={() => setConfirmReset(false)}>
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            !confirmDelete && (
+                              <button
+                                type="button"
+                                className="ghost-btn"
+                                disabled={!canWrite || busy}
+                                title="Moves existing progress into an archived folder and starts this lab fresh (keeps passphrase & LLM config)"
+                                onClick={() => {
+                                  setConfirmDelete(false);
+                                  setConfirmReset(true);
+                                }}
+                              >
+                                Archive &amp; reset progress
+                              </button>
+                            )
+                          )
+                        )}
+
+                        {data.multi && data.engagements.length > 1 && (
+                          confirmDelete ? (
+                            <>
+                              <label className="delete-data-check">
+                                <input
+                                  type="checkbox"
+                                  checked={kind !== "client" && deleteWithData}
+                                  disabled={kind === "client"}
+                                  onChange={(e) => setDeleteWithData(e.target.checked)}
+                                />
+                                <span>{kind === "client" ? "Keep client data (protected)" : "Also delete progress & data"}</span>
+                              </label>
+                              <button type="button" className="kill" disabled={!canWrite || busy} onClick={() => void doDelete()}>
+                                Confirm delete
+                              </button>
+                              <button type="button" className="ghost-btn" onClick={() => setConfirmDelete(false)}>
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            !confirmReset && (
+                              <button
+                                type="button"
+                                className="kill"
+                                disabled={!canWrite || busy}
+                                title="Delete this engagement configuration (and optionally its stored data)"
+                                onClick={() => {
+                                  setConfirmReset(false);
+                                  setConfirmDelete(true);
+                                }}
+                              >
+                                Delete engagement
+                              </button>
+                            )
+                          )
                         )}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
+                    </section>
+                  )}
+                </div>
 
-          {/* Save + Archive/Reset */}
-          <div className="scope-footer-bar">
-            <button
-              type="button"
-              className="send-btn"
-              disabled={!canWrite || busy || !name.trim()}
-              onClick={() => void save(true)}
-            >
-              {busy ? "Saving…" : creating ? "Create & Activate" : data.detail.active ? "Save & Reload Gate" : "Save & Activate"}
-            </button>
-            {!creating && !data.detail.active && (
-              <button type="button" className="ghost-btn" disabled={!canWrite || busy} onClick={() => void save(false)}>
-                Save without switching
-              </button>
-            )}
-
-            {!creating && (
-              <div className="reset-zone">
-                {kind !== "client" && (
-                  confirmReset ? (
-                    <>
-                      <span className="muted">Archive old data & start fresh?</span>
-                      <button type="button" className="kill" disabled={!canWrite || busy} onClick={() => void doReset()}>
-                        Confirm reset
-                      </button>
-                      <button type="button" className="ghost-btn" onClick={() => setConfirmReset(false)}>
-                        Cancel
-                      </button>
-                    </>
-                  ) : (
-                    !confirmDelete && (
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        disabled={!canWrite || busy}
-                        title="Moves existing progress into an archived folder and starts this lab fresh (keeps passphrase & LLM config)"
-                        onClick={() => {
-                          setConfirmDelete(false);
-                          setConfirmReset(true);
-                        }}
-                      >
-                        Archive & reset progress
-                      </button>
-                    )
-                  )
-                )}
-
-                {data.multi && data.engagements.length > 1 && (
-                  confirmDelete ? (
-                    <>
-                      <label className="delete-data-check">
-                        <input
-                          type="checkbox"
-                          checked={kind !== "client" && deleteWithData}
-                          disabled={kind === "client"}
-                          onChange={(e) => setDeleteWithData(e.target.checked)}
-                        />
-                        <span>{kind === "client" ? "Keep client data (protected)" : "Also delete progress & data"}</span>
-                      </label>
-                      <button type="button" className="kill" disabled={!canWrite || busy} onClick={() => void doDelete()}>
-                        Confirm delete
-                      </button>
-                      <button type="button" className="ghost-btn" onClick={() => setConfirmDelete(false)}>
-                        Cancel
-                      </button>
-                    </>
-                  ) : (
-                    !confirmReset && (
-                      <button
-                        type="button"
-                        className="kill"
-                        disabled={!canWrite || busy}
-                        title="Delete this engagement configuration (and optionally its stored data)"
-                        onClick={() => {
-                          setConfirmReset(false);
-                          setConfirmDelete(true);
-                        }}
-                      >
-                        Delete engagement
-                      </button>
-                    )
-                  )
-                )}
-              </div>
-            )}
-          </div>
+                {/* Sticky Save bar */}
+                <div className={`scope-footer-bar${isDirty ? " is-dirty" : ""}`}>
+                  <button
+                    type="button"
+                    className="send-btn"
+                    disabled={!canWrite || busy || !name.trim()}
+                    onClick={() => void save(true)}
+                  >
+                    {busy ? "Saving…" : creating ? "Create & Activate" : data.detail.active ? "Save & Reload Gate" : "Save & Activate"}
+                  </button>
+                  {!creating && !data.detail.active && (
+                    <button type="button" className="ghost-btn" disabled={!canWrite || busy} onClick={() => void save(false)}>
+                      Save without switching
+                    </button>
+                  )}
+                  {isDirty && !creating && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={busy}
+                      onClick={() => loadIntoForm(data.detail.config)}
+                    >
+                      Discard changes
+                    </button>
+                  )}
+                  <span className="muted" style={{ marginLeft: "auto", fontSize: 12 }}>
+                    {isDirty ? "Unsaved changes across Scope, Egress, and Basics" : "All changes saved"}
+                  </span>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
     </div>

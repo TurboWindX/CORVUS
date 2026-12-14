@@ -68,6 +68,18 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Changed
 
+- Three more tabs are split into sections, as the Assistant tab was. **Depot**: *Loot*,
+  *Tickets & Certs*, *Hashes & Export*, *Import & Storage*. **Network**: *Egress &
+  Reachability*, *Pivots (Perches)*, *Diagnostics*; a pivot that waits for approval is behind
+  the second section and is counted in a badge beside the section names. **Scope**: the editor
+  has *Scope*, *Egress & VPN* and *Basics & Reset*, a save bar that stays in view, a mark for
+  unsaved changes and **Discard changes**. The assistant console is resized by dragging its top
+  edge (double-click to reset) and folded with one button; the three size buttons are gone. The
+  Assistant tab's Roles section shows the engagement's spend against its caps, with a link to
+  Autonomy. Nothing changed in `core`. The Scope tab's test for unsaved changes was run on a
+  configuration read from the API (a chain and a window; an adapter and no window): none
+  reported after loading, one after an edit. The new layouts were not seen in a browser.
+
 - The Assistant tab is split into four sections: **Roles** (the provider, model and effort of
   Raven and of the crows, side by side, each saved with its own button), **Providers**
   (sign-in, keys, the third-party switch), **Local Engine** (the bundled models, the keep-alive

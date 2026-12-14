@@ -351,17 +351,9 @@ function Detail({ item, secret }: { item: LootItem; secret?: Secret }) {
   );
 }
 
-function DepotOverviewCards({
-  sections,
-  act,
-  off,
-}: {
-  sections: DepotSections;
-  act: Act;
-  off: boolean;
-}) {
+function TicketsAndCertsCards({ sections }: { sections: DepotSections }) {
   return (
-    <div className="depot-sections">
+    <div className="two-col">
       <div className="card">
         <div className="card-head">
           <h4>Tickets</h4>
@@ -431,69 +423,76 @@ function DepotOverviewCards({
         )}
         <p className="muted">A certificate becomes a usable login after cert_auth recovers its hash or TGT.</p>
       </div>
-
-      <div className="card">
-        <div className="card-head">
-          <h4>Kept for export</h4>
-          <span className="badge">{sections.exportOnly.length}</span>
-        </div>
-        {sections.exportOnly.length === 0 ? (
-          <p className="muted">No export-only hashes stored.</p>
-        ) : (
-          <>
-            <div className="table-wrap">
-              <table className="scope">
-                <thead>
-                  <tr>
-                    <th>Account</th>
-                    <th>Type</th>
-                    <th>Description</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sections.exportOnly.map((h) => (
-                    <tr key={h.id}>
-                      <td>{h.account || "—"}</td>
-                      <td>
-                        <code>{h.hashType}</code>
-                        {h.cracked && <span className="tag done">cracked</span>}
-                      </td>
-                      <td>{h.description}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <fieldset className="depot-form" disabled={off}>
-              <div className="row">
-                <button
-                  disabled={sections.exportableCount === 0}
-                  onClick={() =>
-                    act(async () => {
-                      await download(
-                        "/loot/hashes/export",
-                        { include_machine: sections.exportHasMachine },
-                        "hashes.zip",
-                      );
-                    })
-                  }
-                >
-                  Export hashes (.zip)
-                </button>
-              </div>
-            </fieldset>
-          </>
-        )}
-        <p className="muted">
-          Kept to be exported and cracked elsewhere — the runner&apos;s hashcat has no mode for these hash types
-          (written as <code>no-hashcat-mode-&lt;type&gt;.txt</code> in the zip).
-        </p>
-      </div>
     </div>
   );
 }
 
+function ExportOnlyHashesCard({ sections, act, off }: { sections: DepotSections; act: Act; off: boolean }) {
+  return (
+    <div className="card">
+      <div className="card-head">
+        <h4>Kept for export</h4>
+        <span className="badge">{sections.exportOnly.length}</span>
+      </div>
+      {sections.exportOnly.length === 0 ? (
+        <p className="muted">No export-only hashes stored.</p>
+      ) : (
+        <>
+          <div className="table-wrap">
+            <table className="scope">
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Type</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sections.exportOnly.map((h) => (
+                  <tr key={h.id}>
+                    <td>{h.account || "—"}</td>
+                    <td>
+                      <code>{h.hashType}</code>
+                      {h.cracked && <span className="tag done">cracked</span>}
+                    </td>
+                    <td>{h.description}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <fieldset className="depot-form" disabled={off}>
+            <div className="row">
+              <button
+                disabled={sections.exportableCount === 0}
+                onClick={() =>
+                  act(async () => {
+                    await download(
+                      "/loot/hashes/export",
+                      { include_machine: sections.exportHasMachine },
+                      "hashes.zip",
+                    );
+                  })
+                }
+              >
+                Export hashes (.zip)
+              </button>
+            </div>
+          </fieldset>
+        </>
+      )}
+      <p className="muted">
+        Kept to be exported and cracked elsewhere — the runner&apos;s hashcat has no mode for these hash types
+        (written as <code>no-hashcat-mode-&lt;type&gt;.txt</code> in the zip).
+      </p>
+    </div>
+  );
+}
+
+type DepotView = "loot" | "tickets" | "hashes" | "import";
+
 export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
+  const [view, setView] = useState<DepotView>("loot");
   const [kind, setKind] = useState("");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -521,6 +520,8 @@ export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
     void allLoot.refresh();
   };
   const sections = partitionDepotItems((allLoot.data ?? data).items, directory.data);
+  const ticketCertCount = sections.tickets.length + sections.certificates.length;
+  const uncrackedCount = summary.hashes.reduce((sum, row) => sum + row.to_crack, 0);
 
   const show = (item: LootItem) =>
     act(async () => {
@@ -536,212 +537,306 @@ export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
     });
 
   return (
-    <div className="depot">
+    <div className="depot tab-page">
       {summary.locked && <div className="banner warn static">Depot locked. {summary.lock_reason}</div>}
-      <div className="chips">
-        <span className="badge">{summary.total} items</span>
-        {KINDS.filter((name) => summary.kinds[name]).map((name) => (
-          <button key={name} className={kind === name ? "badge chosen" : "badge"} onClick={() => setKind(kind === name ? "" : name)}>
-            {summary.kinds[name]} {name}
+
+      <div className="tab-subnav">
+        <div className="seg-group" role="tablist" aria-label="Depot sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "loot"}
+            className={view === "loot" ? "active" : ""}
+            onClick={() => setView("loot")}
+          >
+            Loot
+            <span className="tab-count">{summary.total}</span>
           </button>
-        ))}
-        {summary.valid > 0 && <span className="badge done">{summary.valid} shown to work</span>}
-        <span className="muted">Values are encrypted at rest. Showing one is recorded in the evidence log.</span>
-        <FileQuotaCard act={act} off={off} />
-      </div>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "tickets"}
+            className={view === "tickets" ? "active" : ""}
+            onClick={() => setView("tickets")}
+          >
+            Tickets &amp; Certs
+            {ticketCertCount > 0 && <span className="tab-count">{ticketCertCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "hashes"}
+            className={view === "hashes" ? "active" : ""}
+            onClick={() => setView("hashes")}
+          >
+            Hashes &amp; Export
+            {uncrackedCount > 0 && <span className="tab-count">{uncrackedCount}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === "import"}
+            className={view === "import" ? "active" : ""}
+            onClick={() => setView("import")}
+          >
+            Import &amp; Storage
+            {summary.imports > 0 && <span className="tab-count">{summary.imports}</span>}
+          </button>
+        </div>
 
-      <div className="two-col">
-        <ImportCard act={act} off={off} done={done} />
-        <HashCard data={data} act={act} off={off} done={done} />
-      </div>
-      <DepotOverviewCards sections={sections} act={act} off={off} />
-      <AddCard act={act} off={off} done={done} />
-
-      <div className="card">
-        <div className="card-head">
-          <h3>Loot</h3>
-          <select value={kind} onChange={(e) => setKind(e.target.value)}>
-            <option value="">all kinds</option>
-            {KINDS.map((name) => (
-              <option key={name}>{name}</option>
-            ))}
-          </select>
-          <input placeholder="search account, host, path, tag…" value={query} onChange={(e) => setQuery(e.target.value)} />
-          <span className="muted">
-            {data.matching} matching{data.matching > data.items.length && `, newest ${data.items.length} shown`}
+        <div className="tab-subnav-meta">
+          {summary.valid > 0 && <span className="badge done">{summary.valid} shown to work</span>}
+          <span className="muted" style={{ fontSize: 12 }}>
+            Encrypted at rest · reveals logged to evidence
           </span>
         </div>
-        {data.items.length === 0 ? (
-          <div className="empty">
-            {summary.total === 0
-              ? "Nothing in the depot. Import secretsdump, NetExec, Snaffler or Certipy output above, or add an item by hand."
-              : "Nothing matches."}
+      </div>
+
+      {/* LOOT TABLE (primary daily view) */}
+      <div className="tab-section-stack" hidden={view !== "loot"}>
+        <div className="chips">
+          <button type="button" className={kind === "" ? "badge chosen" : "badge"} onClick={() => setKind("")}>
+            all ({summary.total})
+          </button>
+          {KINDS.filter((name) => summary.kinds[name]).map((name) => (
+            <button
+              type="button"
+              key={name}
+              className={kind === name ? "badge chosen" : "badge"}
+              onClick={() => setKind(kind === name ? "" : name)}
+            >
+              {summary.kinds[name]} {name}
+            </button>
+          ))}
+        </div>
+
+        <div className="card">
+          <div className="card-head">
+            <h3>Loot</h3>
+            <select value={kind} onChange={(e) => setKind(e.target.value)}>
+              <option value="">all kinds</option>
+              {KINDS.map((name) => (
+                <option key={name}>{name}</option>
+              ))}
+            </select>
+            <input placeholder="search account, host, path, tag…" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <span className="muted">
+              {data.matching} matching{data.matching > data.items.length && `, newest ${data.items.length} shown`}
+            </span>
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ marginLeft: "auto" }}
+              onClick={() => setView("import")}
+            >
+              + Import / Add
+            </button>
           </div>
-        ) : (
-          <table className="loot">
-            <thead>
-              <tr>
-                <th>Kind</th>
-                <th>Account</th>
-                <th>Type / where</th>
-                <th>Value</th>
-                <th>Found on</th>
-                <th>Status</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {data.items.map((item) => {
-                const secret = secrets[item.id];
-                return (
-                  <Fragment key={item.id}>
-                    <tr>
-                      <td>
-                        <span className="badge">{item.kind}</span>
-                      </td>
-                      <td>
-                        {who(item)}
-                        {item.tags.map((tag) => (
-                          <span key={tag} className={`tag ${tag}`}>
-                            {tag}
-                          </span>
-                        ))}
-                      </td>
-                      <td className="wrap">
-                        {what(item)}
-                        {item.cracked && <span className="tag done">cracked</span>}
-                        {item.shared_by > 1 && (
-                          <span className="tag ask" title="Several accounts hold this same secret">
-                            shared ×{item.shared_by}
-                          </span>
-                        )}
-                      </td>
-                      <td className="value">
-                        {item.file ? (
-                          <FileCell item={item} off={off} act={act} />
-                        ) : secret && !off ? (
-                          <>
-                            <code>{secret.value || "(no value; see details)"}</code>
-                            <button onClick={() => void navigator.clipboard.writeText(secret.value)}>Copy</button>
-                            <button onClick={() => hide(item.id)}>Hide</button>
-                          </>
-                        ) : (
-                          <>
-                            <span className="muted">••••••••</span>
-                            <button disabled={off} onClick={() => show(item)}>
-                              Show
-                            </button>
-                          </>
-                        )}
-                      </td>
-                      <td>
-                        {item.found_on.join(", ") || <span className="muted">—</span>}
-                        {item.works_on.length > 0 && (
-                          <div className="muted">works on {item.works_on.map((w) => w.asset).join(", ")}</div>
-                        )}
-                      </td>
-                      <td>
-                        <select
-                          className={`status ${item.status}`}
-                          value={item.status}
-                          disabled={off}
-                          onChange={(e) => update(item.id, { status: e.target.value })}
-                        >
-                          {STATUSES.map((status) => (
-                            <option key={status} value={status}>
-                              {status.replace("_", " ")}
-                            </option>
+          {data.items.length === 0 ? (
+            <div className="empty">
+              {summary.total === 0 ? (
+                <>
+                  Nothing in the depot yet.{" "}
+                  <button type="button" className="link-btn" onClick={() => setView("import")}>
+                    Import secretsdump, NetExec, Snaffler, or Certipy output →
+                  </button>
+                </>
+              ) : (
+                "Nothing matches."
+              )}
+            </div>
+          ) : (
+            <table className="loot">
+              <thead>
+                <tr>
+                  <th>Kind</th>
+                  <th>Account</th>
+                  <th>Type / where</th>
+                  <th>Value</th>
+                  <th>Found on</th>
+                  <th>Status</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {data.items.map((item) => {
+                  const secret = secrets[item.id];
+                  return (
+                    <Fragment key={item.id}>
+                      <tr>
+                        <td>
+                          <span className="badge">{item.kind}</span>
+                        </td>
+                        <td>
+                          {who(item)}
+                          {item.tags.map((tag) => (
+                            <span key={tag} className={`tag ${tag}`}>
+                              {tag}
+                            </span>
                           ))}
-                        </select>
-                      </td>
-                      <td>
-                        <button onClick={() => setOpen(open === item.id ? null : item.id)}>
-                          {open === item.id ? "Less" : "More"}
-                        </button>
-                      </td>
-                    </tr>
-                    {open === item.id && (
-                      <tr className="loot-more">
-                        <td colSpan={7}>
-                          <Detail item={item} secret={secret} />
-                          <button
+                        </td>
+                        <td className="wrap">
+                          {what(item)}
+                          {item.cracked && <span className="tag done">cracked</span>}
+                          {item.shared_by > 1 && (
+                            <span className="tag ask" title="Several accounts hold this same secret">
+                              shared ×{item.shared_by}
+                            </span>
+                          )}
+                        </td>
+                        <td className="value">
+                          {item.file ? (
+                            <FileCell item={item} off={off} act={act} />
+                          ) : secret && !off ? (
+                            <>
+                              <code>{secret.value || "(no value; see details)"}</code>
+                              <button onClick={() => void navigator.clipboard.writeText(secret.value)}>Copy</button>
+                              <button onClick={() => hide(item.id)}>Hide</button>
+                            </>
+                          ) : (
+                            <>
+                              <span className="muted">••••••••</span>
+                              <button disabled={off} onClick={() => show(item)}>
+                                Show
+                              </button>
+                            </>
+                          )}
+                        </td>
+                        <td>
+                          {item.found_on.join(", ") || <span className="muted">—</span>}
+                          {item.works_on.length > 0 && (
+                            <div className="muted">works on {item.works_on.map((w) => w.asset).join(", ")}</div>
+                          )}
+                        </td>
+                        <td>
+                          <select
+                            className={`status ${item.status}`}
+                            value={item.status}
                             disabled={off}
-                            onClick={() =>
-                              act(async () => {
-                                await api(`/loot/${item.id}/delete`, {});
-                                setOpen(null);
-                                done();
-                              })
-                            }
+                            onChange={(e) => update(item.id, { status: e.target.value })}
                           >
-                            Delete this item
+                            {STATUSES.map((status) => (
+                              <option key={status} value={status}>
+                                {status.replace("_", " ")}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          <button onClick={() => setOpen(open === item.id ? null : item.id)}>
+                            {open === item.id ? "Less" : "More"}
                           </button>
                         </td>
                       </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        )}
+                      {open === item.id && (
+                        <tr className="loot-more">
+                          <td colSpan={7}>
+                            <Detail item={item} secret={secret} />
+                            <button
+                              disabled={off}
+                              onClick={() =>
+                                act(async () => {
+                                  await api(`/loot/${item.id}/delete`, {});
+                                  setOpen(null);
+                                  done();
+                                })
+                              }
+                            >
+                              Delete this item
+                            </button>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
       </div>
 
-      {data.imports.length > 0 && (
-        <details className="card fold">
-          <summary>Imports ({summary.imports})</summary>
-          <table>
-            <tbody>
-              {data.imports
-                .slice()
-                .reverse()
-                .map((entry) => (
-                  <tr key={entry.id}>
-                    <td>{entry.id}</td>
-                    <td>{entry.parser}</td>
-                    <td>{entry.file}</td>
-                    <td>
-                      {entry.records} records, {entry.added} new
-                    </td>
-                    <td className="muted">
-                      {when(entry.at)} · sha256 {entry.sha256.slice(0, 16)}…
-                    </td>
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-        </details>
-      )}
+      {/* TICKETS & CERTIFICATES */}
+      <div className="tab-section-stack" hidden={view !== "tickets"}>
+        <TicketsAndCertsCards sections={sections} />
+      </div>
 
-      <details className="card fold">
-        <summary>Wipe the depot</summary>
-        <p className="muted">
-          Destroys every item, every kept import file and the encryption key. It cannot be undone. This is also the way
-          out when the depot was sealed with a passphrase you no longer have.
-        </p>
-        <div className="row">
-          <input
-            type="password"
-            placeholder="operator passphrase"
-            value={passphrase}
-            onChange={(e) => setPassphrase(e.target.value)}
-          />{" "}
-          <button
-            className="kill"
-            disabled={!signedIn || !passphrase}
-            onClick={() =>
-              act(async () => {
-                await api("/loot/wipe", { passphrase });
-                setPassphrase("");
-                setSecrets({});
-                done();
-              })
-            }
-          >
-            Wipe depot
-          </button>
+      {/* HASHES & EXPORT */}
+      <div className="tab-section-stack" hidden={view !== "hashes"}>
+        <div className="two-col">
+          <HashCard data={data} act={act} off={off} done={done} />
+          <ExportOnlyHashesCard sections={sections} act={act} off={off} />
         </div>
-      </details>
+      </div>
+
+      {/* IMPORT, MANUAL ADD, QUOTA & WIPE */}
+      <div className="tab-section-stack" hidden={view !== "import"}>
+        <ImportCard act={act} off={off} done={done} />
+        <AddCard act={act} off={off} done={done} />
+
+        <div className="card">
+          <div className="card-head">
+            <h4>Sealed file storage quota</h4>
+          </div>
+          <FileQuotaCard act={act} off={off} />
+        </div>
+
+        {data.imports.length > 0 && (
+          <details className="card fold" open>
+            <summary>Import history ({summary.imports})</summary>
+            <table>
+              <tbody>
+                {data.imports
+                  .slice()
+                  .reverse()
+                  .map((entry) => (
+                    <tr key={entry.id}>
+                      <td>{entry.id}</td>
+                      <td>{entry.parser}</td>
+                      <td>{entry.file}</td>
+                      <td>
+                        {entry.records} records, {entry.added} new
+                      </td>
+                      <td className="muted">
+                        {when(entry.at)} · sha256 {entry.sha256.slice(0, 16)}…
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </details>
+        )}
+
+        <details className="card fold">
+          <summary>Wipe the depot</summary>
+          <p className="muted">
+            Destroys every item, every kept import file and the encryption key. It cannot be undone. This is also the way
+            out when the depot was sealed with a passphrase you no longer have.
+          </p>
+          <div className="row">
+            <input
+              type="password"
+              placeholder="operator passphrase"
+              value={passphrase}
+              onChange={(e) => setPassphrase(e.target.value)}
+            />{" "}
+            <button
+              className="kill"
+              disabled={!signedIn || !passphrase}
+              onClick={() =>
+                act(async () => {
+                  await api("/loot/wipe", { passphrase });
+                  setPassphrase("");
+                  setSecrets({});
+                  done();
+                })
+              }
+            >
+              Wipe depot
+            </button>
+          </div>
+        </details>
+      </div>
     </div>
   );
 }

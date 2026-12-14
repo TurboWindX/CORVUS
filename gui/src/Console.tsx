@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { MouseEvent as ReactMouseEvent, useCallback, useEffect, useRef, useState } from "react";
 import { api, AssistantEvent, AssistantState, Plan } from "./api";
 import { Markdown } from "./Markdown";
 
@@ -214,10 +214,31 @@ export function Console({
   const [events, setEvents] = useState<AssistantEvent[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [customPx, setCustomPx] = useState<number | null>(null);
+  const sectionRef = useRef<HTMLElement>(null);
   const last = useRef(0);
   const lastThread = useRef("");
   const bottom = useRef<HTMLDivElement>(null);
   const busy = state?.busy ?? false;
+
+  const startResize = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startY = event.clientY;
+    const startH = sectionRef.current?.getBoundingClientRect().height ?? 320;
+    const parentH = sectionRef.current?.parentElement?.getBoundingClientRect().height ?? window.innerHeight;
+    if (height === "small") setSize("normal");
+    const onMove = (e: MouseEvent) => {
+      const next = Math.round(Math.max(150, Math.min(parentH * 0.82, startH + (startY - e.clientY))));
+      setCustomPx(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -297,7 +318,23 @@ export function Console({
   const activeCrows = (state?.crows?.active ?? 0) + (state?.crows?.queued ?? 0);
 
   return (
-    <section className={`console ${height}`}>
+    <section
+      ref={sectionRef}
+      className={`console ${height}`}
+      style={height !== "small" && customPx !== null ? { height: `${customPx}px` } : undefined}
+    >
+      <div
+        className="console-resize-handle"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Drag to resize assistant console"
+        title="Drag to resize · double-click to reset"
+        onMouseDown={startResize}
+        onDoubleClick={() => {
+          setCustomPx(null);
+          setSize("normal");
+        }}
+      />
       <div className="console-head">
         <strong>Assistant</strong>
         <button
@@ -322,7 +359,7 @@ export function Console({
               disabled={!signedIn}
               onClick={() => act(async () => { await api("/murder/stop", {}); await refresh(); })}
             >
-              Stop all
+              Stop crows
             </button>
           </span>
         )}
@@ -361,7 +398,7 @@ export function Console({
               disabled={!signedIn}
               onChange={(event) => act(async () => { await api("/assistant/auto", { enabled: event.target.checked }); await refresh(); })}
             />
-            proposes on its own
+            Auto-propose
           </label>
         )}
         {state?.queued && <span className="muted" title="Will be sent when the current turn ends">⏳ queued</span>}
@@ -377,7 +414,7 @@ export function Console({
             title="Open full multi-thread Chat view with Side question and @ record references"
             onClick={() => openView("Chat")}
           >
-            Full chat ↗
+            Full ↗
           </button>
         )}
         {configured && (
@@ -385,7 +422,7 @@ export function Console({
             type="button"
             className="ghost-btn"
             disabled={!signedIn || busy || events.length === 0}
-            title="The harness keeps plans, hosts and findings. Only the conversation starts over."
+            title="Start a new chat — the harness keeps plans, hosts and findings"
             onClick={() =>
               act(async () => {
                 await api("/assistant/reset", {});
@@ -395,22 +432,18 @@ export function Console({
               })
             }
           >
-            New chat
+            New
           </button>
         )}
-        <div className="seg-group" role="group" aria-label="Console height">
-          {(["small", "normal", "tall"] as const).map((sz) => (
-            <button
-              key={sz}
-              type="button"
-              className={height === sz ? "active" : ""}
-              aria-pressed={height === sz}
-              onClick={() => setSize(sz)}
-            >
-              {sz}
-            </button>
-          ))}
-        </div>
+        <button
+          type="button"
+          className="ghost-btn"
+          title={height === "small" ? "Expand assistant console" : "Collapse assistant console"}
+          aria-label={height === "small" ? "Expand assistant console" : "Collapse assistant console"}
+          onClick={() => setSize(height === "small" ? "normal" : "small")}
+        >
+          {height === "small" ? "▴" : "▾"}
+        </button>
       </div>
 
       {height !== "small" && (
