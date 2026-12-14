@@ -1,0 +1,145 @@
+{
+ "usage_limit": {
+  "exit": 3,
+  "records": [
+   {
+    "event": "step_update",
+    "step_update": {
+     "conversation_id": "f7b46501-eebb-4e64-9e37-f9a057da1d91",
+     "step_index": 0,
+     "state": "DONE",
+     "step_type": "user_input"
+    }
+   },
+   {
+    "event": "step_update",
+    "step_update": {
+     "conversation_id": "f7b46501-eebb-4e64-9e37-f9a057da1d91",
+     "step_index": 1,
+     "state": "DONE",
+     "step_type": "error_message"
+    }
+   },
+   {
+    "event": "result",
+    "result": {
+     "conversation_id": "f7b46501-eebb-4e64-9e37-f9a057da1d91",
+     "status": "ERROR",
+     "response": "",
+     "error": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 87h9m39s.",
+     "duration_seconds": 0,
+     "num_turns": 1,
+     "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "thinking_tokens": 0,
+      "cache_read_tokens": 0,
+      "total_tokens": 0
+     },
+     "finished_reason": "error"
+    }
+   }
+  ],
+  "stderr": "error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 87h9m39s.\nAGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 87h9m39s.\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"code_kind\":\"http\",\"retryable\":true,\"error_id\":\"aff72b82-a62a-4912-a3b9-36c22c2c7739-1\"}\n"
+ },
+ "unknown_model": {
+  "exit": 1,
+  "records": [
+   {
+    "event": "result",
+    "result": {
+     "conversation_id": "",
+     "status": "ERROR",
+     "response": "",
+     "error": "invalid model selection (--model \"no-such-model-xyz\" --effort \"\"): model no-such-model-xyz is not recognized as a known model or custom model in settings\nAvailable models:\n  Gemini 4 Neon (High)\n  Gemini 4 Neon (XHigh)\n  Gemini 4 Neon (Medium)\n  Gemini 4 Neon (Low)\n  Gemini 4 Carbon (Medium)\n  Gemini 4 Carbon (High)\n  Gemini 4 Carbon (Low)\n  Gemini 4 Hydrogen (High)\n  Gemini 4 Hydrogen (XHigh)\n  Gemini 4 Hydrogen (Medium)\n  Gemini 4 Hydrogen (Low)\n  Orchestrator (Neon)\n  Orchestrator (Carbon)\n  Orchestrator (Argon)\n  Claude Opus 5.5 (Low)\n  Claude Opus 5.5 (Medium)\n  Claude Opus 5.5 (High)\n  Claude Sonnet 5.5 (Low)\n  Claude Sonnet 5.5 (Medium)\n  Claude Sonnet 5.5 (High)",
+     "duration_seconds": 0,
+     "num_turns": 0,
+     "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "thinking_tokens": 0,
+      "cache_read_tokens": 0,
+      "total_tokens": 0
+     },
+     "finished_reason": "error"
+    }
+   }
+  ],
+  "stderr": "error: invalid model selection (--model \"no-such-model-xyz\" --effort \"\"): model no-such-model-xyz is not recognized as a known model or custom model in settings\nAvailable models:\n  Gemini 4 Neon (High)\n  Gemini 4 Neon (XHigh)\n  Gemini 4 Neon (Medium)\n  Gemini 4 Neon (Low)\n  Gemini 4 Carbon (Medium)\n  Gemini 4 Carbon (High)\n  Gemini 4 Carbon (Low)\n  Gemini 4 Hydrogen (High)\n  Gemini 4 Hydrogen (XHigh)\n  Gemini 4 Hydrogen (Medium)\n  Gemini 4 Hydrogen (Low)\n  Orchestrator (Neon)\n  Orchestrator (Carbon)\n  Orchestrator (Argon)\n  Claude Opus 5.5 (Low)\n  Claude Opus 5.5 (Medium)\n  Claude Opus 5.5 (High)\n  Claude Sonnet 5.5 (Low)\n  Claude Sonnet 5.5 (Medium)\n  Claude Sonnet 5.5 (High)\n"
+ },
+ "unknown_agent": {
+  "exit": 1,
+  "records": [
+   {
+    "event": "result",
+    "result": {
+     "conversation_id": "",
+     "status": "ERROR",
+     "response": "",
+     "error": "unknown agent \"no-such-agent\" (available: corvus)",
+     "duration_seconds": 0,
+     "num_turns": 0,
+     "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "thinking_tokens": 0,
+      "cache_read_tokens": 0,
+      "total_tokens": 0
+     },
+     "finished_reason": "error"
+    }
+   }
+  ],
+  "stderr": "error: unknown agent \"no-such-agent\" (available: corvus)\n"
+ },
+ "not_signed_in": {
+  "exit": null,
+  "records": [
+   {
+    "event": "result",
+    "result": {
+     "conversation_id": "",
+     "status": "ERROR",
+     "response": "",
+     "error": "authentication failed or timed out",
+     "duration_seconds": 0,
+     "num_turns": 0,
+     "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "thinking_tokens": 0,
+      "cache_read_tokens": 0,
+      "total_tokens": 0
+     },
+     "finished_reason": "error"
+    }
+   }
+  ],
+  "stderr": "Authentication required. Please visit the URL to log in:\n\nWaiting for authentication (timeout 60s)...\nOr, paste the authorization code here and press Enter:\n\nError: authentication interrupted.\nerror: authentication failed or timed out\n"
+ },
+ "interrupted": {
+  "exit": 1,
+  "records": [
+   {
+    "event": "result",
+    "result": {
+     "conversation_id": "e027d5dc-7c89-4caf-83ee-4a09249b6929",
+     "status": "ERROR",
+     "response": "",
+     "error": "interrupted",
+     "duration_seconds": 9.510300159,
+     "num_turns": 1,
+     "usage": {
+      "input_tokens": 1162,
+      "output_tokens": 462,
+      "thinking_tokens": 0,
+      "cache_read_tokens": 9356,
+      "total_tokens": 1624
+     },
+     "finished_reason": "interrupted"
+    }
+   }
+  ],
+  "stderr": "error: interrupted\n"
+ }
+}

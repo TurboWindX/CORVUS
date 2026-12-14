@@ -6,7 +6,7 @@ import { modelBadge } from "./modelChoice";
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
 
 const CATEGORY_ORDER: { id: "subscription" | "api" | "local"; title: string; subtitle: string }[] = [
-  { id: "subscription", title: "Subscriptions", subtitle: "Use your existing plan (Claude OAuth, ChatGPT / Codex device sign-in, Z.ai GLM, or Gemini bridge)" },
+  { id: "subscription", title: "Subscriptions", subtitle: "Use your existing plan (Claude OAuth, ChatGPT / Codex device sign-in, Google Antigravity, Z.ai GLM, or Gemini bridge)" },
   { id: "api", title: "API Mode", subtitle: "Pay-as-you-go API keys and cloud gateways" },
   { id: "local", title: "Local & Custom", subtitle: "Self-hosted models on your machine or custom OpenAI/Anthropic-compatible endpoints" },
 ];
@@ -14,6 +14,7 @@ const CATEGORY_ORDER: { id: "subscription" | "api" | "local"; title: string; sub
 function runtimeBadgeLabel(runtime?: ProviderInfo["runtime"]): string {
   if (runtime === "augur_openai") return "AUGUR · OpenAI wire";
   if (runtime === "codex_cli") return "Codex CLI · ChatGPT";
+  if (runtime === "agy_cli") return "Antigravity CLI · Google";
   return "Claude CLI";
 }
 
@@ -55,6 +56,13 @@ interface CodexOAuthStatus {
   signed_in: boolean;
 }
 
+interface AgyOAuthStatus {
+  state: "idle" | "starting" | "awaiting_code" | "verifying" | "done" | "error";
+  url: string | null;
+  error: string;
+  signed_in: boolean;
+}
+
 export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
   const [localEndpoint, setLocalEndpoint] = useState<string>("");
   const [localTier, setLocalTier] = useState<LocalTierFilter>("all");
@@ -92,6 +100,9 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   const [oauthCode, setOauthCode] = useState("");
   const [codexOauth, setCodexOauth] = useState<CodexOAuthStatus | null>(null);
   const [codexBusy, setCodexBusy] = useState(false);
+  const [agyOauth, setAgyOauth] = useState<AgyOAuthStatus | null>(null);
+  const [agyBusy, setAgyBusy] = useState(false);
+  const [agyCode, setAgyCode] = useState("");
 
   // Murder of Crows (worker role) draft state
   const [crowProvider, setCrowProvider] = useState("");
@@ -235,6 +246,79 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         setSavedNotice("Signed out of Claude subscription.");
       } finally {
         setOauthBusy(false);
+      }
+    });
+
+  // Poll the Antigravity sign-in while the CLI is starting or checking the pasted code.
+  useEffect(() => {
+    if (!signedIn || !agyOauth || (agyOauth.state !== "starting" && agyOauth.state !== "verifying")) return;
+    const timer = setInterval(() => {
+      void api<AgyOAuthStatus>("/assistant/agy/oauth/status")
+        .then((next) => {
+          setAgyOauth(next);
+          if (next.signed_in || next.state === "done") void modelPoll.refresh();
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [signedIn, agyOauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const startAgySignIn = () =>
+    act(async () => {
+      setAgyBusy(true);
+      setSavedNotice(null);
+      setTestResult(null);
+      try {
+        const res = await api<AgyOAuthStatus>("/assistant/agy/oauth/start", {});
+        setAgyOauth(res);
+        setAgyCode("");
+        if (res.signed_in) await modelPoll.refresh();
+      } finally {
+        setAgyBusy(false);
+      }
+    });
+
+  const submitAgyCode = () =>
+    act(async () => {
+      if (!agyCode.trim()) return;
+      setAgyBusy(true);
+      setSavedNotice(null);
+      try {
+        const res = await api<AgyOAuthStatus>("/assistant/agy/oauth/code", { code: agyCode.trim() });
+        setAgyOauth(res);
+        if (res.signed_in || res.state === "done") {
+          setAgyCode("");
+          await modelPoll.refresh();
+          setSavedNotice("Signed in to Google Antigravity.");
+        }
+      } finally {
+        setAgyBusy(false);
+      }
+    });
+
+  const cancelAgySignIn = () =>
+    act(async () => {
+      setAgyBusy(true);
+      try {
+        const res = await api<AgyOAuthStatus>("/assistant/agy/oauth/cancel", {});
+        setAgyOauth(res);
+        setAgyCode("");
+      } finally {
+        setAgyBusy(false);
+      }
+    });
+
+  const logoutAgy = () =>
+    act(async () => {
+      setAgyBusy(true);
+      setSavedNotice(null);
+      try {
+        const res = await api<AgyOAuthStatus>("/assistant/agy/oauth/logout", {});
+        setAgyOauth(res);
+        await modelPoll.refresh();
+        setSavedNotice("Signed out of Google Antigravity.");
+      } finally {
+        setAgyBusy(false);
       }
     });
 
@@ -1172,6 +1256,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
             <span className={`badge ${boundaryBadge(selected).cls}`}>{boundaryBadge(selected).label}</span>
             {selected.runtime === "augur_openai" && <span className="badge kind">AUGUR · Raven &amp; Crows</span>}
             {selected.runtime === "codex_cli" && <span className="badge kind">Codex CLI · Raven &amp; Crows</span>}
+            {selected.runtime === "agy_cli" && <span className="badge kind">Antigravity CLI · Raven &amp; Crows</span>}
             {selected.name === activeName && <span className="badge allow">Active</span>}
           </div>
           {selected.note && <p className="muted config-note">{selected.note}</p>}
@@ -1300,6 +1385,104 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
                         type="button"
                         onClick={() => void navigator.clipboard.writeText("docker compose exec assistant claude")}
                       >
+                        copy
+                      </button>
+                    </div>
+                  </details>
+                )}
+              </div>
+            </div>
+          ) : selected.name === "antigravity" ? (
+            <div className="config-fields">
+              <div className="oauth-box">
+                <div className="oauth-head">
+                  <div>
+                    <strong>Google Antigravity (subscription):</strong>{" "}
+                    <span className={info.agy_signed_in ? "ok-text" : "warn-text"}>
+                      {info.agy_signed_in ? "Signed in" : "Not signed in"}
+                    </span>
+                  </div>
+                  {info.agy_signed_in ? (
+                    <button type="button" className="ghost-btn" disabled={!signedIn || agyBusy} onClick={() => void logoutAgy()}>
+                      {agyBusy ? "Signing out…" : "Sign out"}
+                    </button>
+                  ) : (
+                    (!agyOauth || agyOauth.state === "idle" || agyOauth.state === "error" || agyOauth.state === "done") && (
+                      <button type="button" className="send-btn" disabled={!signedIn || agyBusy} onClick={() => void startAgySignIn()}>
+                        {agyBusy ? "Starting sign-in…" : "Sign in with Google"}
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {!info.agy_signed_in && agyOauth && (agyOauth.state === "starting" || agyOauth.state === "awaiting_code" || agyOauth.state === "verifying") && (
+                  <div className="oauth-steps">
+                    {agyOauth.url ? (
+                      <>
+                        <div className="oauth-step">
+                          <span className="oauth-step-num">1</span>
+                          <div className="oauth-step-body">
+                            <div>Open Google&apos;s sign-in page in a new tab and approve access:</div>
+                            <div className="oauth-link-row">
+                              <a className="oauth-open-btn" href={agyOauth.url} target="_blank" rel="noreferrer">
+                                Open Google sign-in page ↗
+                              </a>
+                              <button type="button" className="ghost-btn" onClick={() => void navigator.clipboard.writeText(agyOauth.url ?? "")}>
+                                Copy link
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="oauth-step">
+                          <span className="oauth-step-num">2</span>
+                          <div className="oauth-step-body">
+                            <div>Paste the authorization code Google gives you (or the whole address the browser ends on):</div>
+                            <form
+                              className="oauth-code-row"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void submitAgyCode();
+                              }}
+                            >
+                              <input
+                                value={agyCode}
+                                disabled={!signedIn || agyBusy}
+                                placeholder="Paste authorization code here"
+                                autoComplete="off"
+                                onChange={(e) => setAgyCode(e.target.value)}
+                              />
+                              <button type="submit" className="send-btn" disabled={!signedIn || agyBusy || !agyCode.trim()}>
+                                {agyBusy || agyOauth.state === "verifying" ? "Signing in…" : "Complete sign-in"}
+                              </button>
+                              <button type="button" className="ghost-btn" disabled={agyBusy} onClick={() => void cancelAgySignIn()}>
+                                Cancel
+                              </button>
+                            </form>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="muted">Starting the Antigravity CLI sign-in…</div>
+                    )}
+                  </div>
+                )}
+
+                {agyOauth?.error && !info.agy_signed_in && (
+                  <div className="error-text" style={{ marginTop: 8 }}>{agyOauth.error}</div>
+                )}
+
+                <div className="muted" style={{ marginTop: 10 }}>
+                  The assistant gets the CORVUS tools and none of Antigravity&apos;s own; a run that reaches for anything else is ended
+                  and reported as denied. The sign-in is the CLI&apos;s: CORVUS never reads it. No price per run is reported.
+                </div>
+
+                {!info.agy_signed_in && (
+                  <details className="fold" style={{ marginTop: 10 }}>
+                    <summary>Or sign in from a terminal</summary>
+                    <div className="command" style={{ marginTop: 6 }}>
+                      <code>docker compose exec assistant agy login --no-browser</code>
+                      <button type="button" onClick={() => void navigator.clipboard.writeText("docker compose exec assistant agy login --no-browser")}>
                         copy
                       </button>
                     </div>

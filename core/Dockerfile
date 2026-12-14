@@ -32,7 +32,7 @@ CMD ["python", "-m", "turboharness", "core"]
 # Assistant: unmodified Claude Code plus the small service that runs it for the chat panel.
 # Claude Code is installed outside the home directory, which is a volume (sign-in, sessions).
 # The base Python image is used directly, NOT the harness base stage: the slower installs below
-# (apt, Claude Code, Codex, caveman) must sit above the source copy, or every Python edit busts
+# (apt, Claude Code, Codex, Antigravity, caveman) must sit above the source copy, or every Python edit busts
 # them. The harness's own venv is copied in at the end, after they are built.
 FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS assistant-base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
@@ -55,6 +55,21 @@ RUN mkdir -p /tmp/codex-extract \
     && install -m 0755 /tmp/codex-extract/codex-x86_64-unknown-linux-musl /usr/local/bin/codex \
     && rm -rf /tmp/codex-extract /tmp/codex.tar.gz \
     && codex --version
+# Google Antigravity CLI (1.5.30, the glibc build, pinned by SHA-256). Google's installer takes no
+# version and installs whatever is newest, so the release archive is fetched by its own versioned
+# URL. The harness's fence for this CLI (core/src/turboharness/agy_cli.py) was proven at THIS
+# version and rests on behaviour the CLI does not document: before moving the pin, run the proof
+# again (core/scripts/agy_fence_check.py, with a signed-in CLI). The CLI replaces its own binary
+# in the background unless AGY_CLI_DISABLE_AUTO_UPDATE is set (below, and again in its
+# environment by the harness); the binary is root's here, so it could not anyway.
+ADD --checksum=sha256:716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060 \
+    https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz /tmp/agy.tar.gz
+RUN mkdir -p /tmp/agy-extract \
+    && tar xzf /tmp/agy.tar.gz -C /tmp/agy-extract antigravity \
+    && install -m 0755 /tmp/agy-extract/antigravity /usr/local/bin/agy \
+    && rm -rf /tmp/agy-extract /tmp/agy.tar.gz \
+    && test "$(HOME=/tmp/agy-home agy --version)" = "1.5.30" \
+    && rm -rf /tmp/agy-home
 # The caveman plugin (JuliusBrussee/caveman), for the brain's chat with the operator. The operator
 # workspace enables it (operator/.claude/settings.json) and its rule is in operator/CLAUDE.md:
 # short answers for chat, full sentences for everything the harness stores. The plugin acts
@@ -90,9 +105,9 @@ ENV PATH="/app/.venv/bin:$PATH"
 COPY operator/ /workspace/
 RUN useradd --system --uid 10002 --create-home --home-dir /home/th th \
     && ln -sf /workspace/CLAUDE.md /workspace/AGENTS.md \
-    && mkdir -p /home/th/.claude /home/th/.codex /home/th/.th-assistant && chown -R th /home/th && chmod -R a+rX /workspace
+    && mkdir -p /home/th/.claude /home/th/.codex /home/th/.gemini /home/th/.th-assistant && chown -R th /home/th && chmod -R a+rX /workspace
 USER th
-ENV HOME=/home/th DISABLE_AUTOUPDATER=1 TH_ASSISTANT_WORKSPACE=/workspace
+ENV HOME=/home/th DISABLE_AUTOUPDATER=1 AGY_CLI_DISABLE_AUTO_UPDATE=true TH_ASSISTANT_WORKSPACE=/workspace
 WORKDIR /workspace
 ENTRYPOINT ["/opt/th-plugins/entrypoint.sh"]
 CMD ["python", "-m", "turboharness", "assistant"]

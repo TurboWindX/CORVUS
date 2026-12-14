@@ -36,11 +36,12 @@ WHAT IS READ FROM THE RUN (Claude Code's stream-json, one JSON object per line):
   {"type": "result", "subtype": ..., "is_error": ..., "result": <str>, "usage": {...}}
 A line of any other shape is skipped, never fatal.
 
-THE PROCESS: a crow on Claude Code or on the Codex CLI is a child process, and it is owned the way
-the brain's is, by the same code (codex_cli.py): `cli_process` starts it as the leader of its own
-process group and, however the run ends -- its own exit, a cap, silence, a stop, a stop that
-arrives while it is still being started -- ends the whole group (SIGTERM, then SIGKILL) and reads
-its pipes to their end, so that no child of the CLI is left running and no pipe is left open.
+THE PROCESS: a crow on Claude Code, on the Codex CLI or on the Antigravity CLI is a child process,
+and it is owned the way the brain's is, by the same code (codex_cli.py): `cli_process` starts it
+as the leader of its own process group and, however the run ends -- its own exit, a cap, silence,
+a stop, a stop that arrives while it is still being started -- ends the whole group (SIGTERM, then
+SIGKILL) and reads its pipes to their end, so that no child of the CLI is left running and no pipe
+is left open.
 `cli_records` reads its output a line at a time whatever the size of the reads, and skips what is
 not a JSON object; `stream_tail` keeps reading its error output, which nothing read before (a CLI
 that wrote enough of it stopped, its pipe full), and keeps the end of it for the record.
@@ -74,6 +75,7 @@ from .assistant import (
     EFFORT_LEVELS, LINE_LIMIT, MCP_SERVER, PROVIDERS, Brain, ModelError, ModelUnverified, normalize_effort,
 )
 from .augur import NetGuardConfig, OpenAIWire, StreamableMcpClient, TurnLimits, run_turn
+from .agy_cli import AgyEvents, agy_stdin, remove_agy_workspace
 from .codex_cli import cli_process, cli_records, normalize_codex_event, stream_tail, strip_ansi
 from .crowfence import REFUSED_BY_CORE
 
@@ -672,16 +674,17 @@ class Murder:
         return "\n\n".join(p for p in parts if p)
 
     @contextlib.asynccontextmanager
-    async def _process(self, argv: list[str], env: dict[str, str]) -> AsyncIterator[Any]:
+    async def _process(self, argv: list[str], env: dict[str, str], cwd: Any = None) -> AsyncIterator[Any]:
         """A crow's process, owned from the moment it is asked for to the moment it is gone."""
+        cwd = cwd or self.brain.workspace
         if self._spawn is None:
-            async with cli_process(argv, cwd=self.brain.workspace, env=env, limit=LINE_LIMIT) as proc:
+            async with cli_process(argv, cwd=cwd, env=env, limit=LINE_LIMIT) as proc:
                 yield proc
             return
         # A spawner that was handed in made no promise of a process group, so there is none to
         # signal: its one process is killed and waited for.
         proc = await self._spawn(
-            *argv, cwd=self.brain.workspace, env=env, limit=LINE_LIMIT,
+            *argv, cwd=cwd, env=env, limit=LINE_LIMIT,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -700,6 +703,7 @@ class Murder:
         env: dict[str, str],
         prompt: str,
         events: Callable[[dict[str, Any]], list[dict[str, Any]]],
+        cwd: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """The events of one CLI run: `events` turns each record the process writes into the
         events _run reads. Ends with an `_exit` event when the process closed its output.
@@ -709,7 +713,7 @@ class Murder:
         The prompt is written while the output is read: a CLI that answers before it has read all
         of its input does not stop both sides. One generator and not two nested ones: closing an
         outer generator does not close the one it reads from until the collector gets to it."""
-        async with self._process(argv, env) as proc:
+        async with self._process(argv, env, cwd) as proc:
             run.proc = proc
 
             async def send_prompt() -> None:
@@ -825,11 +829,38 @@ class Murder:
 
         return self._process_source(run, argv, env, prompt, events)
 
+    async def _agy_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
+        """Event source for the Antigravity CLI (`agy`, headless): each record is turned into the
+        events Claude Code would have written (agy_cli.AgyEvents).
+
+        The run has a directory of its own, which holds its fence and its token and is removed
+        when the run ends, however it ends. A run that reaches for anything but a CORVUS tool is
+        left here, which ends its process: it is not waited for."""
+        brain = self.brain
+        name = f"crow-{run.id}"
+        root = brain.agy_dir(name)
+        stream = AgyEvents()
+        try:
+            argv, root = await brain.agy_command(
+                session_id=None, name=name, bearer=run.token or os.environ.get("TH_MCP_TOKEN", "").strip(),
+                system_prompt=self._augur_system_prompt(), model=self.model, effort=self.effort)
+            source = self._process_source(
+                run, argv, brain.agy_env(), agy_stdin(self.prompt(run)), stream.lines, cwd=root)
+            async with contextlib.aclosing(source) as events:
+                async for event in events:
+                    yield event
+                    if stream.denied:
+                        return
+        finally:
+            remove_agy_workspace(root)
+
     def _event_source(self, run: CrowRun) -> AsyncIterator[dict[str, Any]]:
         if run.runtime == "augur_openai":
             return self._augur_source(run)
         if run.runtime == "codex_cli":
             return self._codex_source(run)
+        if run.runtime == "agy_cli":
+            return self._agy_source(run)
         return self._cli_source(run)
 
     async def _run(self, run: CrowRun) -> None:
@@ -837,6 +868,7 @@ class Murder:
         reason = ""
         started = self._clock()
         refused = ""
+        denied = ""
         exit_code: int | None = 0
         said = ""
         source = self._event_source(run)
@@ -923,6 +955,11 @@ class Murder:
                     if event.get("subtype") == "capped" and event.get("reason"):
                         reason = str(event["reason"])[:200]
                         break
+                    if event.get("subtype") == "denied":
+                        # the runtime's own fence (agy_cli): the CLI reached for something that
+                        # is not a CORVUS tool, or refused an action it could not ask about
+                        denied = str(event.get("reason") or "an action outside the CORVUS tools")[:300]
+                        break
                 # the caps, counted here: end the source the moment one is reached
                 if refused:
                     reason = REFUSED_BY_CORE + refused
@@ -938,7 +975,7 @@ class Murder:
             with contextlib.suppress(Exception):
                 await source.aclose()
             run.text = _clip("\n".join(text), MAX_TEXT)
-            if reason and not refused and run.runtime in {"claude_cli", "codex_cli"}:
+            if reason and not refused and run.runtime in {"claude_cli", "codex_cli", "agy_cli"}:
                 run.report = _cli_cutoff_report(text, result_text, preview, run.plans, reason)
             elif not run.report:
                 run.report = _clip(run.text[-NOTES_TAIL:], MAX_REPORT)
@@ -947,6 +984,9 @@ class Murder:
                 # confused worker does, and it does not get a second one. Its plans, if any, stay
                 # in the queue for the operator; core ended its lease when it reads this status.
                 run.status, run.reason = STOPPED, reason
+            elif denied:
+                # never a success, whatever the CLI's own status and exit code said
+                run.status, run.reason = STOPPED, f"denied: {denied}"
             elif reason:
                 run.status, run.reason = CAPPED, reason
             elif getattr(run, "is_error", False) or exit_code not in (0, None):

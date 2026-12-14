@@ -2530,6 +2530,36 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         harness.evidence.append("assistant_codex_oauth_logged_out", {}, operator=who)
         return res
 
+    # -- Google Antigravity CLI sign-in (the code the operator pastes goes on to the CLI; it is
+    #    never written to the evidence log) --
+
+    @app.get("/api/assistant/agy/oauth/status")
+    async def assistant_agy_oauth_status(who: str = Depends(operator)) -> dict:
+        return await assistant_call("GET", "/agy/oauth/status")
+
+    @app.post("/api/assistant/agy/oauth/start")
+    async def assistant_agy_oauth_start(who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/agy/oauth/start", timeout=30.0)
+        harness.evidence.append("assistant_agy_oauth_started", {"state": res.get("state")}, operator=who)
+        return res
+
+    @app.post("/api/assistant/agy/oauth/code")
+    async def assistant_agy_oauth_code(body: dict, who: str = Depends(operator)) -> dict:
+        code = str(body.get("code") or "")[:4096]
+        res = await assistant_call("POST", "/agy/oauth/code", timeout=45.0, json={"code": code})
+        harness.evidence.append("assistant_agy_oauth_code_sent", {"state": res.get("state")}, operator=who)
+        return res
+
+    @app.post("/api/assistant/agy/oauth/cancel")
+    async def assistant_agy_oauth_cancel(who: str = Depends(operator)) -> dict:
+        return await assistant_call("POST", "/agy/oauth/cancel")
+
+    @app.post("/api/assistant/agy/oauth/logout")
+    async def assistant_agy_oauth_logout(who: str = Depends(operator)) -> dict:
+        res = await assistant_call("POST", "/agy/oauth/logout", timeout=30.0)
+        harness.evidence.append("assistant_agy_oauth_logged_out", {}, operator=who)
+        return res
+
     # -- Murder of Crows (parallel scoped workers) --
 
     @app.get("/api/murder/role")

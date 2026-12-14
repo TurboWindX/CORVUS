@@ -50,6 +50,18 @@ import httpx
 from pydantic import BaseModel, Field
 
 from . import model_list
+from .agy_cli import (
+    AgyEvents,
+    AgyLoginFlow,
+    agy_ambient_problem,
+    agy_signed_in,
+    agy_stdin,
+    agy_version_problem,
+    build_agy_argv,
+    read_agy_version,
+    remove_agy_workspace,
+    write_agy_workspace,
+)
 from .augur.types import NetGuardConfig
 from .codex_cli import (
     CODEX_BEARER_ENV,
@@ -350,7 +362,7 @@ class Provider:
     use_api_key: bool = False  # send token as ANTHROPIC_API_KEY (for direct Anthropic API mode)
     use_bedrock: bool = False  # set CLAUDE_CODE_USE_BEDROCK=1; auth via AWS env or saved bearer/keys
     needs_model: bool = True  # whether an explicit model id is required
-    runtime: Literal["claude_cli", "codex_cli", "augur_openai"] = "claude_cli"
+    runtime: Literal["claude_cli", "codex_cli", "agy_cli", "augur_openai"] = "claude_cli"
     note: str = ""  # short operator-facing guidance shown in the Assistant tab
     # How the models this provider offers are found (model_list.py): "curated" is the closed list
     # in `curated`; "ollama", "v1_models", "models" and "anthropic" ask the endpoint; "none" has
@@ -384,6 +396,20 @@ PROVIDERS: dict[str, Provider] = {
         needs_model=False,
         runtime="codex_cli",
         note="Uses your ChatGPT Plus/Pro subscription via OpenAI Codex CLI (device-code sign-in, zero shell tools) — works for both Raven and Murder of Crows.",
+    ),
+    "antigravity": Provider(
+        "antigravity",
+        "Google Antigravity (Subscription)",
+        third_party=True,
+        category="subscription",
+        # each of these is in the CLI's documentation or was run; none is promised to an account
+        suggested=("gemini-4-neon-high", "gemini-4-carbon-medium", "gemini-4-hydrogen-medium", "claude-sonnet-5-5-low"),
+        no_list=("the models an Antigravity account may use depend on the account and are listed only by the CLI "
+                 "itself (`agy models`), which this harness does not ask; leave the model empty for the CLI's own "
+                 "default. A model the account does not have fails the run with the CLI's list of the ones it has"),
+        needs_model=False,
+        runtime="agy_cli",
+        note="Uses your Google Antigravity plan via the official Antigravity CLI in headless mode (sign in with a pasted code; the CLI's own tools are removed and every run is checked) — works for both Raven and Murder of Crows. No price per run is reported.",
     ),
     "glm": Provider(
         "glm",
@@ -648,6 +674,8 @@ class Brain:
         self.claude = claude
         self.codex = os.environ.get("TH_CODEX_BIN") or shutil.which("codex") or "codex"
         self.codex_version: str | None = None
+        self.agy = os.environ.get("TH_AGY_BIN") or shutil.which("agy") or "agy"
+        self.agy_version: str | None = None
         self.extra_args = extra_args
         self._augur_runner = augur_runner
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -787,6 +815,21 @@ class Brain:
             cur = self.threads.get(self.active_thread_id)
             if cur is not None:
                 cur["codex_session"] = session
+                cur["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                self._save_threads()
+
+    @property
+    def agy_session(self) -> str:
+        cur = self.threads.get(self.active_thread_id)
+        if cur is not None and isinstance(cur.get("agy_session"), str):
+            return cur["agy_session"]
+        return ""
+
+    def _remember_agy(self, session: str) -> None:
+        if session and session != self.agy_session:
+            cur = self.threads.get(self.active_thread_id)
+            if cur is not None:
+                cur["agy_session"] = session
                 cur["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 self._save_threads()
 
@@ -1052,6 +1095,8 @@ class Brain:
             if self._codex_oauth_signed_in():
                 return True, ""
             return False, "sign in with ChatGPT (device code) in Assistant settings or run `docker compose exec assistant codex login --device-auth`"
+        if provider.name == "antigravity":
+            return self._agy_ready()
         if provider.use_bedrock:
             has_aws, _, _ = self._resolved_bedrock_aws()
             if has_aws:
@@ -1141,6 +1186,7 @@ class Brain:
             "third_party_allowed": self.allow_third_party,
             "oauth_signed_in": self._claude_oauth_signed_in(),
             "codex_signed_in": self._codex_oauth_signed_in(),
+            "agy_signed_in": agy_signed_in(),
             "signed_in": self.signed_in(),
             "providers": providers,
             "catalog": catalog,
@@ -1442,6 +1488,12 @@ class Brain:
                 "provider": name,
                 "detail": "OpenAI Codex is not signed in yet. Click Sign in with ChatGPT (Device Code) above.",
             }
+        if spec.name == "antigravity":
+            ready, reason = self._agy_ready()
+            if not ready:
+                return {"ok": False, "provider": name, "detail": f"Google Antigravity: {reason}."}
+            ver = f" ({self.agy_version})" if self.agy_version else ""
+            return {"ok": True, "provider": name, "detail": f"Antigravity CLI sign-in present{ver}."}
         ready, reason = self._ready(spec)
         if not ready:
             return {"ok": False, "provider": name, "detail": reason}
@@ -1517,12 +1569,27 @@ class Brain:
     def _codex_oauth_signed_in(self) -> bool:
         return codex_signed_in()
 
+    def _agy_ready(self) -> tuple[bool, str]:
+        """Whether the Antigravity CLI can run a fenced turn here, and why not."""
+        if shutil.which(self.agy) is None and not Path(self.agy).is_file():
+            return False, "the Antigravity CLI is not installed in the assistant container (rebuild the image)"
+        if not agy_signed_in():
+            return False, "sign in with Google in Assistant settings or run `docker compose exec assistant agy login --no-browser`"
+        problem = agy_ambient_problem()
+        if problem:
+            return False, problem
+        if self.agy_version is not None and agy_version_problem(self.agy_version):
+            return False, agy_version_problem(self.agy_version)   # checked again before every run
+        return True, ""
+
     def signed_in(self) -> bool:
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
         if spec.name == "anthropic":
             return self._claude_oauth_signed_in()
         if spec.name == "codex":
             return self._codex_oauth_signed_in()
+        if spec.name == "antigravity":
+            return agy_signed_in()
         return self._ready(spec)[0]
 
     def _load_usage(self) -> dict[str, int | float | str | None]:
@@ -1690,6 +1757,9 @@ class Brain:
                 cout, _ = await asyncio.wait_for(cproc.communicate(), 15)
                 if cout.strip():
                     self.codex_version = cout.decode("utf-8", "replace").strip().splitlines()[0]
+        # The same for the Antigravity CLI (optional subscription runtime).
+        if shutil.which(self.agy) is not None or Path(self.agy).is_file():
+            self.agy_version = await read_agy_version(self.agy, self.agy_env())
 
     def _env(self, provider_name: str | None = None) -> dict[str, str]:
         # Strip anything that would point the child at a backend, so each turn is
@@ -2023,14 +2093,70 @@ class Brain:
             effort=eff,
         )
 
+    def agy_env(self) -> dict[str, str]:
+        """Clean subprocess environment for the Antigravity CLI: no key that would point it at
+        another backend or another way of signing in, no update of its own binary, and no token
+        of the harness (its MCP token goes in the run's own configuration file)."""
+        drop = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "TH_MCP_TOKEN",
+                CODEX_BEARER_ENV)
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env.update({"NO_COLOR": "1", "TERM": "dumb", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+        return env
+
+    def agy_dir(self, name: str) -> Path:
+        """The directory one Antigravity run is started in and keeps its fence in (agy_cli)."""
+        return self.state_dir / "agy" / (re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:80] or "run")
+
+    async def agy_tools(self, bearer: str) -> list[str]:
+        """The names of the CORVUS tools that token may call, as core lists them. The Antigravity
+        agent is offered a tool only when it is written down by name."""
+        from .augur import StreamableMcpClient
+
+        async with StreamableMcpClient(f"{self._core_base_url()}/mcp", bearer_token=bearer) as mcp:
+            return [spec.name for spec in await mcp.list_tools()]
+
+    async def agy_command(
+        self, *, session_id: str | None, name: str = "brain", bearer: str | None = None,
+        system_prompt: str | None = None, model: str | None = None, effort: str | None = None,
+    ) -> tuple[list[str], Path]:
+        """Write the fence of one run (`agy_dir(name)`) and return its argument vector and working
+        directory. With nothing else given it is the brain's: its token, its model, and the
+        workspace's own guide as the system prompt, as Claude Code reads it there. A crow gives
+        its own. Nothing is written, and so nothing can be started, unless the installed CLI is
+        the version the fence was proven at and core lists at least one tool for the token."""
+        if self.agy_version is None:
+            self.agy_version = await read_agy_version(self.agy, self.agy_env())
+        problem = agy_version_problem(self.agy_version) or agy_ambient_problem()
+        if problem:
+            raise ModelError(problem)
+        if bearer is None:
+            bearer = os.environ.get("TH_MCP_TOKEN", "").strip()
+        if system_prompt is None:
+            with contextlib.suppress(OSError):
+                system_prompt = (self.workspace / "CLAUDE.md").read_text(encoding="utf-8")
+        root = self.agy_dir(name)
+        settings = write_agy_workspace(
+            root, mcp_url=f"{self._core_base_url()}/mcp", bearer=bearer,
+            tools=await self.agy_tools(bearer),
+            system_prompt=system_prompt or "You are the CORVUS assistant. You have the CORVUS MCP tools and nothing else.",
+        )
+        argv = build_agy_argv(
+            binary=self.agy, settings=settings, model=self.model if model is None else model,
+            effort=self.effort if effort is None else effort, conversation_id=session_id)
+        return argv, root
+
     async def _cli_result(
-        self, text: str, argv: list[str], *, codex: bool, foreground: bool, on_event: Callable[[dict], None]
+        self, text: str, argv: list[str], *, codex: bool, foreground: bool, on_event: Callable[[dict], None],
+        agy: AgyEvents | None = None, cwd: Path | None = None,
     ) -> dict:
-        label = "Codex CLI" if codex else "Claude Code"
-        session = (self.codex_session if codex else self.session) if foreground else ""
-        env = self.codex_env() if codex else self._env()
+        label = "Antigravity CLI" if agy else "Codex CLI" if codex else "Claude Code"
+        session = (self.agy_session if agy else self.codex_session if codex else self.session) if foreground else ""
+        env = self.agy_env() if agy else self.codex_env() if codex else self._env()
+        if agy:
+            text = agy_stdin(text)
         done = None
-        async with cli_process(argv, cwd=self.workspace, env=env, limit=LINE_LIMIT) as proc:
+        async with cli_process(argv, cwd=cwd or self.workspace, env=env, limit=LINE_LIMIT) as proc:
             if foreground:
                 self.proc = proc
 
@@ -2047,8 +2173,8 @@ class Brain:
             errors = asyncio.create_task(stream_tail(proc.stderr, 1500))
             try:
                 async for record in cli_records(proc.stdout):
-                    if codex:
-                        sid, partial, lines = normalize_codex_event(record)
+                    if agy or codex:
+                        sid, partial, lines = agy.feed(record) if agy else normalize_codex_event(record)
                         if foreground and partial is not None:
                             self.partial = partial[:PARTIAL_LIMIT]
                     else:
@@ -2057,7 +2183,7 @@ class Brain:
                     if sid:
                         session = str(sid)
                         if foreground:
-                            (self._remember_codex if codex else self._remember)(session)
+                            (self._remember_agy if agy else self._remember_codex if codex else self._remember)(session)
                     for line in lines:
                         if foreground and line.get("type") == "stream_event":
                             self._partial(line)
@@ -2068,6 +2194,10 @@ class Brain:
                                 done = event
                             else:
                                 on_event(event)
+                    if agy and agy.denied and done is not None:
+                        # it reached for something that is not a CORVUS tool, or refused an action
+                        # it could not ask about: the turn failed, and leaving here ends the process
+                        return done
                 try:
                     async with asyncio.timeout(5):
                         code = await proc.wait()
@@ -2085,7 +2215,7 @@ class Brain:
             # thread-total tokens on turn.completed and gives no monetary amount.
             self._record_usage(
                 done, session_id=session if foreground else None,
-                cumulative_cost=not codex, cumulative_tokens=codex and done["ok"],
+                cumulative_cost=not (codex or agy), cumulative_tokens=bool(codex or agy) and done["ok"],
             )
             if not code or not done["ok"]:
                 return done
@@ -2096,17 +2226,26 @@ class Brain:
 
     async def _turn(self, text: str) -> None:
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
-        if spec.runtime not in ("codex_cli", "claude_cli"):
+        if spec.runtime not in ("codex_cli", "claude_cli", "agy_cli"):
             await self._turn_augur(text)
             return
         codex = spec.runtime == "codex_cli"
+        agy = spec.runtime == "agy_cli"
         try:
-            argv = self.codex_command(session_id=self.codex_session or None) if codex else self.command()
-            done = await self._cli_result(text, argv, codex=codex, foreground=True, on_event=self.emit)
+            if agy:
+                try:
+                    argv, root = await self.agy_command(session_id=self.agy_session or None)
+                    done = await self._cli_result(
+                        text, argv, codex=False, foreground=True, on_event=self.emit, agy=AgyEvents(), cwd=root)
+                finally:
+                    remove_agy_workspace(self.agy_dir("brain"))  # the fence, and the token in it
+            else:
+                argv = self.codex_command(session_id=self.codex_session or None) if codex else self.command()
+                done = await self._cli_result(text, argv, codex=codex, foreground=True, on_event=self.emit)
         except asyncio.CancelledError:
             done = {"kind": "done", "ok": False, "error": "stopped by the operator"}
         except Exception as exc:
-            label = "Codex CLI" if codex else "Claude Code"
+            label = "Antigravity CLI" if agy else "Codex CLI" if codex else "Claude Code"
             done = {"kind": "done", "ok": False, "error": f"could not run {label}: {exc}"}
         finally:
             self.proc, self.busy, self.partial = None, False, ""
@@ -2152,7 +2291,7 @@ class Brain:
     async def side_question(self, text: str, timeout: float = 90.0) -> dict:
         """Run a stateless one-shot Q&A turn without touching the active thread or session."""
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
-        if spec.runtime not in ("claude_cli", "codex_cli"):
+        if spec.runtime not in ("claude_cli", "codex_cli", "agy_cli"):
             started = time.monotonic()
             texts: list[str] = []
             tools: list[str] = []
@@ -2187,7 +2326,14 @@ class Brain:
             }
 
         codex = spec.runtime == "codex_cli"
-        if codex:
+        agy = spec.runtime == "agy_cli"
+        root: Path | None = None
+        if agy:
+            try:
+                argv, root = await self.agy_command(session_id=None, name="side")
+            except Exception as exc:
+                return {"ok": False, "text": "", "tools": [], "error": f"could not prepare the Antigravity CLI: {exc}"}
+        elif codex:
             argv = self.codex_command(session_id=None, ephemeral=True)
         else:
             argv = list(self.command())
@@ -2209,18 +2355,23 @@ class Brain:
 
         try:
             async with asyncio.timeout(timeout):
-                done = await self._cli_result(text, argv, codex=codex, foreground=False, on_event=collect)
+                done = await self._cli_result(
+                    text, argv, codex=codex, foreground=False, on_event=collect,
+                    agy=AgyEvents() if agy else None, cwd=root)
         except TimeoutError:
             return {"ok": False, "text": "", "tools": tools, "error": f"side question timed out after {timeout:g}s"}
         except Exception as exc:
             return {"ok": False, "text": "", "tools": tools, "error": str(exc)}
+        finally:
+            if root is not None:
+                remove_agy_workspace(root)
         return {
             "ok": done["ok"],
             "text": "\n\n".join(texts),
             "tools": tools,
             "error": done["error"],
             "cost_usd": done.get("cost_usd"),
-            "duration_ms": int((time.monotonic() - started) * 1000) if codex else done.get("duration_ms"),
+            "duration_ms": int((time.monotonic() - started) * 1000) if codex or agy else done.get("duration_ms"),
         }
 
 
@@ -2308,6 +2459,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
 
     oauth = ClaudeOAuthFlow(brain)
     codex_oauth = CodexLoginFlow(lambda: brain.codex, brain.workspace)
+    agy_oauth = AgyLoginFlow(lambda: brain.agy, brain.workspace)
 
     # The murder (the crows) and local model manager: imported here to avoid circular top-level imports.
     from . import local_llm, workers
@@ -2322,6 +2474,9 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             host, _, port = core.rpartition(":")
             server = await relay(8787, host, int(port))
         await brain.probe()
+        # No run exists yet. A run's directory holds its bearer token and is removed when the run
+        # ends; one left by a service that was killed mid-run is removed here.
+        remove_agy_workspace(brain.state_dir / "agy")
         # the lists the saved models are checked against: read beside the service, never before it
         warm = asyncio.get_running_loop().create_task(brain.warm_models(brain.provider, murder.provider))
         try:
@@ -2330,6 +2485,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             warm.cancel()
             await oauth.cancel()
             await codex_oauth.cancel()
+            await agy_oauth.cancel()
             await local_manager.stop()
             await brain.stop()
             await murder.stop()      # no crow outlives the service
@@ -2340,6 +2496,7 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     app.state.brain = brain
     app.state.oauth = oauth
     app.state.codex_oauth = codex_oauth
+    app.state.agy_oauth = agy_oauth
     app.state.murder = murder
 
     @app.get("/state")
@@ -2454,6 +2611,27 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     @app.post("/codex/oauth/logout")
     async def codex_oauth_logout() -> dict:
         return await codex_oauth.logout()
+
+    @app.get("/agy/oauth/status")
+    async def agy_oauth_status() -> dict:
+        return agy_oauth.status()
+
+    @app.post("/agy/oauth/start")
+    async def agy_oauth_start() -> dict:
+        return await agy_oauth.start()
+
+    @app.post("/agy/oauth/code")
+    async def agy_oauth_code(body: dict) -> dict:
+        # the authorization code goes to the CLI's stdin and is not kept anywhere
+        return await agy_oauth.submit(str(body.get("code") or ""))
+
+    @app.post("/agy/oauth/cancel")
+    async def agy_oauth_cancel() -> dict:
+        return await agy_oauth.cancel()
+
+    @app.post("/agy/oauth/logout")
+    async def agy_oauth_logout() -> dict:
+        return await agy_oauth.logout()
 
     @app.post("/stop")
     async def stop() -> dict:

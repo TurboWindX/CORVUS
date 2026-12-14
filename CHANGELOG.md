@@ -12,6 +12,15 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   that is not on the provider's list is refused on save; where no list can be read the operator
   confirms and the model is saved as unverified, which the tab and the evidence log show. A model
   saved by an earlier version still loads and is reported as not ready until it is corrected.
+- Google Antigravity CLI (`agy`) as a runtime for the raven and the crows
+  (`core/src/turboharness/agy_cli.py`, provider "Google Antigravity (Subscription)"). The official
+  CLI is run headless, pinned to 1.5.30, with the CORVUS MCP tools and none of its own: an agent
+  defined with no tools, deny rules, a hook, and a check of its event stream that ends a run as
+  denied at the first step that is not a CORVUS tool. A run the CLI refused without asking is
+  reported as denied, never as a success. Tokens are reported; the cost of a subscription run is
+  unknown, not zero. Sign-in is from the Assistant tab (a link and a pasted code).
+  `core/scripts/agy_fence_check.py` replays the proof of the fence on a signed-in CLI. Proven on
+  one model in a throwaway container; see the README's Known gaps.
 - Account lockout governor (`core/src/turboharness/lockout.py`): the runner keeps a count, per
   account, of the logins it has sent, and holds every job that logs in to it, below approval. An
   account with no attempt to spare is skipped; jobs on one domain take turns; the count survives
