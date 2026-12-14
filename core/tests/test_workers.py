@@ -124,13 +124,14 @@ class Spawner:
         return self.procs[min(len(self.calls) - 1, len(self.procs) - 1)]
 
 
-def engine(tmp_path, *procs: Proc, limits: CrowLimits | None = None, **kw) -> tuple[Murder, Spawner]:
+def engine(tmp_path, *procs: Proc, limits: CrowLimits | None = None, clock=None, **kw) -> tuple[Murder, Spawner]:
     workspace = tmp_path / "workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / ".mcp.json").write_text(json.dumps({"mcpServers": {"turboharness": {
         "type": "http", "url": "http://127.0.0.1:8787/mcp", "headers": {"X-Old": "kept"}}}}), encoding="utf-8")
     spawn = Spawner(*procs)
-    murder = Murder(Brain(workspace=workspace, state_dir=tmp_path / "state", claude="claude", **kw), spawn=spawn)
+    brain = Brain(workspace=workspace, state_dir=tmp_path / "state", claude="claude", **kw)
+    murder = Murder(brain, spawn=spawn, clock=clock)
     if limits is not None:
         murder.limits = limits
     return murder, spawn
@@ -251,19 +252,22 @@ def test_the_token_cap_ends_a_crow(tmp_path):
     assert run.status == CAPPED and run.reason == "token cap (10000)" and heavy.killed
 
 
-def test_the_time_cap_and_the_silence_limit_end_a_crow(tmp_path):
-    slow = Proc(lines(call(1), call(2), call(3), report()), step=6)
-    murder, _ = engine(tmp_path, slow, limits=CrowLimits(seconds=10))
-    (run,) = fly(murder, "m-1", [task()])
-    assert run.status == CAPPED and run.reason == "time cap (10s)" and slow.killed
+def test_the_time_cap_and_the_silence_limit_end_a_crow(tmp_path, monkeypatch):
+    slow = Proc(lines(call(1)), hang=True)
 
-    real = workers.IDLE_SECONDS
-    workers.IDLE_SECONDS = 0.2
-    try:
-        murder, _ = engine(tmp_path / "b", Proc(lines(), hang=True))
-        (run,) = fly(murder, "m-1", [task()])
-    finally:
-        workers.IDLE_SECONDS = real
+    def clock():
+        # The first reply uses nearly the whole budget. Let the real timeout cancel the next read.
+        if slow.killed:
+            return 10.0
+        return 9.95 if slow.at else 0.0
+
+    murder, _ = engine(tmp_path, slow, limits=CrowLimits(seconds=10), clock=clock)
+    (run,) = fly(murder, "m-1", [task()])
+    assert run.calls == 1 and run.status == CAPPED and run.reason == "time cap (10s)" and slow.killed
+
+    monkeypatch.setattr(workers, "IDLE_SECONDS", 0.2)
+    murder, _ = engine(tmp_path / "b", Proc(lines(), hang=True))
+    (run,) = fly(murder, "m-1", [task()])
     assert run.status == CAPPED and run.reason == "no output for 0.2s"
 
 

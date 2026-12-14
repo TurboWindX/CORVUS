@@ -116,7 +116,7 @@ def test_the_assistant_speaks_first_only_when_it_may(settings, runner):
         sent.append(kwargs["json"])
         return {"started": True}
 
-    proposer = Proposer(c.harness, call)
+    proposer = Proposer(c.harness, call, debounce=0)
 
     def go() -> bool:
         return asyncio.run(proposer.round())
@@ -208,7 +208,8 @@ def _nudges(settings, runner, assistant) -> tuple:
     c = client(settings.model_copy(update={"assistant_url": "http://assistant.invalid"}), runner)
     sign_in(c)
     c.harness.loot.unlock(PASSPHRASE)
-    proposer = Proposer(c.harness, assistant.call)
+    # These tests supply the complete batch. test_proposer covers the wait for more completions.
+    proposer = Proposer(c.harness, assistant.call, debounce=0)
     proposer.operator_arrived()
     return c, proposer
 

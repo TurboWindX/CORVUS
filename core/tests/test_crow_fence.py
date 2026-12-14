@@ -271,7 +271,7 @@ def crow_view(cid: str, name: str, status: str, **extra) -> dict:
 def test_the_brain_is_told_of_a_refused_crow_and_of_a_finished_murder(settings, runner):
     h = Harness(settings, runner=runner)
     assistant = _CrowsAssistant()
-    proposer = Proposer(h, assistant.call)
+    proposer = Proposer(h, assistant.call, debounce=0)
     proposer.operator_arrived()
     proposer.kicked_off = True                                  # the engagement's opening speech is not under test
 

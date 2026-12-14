@@ -298,8 +298,10 @@ This is the newest part of CORVUS; treat it as experimental.
 ```sh
 # Backend tests (Python 3.12+)
 cd core
-uv venv .venv && uv pip install --python .venv -e ".[dev]"
-.venv/Scripts/python -m pytest -p no:cacheprovider     # Linux/macOS: .venv/bin/python
+uv sync --frozen --extra dev
+# Full suite, up to eight workers. Use .venv/bin/python on Linux/macOS.
+.venv/Scripts/python -m pytest -p no:cacheprovider -n auto --maxprocesses=8 --dist=worksteal
+# For a single test or debugging, omit the parallel flags. Add --durations=20 to profile.
 
 # Frontend dev server & tests
 cd ../gui

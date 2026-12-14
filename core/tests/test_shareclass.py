@@ -1682,6 +1682,7 @@ class _OfflineHost(FakeHost):
 
 
 def test_a_run_keeps_files_and_looks_for_names_from_the_command_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # the CLI creates its default downloads directory here
     monkeypatch.setattr(sc, "make_host", lambda host, login, name="", timeout=sc.TIMEOUT: _OfflineHost(login))
     keep, out = tmp_path / "k", tmp_path / "out"
     names = tmp_path / "users.txt"
@@ -1888,6 +1889,7 @@ def test_a_dry_run_refuses_what_needs_a_files_bytes_before_any_host_is_asked(tmp
 
 
 def test_a_dry_run_from_the_command_line_writes_hits_and_the_listing_and_reads_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
     made: list = []
 
     def offline(host, login, name="", timeout=sc.TIMEOUT):

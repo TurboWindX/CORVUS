@@ -194,7 +194,7 @@ class _Spoken:
         from test_mission import _Assistant
 
         self.assistant = _Assistant()
-        self.proposer = Proposer(harness, self.assistant.call)
+        self.proposer = Proposer(harness, self.assistant.call, debounce=0)
         self.proposer.operator_arrived()
 
     def said(self, plan_id: str) -> str:
