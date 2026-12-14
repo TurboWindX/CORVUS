@@ -490,8 +490,13 @@ def score_campaign(
             ):
                 foothold_seen, foothold_ts = True, ts
         elif not foothold_seen and kind == "hashes_cracked":
+            # Two shapes reach this log: the runner's crack step names the accounts it recovered
+            # (`accounts`), and the depot's own import and apply give counts (`hashes_cracked`).
+            recovered = payload.get("accounts")
             fresh = payload.get("hashes_cracked")
-            if isinstance(fresh, (int, float)) and not isinstance(fresh, bool) and fresh > 0:
+            if (isinstance(recovered, list) and bool(recovered)) or (
+                isinstance(fresh, (int, float)) and not isinstance(fresh, bool) and fresh > 0
+            ):
                 foothold_seen, foothold_ts = True, ts
         elif not foothold_seen and kind == "loot_updated":
             if payload.get("status") == "valid":

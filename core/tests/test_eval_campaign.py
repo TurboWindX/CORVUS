@@ -446,3 +446,25 @@ def test_ladder_and_coverage_from_the_evidence_log_alone(tmp_path: Path):
 
     baseline_only = {k: v for k, v in score.items() if k not in ("ladder", "coverage")}
     assert compare_scores(baseline_only, score)["metrics"]["ladder_reached"]["baseline"] is None
+
+
+def test_foothold_counts_the_runners_crack_event_and_nothing_before_it(tmp_path: Path):
+    """The first real run scored showed the two shapes of `hashes_cracked`: the runner's crack step
+    names the accounts it recovered, the depot's import gives counts. Both are a foothold; hashes
+    that are only roasted, and a crack that recovered nothing, are not."""
+    ev_path = tmp_path / "evidence.jsonl"
+    log = EvidenceLog(ev_path, "crack-shapes")
+    log.append("assistant_prompt", {"text": "start"}, operator="operator")
+    log.append("loot_added", {"item": "l1", "kind": "hash", "new": True, "origin": "recon:plan-1"}, operator="system")
+    log.append("hashes_cracked", {"lines": 10, "matched": 0, "hashes_cracked": 0, "passwords": 0}, operator="operator")
+    assert score_campaign(ev_path, ground_truth=None)["ladder"]["foothold_seconds"] is None
+
+    log.append(
+        "hashes_cracked",
+        {"plan": "plan-2", "step": "crack", "batch": "batch-1", "accounts": ["brandon.stark"]},
+        operator="runner",
+    )
+    score = score_campaign(ev_path, ground_truth=None)
+    assert score["ladder"]["foothold_seconds"] is not None
+    assert score["ladder"]["checkpoints"] == [{"id": "foothold", "kind": "foothold", "reached": True,
+                                               "seconds": score["ladder"]["foothold_seconds"]}]
