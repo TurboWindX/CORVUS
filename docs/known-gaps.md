@@ -182,12 +182,12 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## Local models
 
-**Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes; the keep-alive against a stand-in for Ollama's scheduler.
+**Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes; the keep-alive against a stand-in for Ollama's scheduler. In the stack, `core` reads the firewall's state over the control socket, and the assistant container cannot reach that socket.
 
-**Not proven or not built:** Neither has run in the stack. The control socket between `core` and `assistant-gate`, and the keep-alive against a real Ollama, are untested.
+**Not proven or not built:** No port has been opened from the GUI in the stack, and the keep-alive has not met a real Ollama with a model loaded.
 
 - The control socket needs the stack rebuilt (`docker compose up --build -d`): a stack from before it says so in the card and changes nothing.
-- The socket is made by `assistant-gate` as root and opened to `core`'s user with mode 666 on a volume of the two, the way `gate`'s is. That it works for this pair of containers has not been seen.
+- Seen in the stack on 2026-12-14, after a rebuild: `assistant-gate` makes the socket as root with mode 666 on the volume of the two, `core` (uid 10001) reads the firewall's state over it, the `assistant` container has no such mount, and the gate's loopback port answers 404 to the path that changes the choice. Reading only: no choice was sent over it.
 - What the keep-alive relies on was read in Ollama's source on 2026-12-14 (`server/sched.go`): a loaded model keeps the time of the last request that named one, and a request with no prompt names it without generating. An Ollama that changes this would make the setting do nothing, or restart the count more often; neither is detected.
 - Giving a model the time restarts its count once per load.
 - An open port reaches whatever listens there on the operator's machine, not only a model server. `core` refuses ports below 1024 and more than eight; it cannot tell what a port serves.
@@ -196,13 +196,13 @@ When a change lands, update the row in the README and the section here in the sa
 
 **Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest.
 
-**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there. The `assistant-gate` image, the `runner` image's environment and the Compose changes of 2026-12-14 have not been built or run.
+**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there. The `assistant-gate` image, the `runner` image's environment and the Compose changes of 2026-12-14 were built and started that day; no job has been run through them.
 
 - Every base and lab image is pinned by digest.
 - `core`'s own Python dependencies are installed from the tracked `core/uv.lock` with `uv sync --frozen` (uv itself pinned to 0.13.15), and the Claude Code CLI is pinned to 2.1.332 instead of the `stable` channel.
 - The other tool environments are pinned in `core/Dockerfile` (Impacket 0.13.1, certipy-ad 5.1.0, mitm6 0.3.0, the krbrelayx commit; Codex rust-v0.177.3 and the Antigravity CLI 1.5.30 by archive digest).
 - Still floating: `apt` packages follow the distribution, so a rebuild can differ there.
-- Not built since they were written (2026-12-14): the `assistant-gate` image of its own (`nftables` and `iproute2` on the base image, no tools), the `runner` image taking the locked environment from the base stage, and the Compose changes of the same day (every service without capabilities it does not need and with `no-new-privileges`, `local-llm` on a network of its own).
+- Built and started on 2026-12-14, every service up and both gates healthy, with no job run since: the `assistant-gate` image of its own (`nftables` and `iproute2` on the base image, no tools), the `runner` image taking the locked environment from the base stage, and the Compose changes of the same day (every service without capabilities it does not need and with `no-new-privileges`, `local-llm` on a network of its own).
 
 ## No independent audit
 

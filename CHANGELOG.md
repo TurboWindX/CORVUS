@@ -71,8 +71,9 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 - In the Compose stack, `core` and `local-llm` drop every capability, and every service runs
   with `no-new-privileges`. `local-llm` is on a network of its own with the assistant
   (`10.213.252.0/29`), off the network `core` is on. `assistant-gate` is built as an image of
-  its own with the firewall tools and none of the runner's. None of this has been built or run
-  yet (`docs/known-gaps.md`, Build reproducibility); rebuild with `docker compose up --build -d`.
+  its own with the firewall tools and none of the runner's. Built and started on
+  2026-12-14, with no job run through it yet (`docs/known-gaps.md`, Build reproducibility);
+  rebuild with `docker compose up --build -d`.
 - CI installs the backend from `uv.lock`, and its workflow token can only read the repository.
 
 ### Added
@@ -84,8 +85,9 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   assistant container does not mount, at most eight ports and none below 1024, each change in
   the evidence log. `TH_ASSISTANT_ALLOW_HOST_LLM` and `TH_ASSISTANT_LOCAL_PORTS` decide only
   until the operator has chosen once. *Keep a model loaded for* sets how long a model of the
-  bundled engine stays in memory after its last use, with no restart of the engine. Neither has
-  run in the stack yet (docs/known-gaps.md).
+  bundled engine stays in memory after its last use, with no restart of the engine. In the
+  stack, core reads the firewall's state over the socket; no port has been opened there and
+  the keep-alive has not met a loaded model yet (docs/known-gaps.md).
 - A token for an MCP client of the operator's own (an editor, a second assistant), made in the
   **Assistant** tab under *Your own MCP client*: no environment variable. It is shown once,
   with the entry for the client's `.mcp.json`; core keeps its SHA-256 only. **Replace token**
