@@ -410,7 +410,7 @@ PROVIDERS: dict[str, Provider] = {
         listing="agy_cli",  # the models depend on the account: the signed-in CLI is asked (`agy models`)
         needs_model=False,
         runtime="agy_cli",
-        note=("Experimental. Runs the official Antigravity CLI headless on your Google Antigravity plan, with the CORVUS tools "
+        note=("Runs the official Antigravity CLI headless on your Google Antigravity plan, with the CORVUS tools "
               "and none of its own, for both Raven and Murder of Crows. In testing, with CORVUS's real tools offered, "
               "Antigravity's content safety filters blocked every response on the one model tried: expect turns to fail. "
               "No price per run is reported."),

@@ -88,6 +88,11 @@ AGY_MCP_SERVER = "turboharness"
 # is not run until the proof has been run again on it: core/scripts/agy_fence_check.py.
 AGY_PROVEN_VERSION = "1.5.30"
 AGY_AGENT = "corvus-mcp-only"
+# How long `agy models` may take. The list is read inside the request that saves a model or
+# refreshes the list, and core waits 20 s for the assistant service to answer such a request
+# (api/app.py, assistant_call): past that the operator sees "unreachable", not the reason. The
+# real CLI answered in 2 to 3 s.
+AGY_MODELS_SECONDS = 12.0
 AGY_TOKEN_FILE = "antigravity-oauth-token-unified"
 # Rules a deny holds in every mode for. There is no rule kind for web search, subagents or
 # background tasks: the agent definition and the stream check are what cover those.
@@ -233,7 +238,7 @@ def parse_agy_models(text: str) -> list[dict[str, str]]:
     return models
 
 
-async def read_agy_models(binary: str, env: dict[str, str], seconds: float = 45.0) -> list[dict[str, str]]:
+async def read_agy_models(binary: str, env: dict[str, str], seconds: float = AGY_MODELS_SECONDS) -> list[dict[str, str]]:
     """The models the signed-in account may use, as the CLI itself lists them (`agy models`: it
     asks Google with its own sign-in, and runs no agent). Raises AgyModelsError with the reason."""
     try:

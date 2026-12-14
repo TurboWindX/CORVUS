@@ -10,6 +10,7 @@ test_workers.py, and the "sign-in" is an empty-looking file in a temporary home.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -557,6 +558,37 @@ def test_a_list_the_cli_could_not_give_leaves_the_model_unverified(home, tmp_pat
         brain.set_model("antigravity", "gemini-4-neon-high")
     brain.set_model("antigravity", "gemini-4-neon-high", override=True)
     assert brain.model_verified is False and brain.available()["model_verified"] is False
+
+
+def test_the_cli_is_given_less_time_to_list_its_models_than_core_waits_for_the_save():
+    """The list is read inside the request that saves a model, and at most once in it. A CLI
+    that took longer than core waits would turn its own reason into "assistant unreachable"."""
+    app_py = (Path(__file__).parents[1] / "src" / "turboharness" / "api" / "app.py").read_text(encoding="utf-8")
+    (proxy_waits,) = re.findall(r"async def assistant_call\(method: str, path: str, \*, timeout: float = ([0-9.]+)", app_py)
+    default = inspect.signature(agy_cli.read_agy_models).parameters["seconds"].default
+    assert default == agy_cli.AGY_MODELS_SECONDS and 5 <= default <= float(proxy_waits) - 5
+    for route in ('"POST", "/model"', '"POST", "/murder/role"', '"GET", "/models"'):   # none asks for longer
+        (call,) = re.findall(r"assistant_call\(\s*" + route + r"[^)]*\)", app_py)
+        assert "timeout" not in call, call
+
+
+@pytest.mark.real_models
+def test_a_save_asks_the_cli_for_its_models_at_most_once(home, tmp_path, monkeypatch):
+    brain = Brain(tmp_path / "ws", tmp_path / "state", allow_third_party=True)
+    brain.agy, brain.agy_version = sys.executable, AGY_PROVEN_VERSION
+    clock = [1000.0]
+    brain._models_clock = lambda: clock[0]
+    asked = an_asked_cli(monkeypatch, Said(MODELS_OUT), Said(MODELS_OUT), Said(MODELS_OUT))
+    asyncio.run(brain.prepare_model("antigravity", "no-such-model"))      # nothing held: read once
+    assert len(asked) == 1
+    asyncio.run(brain.prepare_model("antigravity", "no-such-model"))      # just read: not again
+    assert len(asked) == 1
+    clock[0] += 120                                                       # held a while, model not on it: once more
+    asyncio.run(brain.prepare_model("antigravity", "no-such-model"))
+    assert len(asked) == 2
+    clock[0] += 3600                                                      # the list has aged out: read once, not twice
+    asyncio.run(brain.prepare_model("antigravity", "no-such-model"))
+    assert len(asked) == 3
 
 
 @pytest.mark.real_models
