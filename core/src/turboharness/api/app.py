@@ -7,6 +7,7 @@ import itertools
 import re
 import contextlib
 import hmac
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -14,7 +15,9 @@ from fastapi.responses import StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.responses import PlainTextResponse
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .. import __version__, plugins as plugin_sdk
@@ -854,6 +857,22 @@ class CoerceBody(BaseModel):
 # to loopback (`mcp.server.lowlevel.server`), kept here so that adding a host does not drop them.
 _MCP_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
 _MCP_LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
+_LOOPBACK_NAMES = ("127.0.0.1", "localhost", "::1")
+MCP_PATH = "/mcp"
+
+
+def host_is_trusted(host: str, allowed_hosts: list[str]) -> bool:
+    """Whether a host name, without its port, is one core was told to trust. The list is read as
+    `TrustedHostMiddleware` reads it: a name, `*.domain` for every name under a domain (the
+    domain itself is not one of them), or `*` for any."""
+    host = host.strip().lower()
+    if not host:
+        return False
+    for pattern in allowed_hosts:
+        pattern = (pattern or "").strip().lower()
+        if pattern and (host == pattern or (pattern.startswith("*") and host.endswith(pattern[1:]))):
+            return True
+    return False
 
 
 def mcp_transport_security(allowed_hosts: list[str]) -> TransportSecuritySettings:
@@ -865,10 +884,16 @@ def mcp_transport_security(allowed_hosts: list[str]) -> TransportSecuritySetting
     reaches core on its address on the brain network, so with the second check left at its
     default its own MCP client could not connect: no AUGUR provider worked for either role, and
     the Antigravity route could not read its tools (found live on 2026-12-14). Both checks now
-    read the same list: each host is trusted on any port, as the SDK writes its loopback ones."""
+    read the same list: each host is trusted on any port, as the SDK writes its loopback ones.
+
+    The SDK's check matches a host exactly or on any port, and nothing else: it has no way to
+    say `*.corp.example`. So when the list holds a pattern its check is turned off, and the two
+    things it did are done by others: the Host header is already held to the list by
+    `TrustedHostMiddleware`, which reads patterns, on every request before it gets here, and the
+    Origin header is held to it by `McpOriginCheck`."""
     hosts = [h.strip() for h in allowed_hosts if h and h.strip()]
-    exact = [h for h in hosts if "*" in h]      # a pattern (a subdomain wildcard) is matched as it is
-    ports = [h for h in hosts if h not in exact]  # a host: trusted on any port, as the SDK writes its loopback ones
+    if any("*" in h for h in hosts):
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
     def once(*groups) -> list[str]:
         out: list[str] = []
@@ -880,9 +905,50 @@ def mcp_transport_security(allowed_hosts: list[str]) -> TransportSecuritySetting
 
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
-        allowed_hosts=once(_MCP_LOOPBACK_HOSTS, [f"{h}:*" for h in ports], exact),
-        allowed_origins=once(_MCP_LOOPBACK_ORIGINS, [f"http://{h}:*" for h in ports], [f"http://{h}" for h in exact]),
+        allowed_hosts=once(_MCP_LOOPBACK_HOSTS, [f"{h}:*" for h in hosts]),
+        allowed_origins=once(_MCP_LOOPBACK_ORIGINS, [f"http://{h}:*" for h in hosts]),
     )
+
+
+class McpOriginCheck:
+    """Refuse a request to the MCP endpoint that a page of another site made.
+
+    A browser says which site's page made a request in the Origin header; a client that is not
+    a browser sends none, and a request without one is let by, as the SDK's own check does. An
+    Origin is accepted when its host is loopback or one core was told to trust
+    (`host_is_trusted`), over http or https and on any port; every other one, `null` included,
+    is answered `403 Invalid Origin header`, the SDK's own answer.
+
+    It runs for every request to the endpoint. While the list holds no pattern the SDK's check
+    runs behind it and is the narrower of the two; with a pattern in the list this is the only
+    check of the Origin (`mcp_transport_security`)."""
+
+    def __init__(self, app, allowed_hosts: list[str]) -> None:
+        self.app = app
+        self.allowed_hosts = [h for h in allowed_hosts if h and h.strip()]
+
+    def accepts(self, origin: str | None) -> bool:
+        if not origin:
+            return True
+        try:
+            parts = urlsplit(origin.strip())
+            host = parts.hostname or ""
+        except ValueError:
+            return False
+        if parts.scheme not in ("http", "https") or not host:
+            return False
+        return host in _LOOPBACK_NAMES or host_is_trusted(host, self.allowed_hosts)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http":
+            path = scope.get("path") or ""
+            if path == MCP_PATH or path.startswith(MCP_PATH + "/"):
+                origin = Headers(scope=scope).get("origin")
+                if not self.accepts(origin):
+                    reply = PlainTextResponse("Invalid Origin header", status_code=403)
+                    await reply(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
 
 
 def create_app(settings: Settings | None = None, runner: Runner | None = None, gate=None) -> FastAPI:
@@ -935,6 +1001,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     app = FastAPI(title="CORVUS", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.harness = harness
+    # Added first, so it runs after the host check below: a request it sees has a trusted Host.
+    app.add_middleware(McpOriginCheck, allowed_hosts=settings.allowed_hosts)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
     expected_mcp = settings.mcp_token

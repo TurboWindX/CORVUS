@@ -1,6 +1,7 @@
 import json
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from turboharness.api.app import create_app
@@ -193,9 +194,10 @@ def test_the_mcp_endpoint_trusts_the_hosts_the_whole_app_trusts(settings, runner
     untouched = mcp_transport_security([])
     assert untouched.enable_dns_rebinding_protection is True
     assert untouched.allowed_hosts == list(_MCP_LOOPBACK_HOSTS)
-    told = mcp_transport_security(["127.0.0.1", "localhost", "10.213.251.2", "*.corp.example"])
-    assert told.allowed_hosts == ["127.0.0.1:*", "localhost:*", "[::1]:*", "10.213.251.2:*", "*.corp.example"]
-    assert told.allowed_origins[-2:] == ["http://10.213.251.2:*", "http://*.corp.example"]
+    told = mcp_transport_security(["127.0.0.1", "localhost", "10.213.251.2"])
+    assert told.enable_dns_rebinding_protection is True
+    assert told.allowed_hosts == ["127.0.0.1:*", "localhost:*", "[::1]:*", "10.213.251.2:*"]
+    assert told.allowed_origins[-1] == "http://10.213.251.2:*"
 
     settings.allowed_hosts = [*settings.allowed_hosts, "10.213.251.2"]
     init = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
@@ -212,3 +214,104 @@ def test_the_mcp_endpoint_trusts_the_hosts_the_whole_app_trusts(settings, runner
         for trusted in ("10.213.251.2:8787", "127.0.0.1:8787", "localhost:8787", "10.213.251.2:99999"):
             let_by = ask(c, trusted)
             assert let_by.status_code == 200, (trusted, let_by.status_code, let_by.text[:200])
+
+
+
+INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+
+
+def _mcp(c: TestClient, host: str, origin: str | None = None):
+    headers = {"Host": host}
+    if origin is not None:
+        headers["Origin"] = origin
+    return c.post("/mcp", json=INIT, headers=headers)
+
+
+def test_a_host_pattern_is_read_the_same_way_by_every_check():
+    from turboharness.api.app import host_is_trusted
+
+    listed = ["127.0.0.1", "*.corp.example", " Core.Lab.Example "]
+    for name in ("a.corp.example", "A.B.Corp.Example", "core.lab.example", "127.0.0.1"):
+        assert host_is_trusted(name, listed), name
+    # the domain itself is not under itself, and a name that only ends alike is another domain
+    for name in ("corp.example", "evilcorp.example", "corp.example.evil.test", "lab.example", "", " "):
+        assert not host_is_trusted(name, listed), name
+    assert host_is_trusted("anything.at.all", ["*"]) and not host_is_trusted("anything.at.all", [])
+    assert not host_is_trusted("", ["*"])  # no host is not any host
+    # only a pattern is matched by its end: a name is matched whole
+    for name in ("xore.lab.example", "ore.lab.example", "227.0.0.1", "27.0.0.1"):
+        assert not host_is_trusted(name, listed), name
+
+
+def test_the_mcp_endpoint_answers_a_host_that_matches_a_pattern(settings, runner):
+    """The SDK's own check cannot say `*.corp.example`: left on, it answered 421 to every host
+    the pattern was written for. With a pattern in the list it is off, and the Host is held by
+    the app's check and the Origin by McpOriginCheck."""
+    from turboharness.api.app import mcp_transport_security
+
+    assert mcp_transport_security(["127.0.0.1", "*.corp.example"]).enable_dns_rebinding_protection is False
+    assert mcp_transport_security(["*"]).enable_dns_rebinding_protection is False
+
+    settings.allowed_hosts = [*settings.allowed_hosts, "10.213.251.2", "*.corp.example"]
+    with client(settings, runner) as c:
+        sign_in(c)
+        for trusted in ("corvus.corp.example", "corvus.corp.example:8787", "a.b.corp.example:443",
+                        "10.213.251.2:8787", "127.0.0.1:8787"):
+            let_by = _mcp(c, trusted)
+            assert let_by.status_code == 200, (trusted, let_by.status_code, let_by.text[:200])
+        for stranger in ("corp.example", "evilcorp.example:8787", "corvus.corp.example.evil.test", "10.9.9.9:8787"):
+            refused = _mcp(c, stranger)
+            assert refused.status_code == 400 and refused.text == "Invalid host header", stranger
+
+
+@pytest.mark.parametrize("extra", [[], ["*.corp.example"]], ids=["no pattern", "a pattern"])
+def test_a_page_of_another_site_cannot_call_the_mcp_endpoint(settings, runner, extra):
+    """A browser on the operator's machine is the one client that can be made to send a request
+    it did not mean to. It names the page's site in Origin; a site core does not trust is refused,
+    with a pattern in the list as without one."""
+    settings.allowed_hosts = [*settings.allowed_hosts, "10.213.251.2", *extra]
+    with client(settings, runner) as c:
+        sign_in(c)
+        for origin in ("http://evil.test", "https://evil.test:8787", "http://corp.example", "null",
+                       "http://evilcorp.example", "file:///C:/page.html", "ftp://127.0.0.1", "http://", "http://[::1"):
+            refused = _mcp(c, "127.0.0.1:8787", origin)
+            assert refused.status_code == 403 and refused.text == "Invalid Origin header", origin
+        for origin in (None, "http://127.0.0.1:5173", "http://localhost:8787", "http://10.213.251.2:8787"):
+            let_by = _mcp(c, "127.0.0.1:8787", origin)
+            assert let_by.status_code == 200, (origin, let_by.status_code, let_by.text[:200])
+        # the check is the MCP endpoint's: no other route answers differently for an Origin
+        other = c.get("/api/state", headers={"Origin": "http://evil.test"})
+        assert other.status_code != 403 or other.text != "Invalid Origin header"
+
+
+def test_with_a_pattern_an_origin_under_it_is_accepted_over_https(settings, runner):
+    settings.allowed_hosts = [*settings.allowed_hosts, "*.corp.example"]
+    with client(settings, runner) as c:
+        sign_in(c)
+        for origin in ("https://corvus.corp.example", "http://gui.corp.example:5173", "https://A.Corp.Example"):
+            let_by = _mcp(c, "corvus.corp.example", origin)
+            assert let_by.status_code == 200, (origin, let_by.status_code, let_by.text[:200])
+        assert _mcp(c, "corvus.corp.example", "https://corp.example").status_code == 403
+
+
+def test_a_page_served_from_the_operators_own_machine_is_accepted_whatever_the_list_holds(settings, runner):
+    """Loopback is trusted as an Origin without being listed, as the SDK's own check trusts it:
+    such a page is on the operator's machine. As a Host it has to be listed like any other."""
+    settings.allowed_hosts = ["localhost", "*.corp.example"]  # the test client's own name, and the pattern
+    with client(settings, runner) as c:
+        sign_in(c)
+        for origin in ("http://127.0.0.1:5173", "https://127.0.0.1", "http://[::1]:8787"):
+            let_by = _mcp(c, "corvus.corp.example", origin)
+            assert let_by.status_code == 200, (origin, let_by.status_code, let_by.text[:200])
+        assert _mcp(c, "corvus.corp.example", "http://127.0.0.2:5173").status_code == 403
+        assert _mcp(c, "127.0.0.1:8787").status_code == 400  # not a host this core was told to trust
+
+
+def test_an_operator_who_trusts_every_host_has_said_so_for_the_mcp_endpoint_too(settings, runner):
+    settings.allowed_hosts = ["*"]
+    with client(settings, runner) as c:
+        sign_in(c)
+        assert _mcp(c, "anything.example:8787").status_code == 200
+        assert _mcp(c, "anything.example:8787", "https://other.example").status_code == 200
+        assert _mcp(c, "anything.example:8787", "null").status_code == 403  # still not a site
