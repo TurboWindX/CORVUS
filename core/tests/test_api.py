@@ -181,3 +181,34 @@ def test_no_secret_reaches_disk_or_log(settings, runner, capsys):
         assert PASSPHRASE not in everything and c.token not in everything
         kinds = [r["kind"] for r in c.get("/api/evidence").json()["records"]]
         assert "operator_setup" in kinds and "operator_login" in kinds and "auth_failed" in kinds
+
+
+def test_the_mcp_endpoint_trusts_the_hosts_the_whole_app_trusts(settings, runner):
+    """A request's Host header is read twice: by the app (400 Invalid host header, `TH_ALLOWED_HOSTS`)
+    and by the MCP transport's own check against DNS rebinding (421), which knows loopback only
+    unless told. The assistant reaches core on its address on the brain network, and with the
+    second check left alone its own MCP client could not connect (found live on 2026-12-14)."""
+    from turboharness.api.app import _MCP_LOOPBACK_HOSTS, mcp_transport_security
+
+    untouched = mcp_transport_security([])
+    assert untouched.enable_dns_rebinding_protection is True
+    assert untouched.allowed_hosts == list(_MCP_LOOPBACK_HOSTS)
+    told = mcp_transport_security(["127.0.0.1", "localhost", "10.213.251.2", "*.corp.example"])
+    assert told.allowed_hosts == ["127.0.0.1:*", "localhost:*", "[::1]:*", "10.213.251.2:*", "*.corp.example"]
+    assert told.allowed_origins[-2:] == ["http://10.213.251.2:*", "http://*.corp.example"]
+
+    settings.allowed_hosts = [*settings.allowed_hosts, "10.213.251.2"]
+    init = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
+
+    def ask(c: TestClient, host: str):
+        return c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init},
+                      headers={"Host": host})
+
+    with client(settings, runner) as c:
+        sign_in(c)
+        for stranger in ("10.9.9.9:8787", "localhost.example:8787", "evil.test"):
+            refused = ask(c, stranger)
+            assert refused.status_code == 400 and refused.text == "Invalid host header", stranger
+        for trusted in ("10.213.251.2:8787", "127.0.0.1:8787", "localhost:8787", "10.213.251.2:99999"):
+            let_by = ask(c, trusted)
+            assert let_by.status_code == 200, (trusted, let_by.status_code, let_by.text[:200])

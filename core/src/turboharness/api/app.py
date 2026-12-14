@@ -15,6 +15,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from mcp.server.transport_security import TransportSecuritySettings
 
 from .. import __version__, plugins as plugin_sdk
 from ..auth import AuthError
@@ -849,6 +850,41 @@ class CoerceBody(BaseModel):
     credential_id: str         # the depot item used to reach the victim's RPC (revealed at fire time)
 
 
+# What the MCP transport trusts when nothing else is said: the SDK's own defaults for a server bound
+# to loopback (`mcp.server.lowlevel.server`), kept here so that adding a host does not drop them.
+_MCP_LOOPBACK_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+_MCP_LOOPBACK_ORIGINS = ("http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*")
+
+
+def mcp_transport_security(allowed_hosts: list[str]) -> TransportSecuritySettings:
+    """The Host check of the MCP endpoint, in step with the one the whole app has.
+
+    A request's Host header is read twice. `TrustedHostMiddleware` answers `400 Invalid host
+    header` to a host outside `TH_ALLOWED_HOSTS`, and the MCP transport has a check of its own
+    against DNS rebinding, which answers `421` and knows loopback only unless told. The assistant
+    reaches core on its address on the brain network, so with the second check left at its
+    default its own MCP client could not connect: no AUGUR provider worked for either role, and
+    the Antigravity route could not read its tools (found live on 2026-12-14). Both checks now
+    read the same list: each host is trusted on any port, as the SDK writes its loopback ones."""
+    hosts = [h.strip() for h in allowed_hosts if h and h.strip()]
+    exact = [h for h in hosts if "*" in h]      # a pattern (a subdomain wildcard) is matched as it is
+    ports = [h for h in hosts if h not in exact]  # a host: trusted on any port, as the SDK writes its loopback ones
+
+    def once(*groups) -> list[str]:
+        out: list[str] = []
+        for group in groups:
+            for item in group:
+                if item not in out:
+                    out.append(item)
+        return out
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=once(_MCP_LOOPBACK_HOSTS, [f"{h}:*" for h in ports], exact),
+        allowed_origins=once(_MCP_LOOPBACK_ORIGINS, [f"http://{h}:*" for h in ports], [f"http://{h}" for h in exact]),
+    )
+
+
 def create_app(settings: Settings | None = None, runner: Runner | None = None, gate=None) -> FastAPI:
     settings = settings or Settings.from_env()
     harness = Harness(settings, runner=runner, gate=gate)
@@ -871,7 +907,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         return reply.json()
 
     mcp = build_mcp(harness, assistant_call=assistant_call if settings.assistant_url else None)
-    mcp_app = mcp.streamable_http_app()
+    mcp_app = mcp.streamable_http_app(transport_security=mcp_transport_security(settings.allowed_hosts))
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):

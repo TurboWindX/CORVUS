@@ -22,6 +22,13 @@ services:
       TH_GATE_CTL_SOCK: /run/corvus-gate/ctl.sock
       TH_PIVOT_CTL_SOCK: /run/corvus-pivot/ctl.sock
       TH_ASSISTANT_URL: http://10.213.251.3:8792
+      # The assistant reaches core's MCP endpoint on its address on the `brain` network
+      # (TH_CORE_ADDR, below), and the Host header of such a request is that address. Left at the
+      # default (127.0.0.1, localhost) core answers "Invalid host header" to the assistant's own
+      # MCP client, so no AUGUR provider connects for either role and the Antigravity route cannot
+      # read its tools (found live 2026-12-14). Claude Code and Codex are not affected: they are
+      # given 127.0.0.1:8787. A test keeps this in step with TH_CORE_ADDR.
+      TH_ALLOWED_HOSTS: ${TH_ALLOWED_HOSTS:-127.0.0.1,localhost,10.213.251.2}
       # Out-of-tree plugins (plugins/README.md). Read-only here and in the runner: the core lists
       # and verifies them, the runner verifies them again and is the only one that starts one.
       TH_PLUGINS_DIR: /plugins

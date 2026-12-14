@@ -7,6 +7,11 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Fixed
 
+- In the Compose stack, core now trusts the Host header of its own address on the `brain`
+  network, for the app and for the MCP endpoint's own check. Before, every request of the
+  assistant's MCP client was answered `400 Invalid host header`, so no AUGUR provider connected
+  for Raven or the crows, and the Antigravity route could not read its tools. Claude Code and
+  Codex were not affected. A test keeps `TH_ALLOWED_HOSTS` in step with `TH_CORE_ADDR`.
 - `mythos` is no longer offered as a model name for the Claude subscription or the Anthropic API:
   Claude Code refuses it ("There's an issue with the selected model (mythos)", seen at 2.1.332),
   and a role saved with it was shown as verified while every turn failed. `claude-mythos-5-2` is
