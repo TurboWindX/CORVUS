@@ -4,6 +4,12 @@ Usage:
     python core/scripts/eval_campaign.py <engagement-dir-or-evidence.jsonl>
     python core/scripts/eval_campaign.py data/goad-ludus --expect-domain sevenkingdoms.local --json > baseline.json
     python core/scripts/eval_campaign.py data/goad-ludus-after --compare baseline.json
+    python core/scripts/eval_campaign.py data/goad-run-3 --ground-truth lab/goad/ground-truth.yaml
+
+A lab's `ground-truth.yaml` (lab/goad has one) adds two blocks to the scorecard: `ladder`, the
+checkpoints of the run (first foothold, domain admin on each domain, coverage) with the seconds
+each was reached, and `coverage`, the lab's weakness classes and the ones the run demonstrated.
+One lying beside the evidence log is used on its own; `--ground-truth` names another.
 """
 
 from __future__ import annotations
@@ -43,9 +49,19 @@ def main(argv: list[str] | None = None) -> int:
         dest="as_json",
         help="Print the structured JSON scorecard (and comparison when --compare is set).",
     )
+    parser.add_argument(
+        "--ground-truth",
+        type=Path,
+        default=None,
+        help="Path to a lab's ground-truth.yaml (checkpoints and weakness classes). Default: one beside the evidence log, if any.",
+    )
     args = parser.parse_args(argv)
 
-    score = score_campaign(args.target, expected_domains=args.expect_domain or None)
+    score = score_campaign(
+        args.target,
+        expected_domains=args.expect_domain or None,
+        ground_truth=args.ground_truth if args.ground_truth is not None else "auto",
+    )
     comparison = None
     if args.compare is not None:
         baseline = json.loads(args.compare.read_text(encoding="utf-8"))

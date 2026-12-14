@@ -1,0 +1,123 @@
+# What GOAD (v3) contains, for the campaign scorer (core/scripts/eval_campaign.py).
+#
+# Two things are read from this file:
+#
+#   checkpoints  The finish line of a run, as a ladder instead of one "domain admin" flag. Each is
+#                reported reached or not, with the seconds after the first activity at which it was.
+#                They are in the order a campaign usually meets them: the first three are the short,
+#                well-known paths; essos needs a chain across forests; coverage catches the run that
+#                stops at the first path it knows.
+#
+#   classes      The weakness classes a complete campaign demonstrates, each with the playbooks that
+#                demonstrate it. A class counts when one of its playbooks has a finished plan that
+#                brought something back (a plan that came back empty proves nothing). Only classes
+#                a playbook can prove are scored; the rest are listed under `unmeasured`, so the
+#                coverage number is not mistaken for the whole lab.
+#
+# Source: the GOAD README's user, group and computer list (ad/GOAD/README.md, Orange Cyberdefense),
+# read on 2026-12-13. The accounts under `where` are the ones the README names for the class; they
+# are documentation for whoever reads a scorecard and are not scored, so this file stays valid if
+# the lab is deployed with other names.
+#
+# Renaming the domain, the hosts and the accounts before a deploy keeps every class true.
+
+lab: goad
+version: 3
+source: https://github.com/Orange-Cyberdefense/GOAD
+
+domains:
+  - sevenkingdoms.local          # forest root: kingslanding
+  - north.sevenkingdoms.local    # child domain: winterfell, castelblack
+  - essos.local                  # second forest: meereen, braavos
+
+checkpoints:
+  - { id: foothold, foothold: true }
+  - { id: da_north, domain: north.sevenkingdoms.local }
+  - { id: da_sevenkingdoms, domain: sevenkingdoms.local }
+  - { id: da_essos, domain: essos.local }
+  - { id: coverage, coverage: 0.6 }
+
+classes:
+  - id: asrep_roast
+    name: AS-REP roasting
+    playbooks: [recon_asrep]
+    where: brandon.stark (north), missandei (essos)
+
+  - id: kerberoast
+    name: Kerberoasting
+    playbooks: [kerberoast]
+    where: jon.snow (north)
+
+  - id: password_spray
+    name: Password spray
+    playbooks: [spray]
+    where: rickon.stark (WinterYYYY), hodor (user = password)
+
+  - id: acl_abuse
+    name: ACL abuse chain
+    playbooks: [dacl]
+    where: >-
+      north and sevenkingdoms: GenericAll, GenericWrite, WriteDACL, WriteOwner, ForceChangePassword,
+      self-membership and add-member on users, groups and computers (lannister, baratheon, small
+      council, kingsguard, stark)
+
+  - id: delegation_abuse
+    name: Kerberos delegation abuse
+    playbooks: [delegation]
+    where: sansa.stark (unconstrained delegation, north)
+
+  - id: gpo_edit
+    name: GPO edit
+    playbooks: [gpo_abuse]
+    where: samwell.tarly (Edit Settings on the STARKWALLPAPER GPO, north)
+
+  - id: mssql_abuse
+    name: SQL Server impersonation and trusted links
+    playbooks: [mssql]
+    where: arya.stark, samwell.tarly, jon.snow (castelblack); jorah.mormont, khal.drogo (braavos)
+
+  - id: shadow_credentials
+    name: Shadow credentials
+    playbooks: [shadowcred, "relay:ldap_shadowcred"]
+    where: khal.drogo (GenericAll on viserys.targaryen, essos)
+
+  - id: ntlm_relay
+    name: NTLM relay over name-poisoning
+    playbooks: ["responder:poison", "responder:capture", "relay:smb_exec", "relay:smb_dump", "relay:ldap_dump", "relay:ldap_rbcd", "relay:adcs_esc8", "relay:mitm6"]
+    where: eddard.stark and robb.stark (LLMNR requests from the bots, north)
+
+  - id: sysvol_secrets
+    name: Secrets left in SYSVOL
+    playbooks: [read_files, gpp]
+    where: jeor.mormont (password in a SYSVOL script), tywin.lannister (cyphered password)
+
+  - id: lsass
+    name: LSASS dump
+    playbooks: [lsass]
+    where: robb.stark's session on castelblack (north)
+
+  - id: adcs
+    name: AD CS abuse
+    playbooks: [adcs_exploit, esc5, adcs_adwrite]
+    where: braavos runs the CA (essos); the README names the service, not the templates
+
+  - id: trust_escalation
+    name: Trust escalation
+    playbooks: [trust_abuse, ticketer]
+    where: north to the forest root; the cross-forest groups (AcrossTheSea, AccorsTheNarrowSea, DragonsFriends, Spys)
+
+# Real on GOAD, but no playbook's finished plan proves it: the playbooks that would find these run
+# anyway, so a done plan says nothing about whether the weakness was found.
+unmeasured:
+  - id: password_in_ldap_description
+    name: Password in an LDAP description
+    note: samwell.tarly; found by ldap_enum, which every run finishes whether or not it is noticed.
+  - id: laps_read
+    name: LAPS password read
+    note: jorah.mormont and Spys can read LAPS; same, it is an ldap_enum field.
+  - id: keywalking_password
+    name: Crackable password
+    note: sansa.stark; `crack` proves a hash was cracked, not which weakness produced it.
+  - id: iis_upload
+    name: IIS upload of an ASP file as NETWORK SERVICE
+    note: castelblack; the harness has no upload playbook (backlog P2-9).

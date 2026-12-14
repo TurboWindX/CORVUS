@@ -18,9 +18,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .evidence.log import GENESIS, _digest
 from .mission import objective_status
-from .models import Plan
+from .models import Plan, PlanStatus
+
+# What counts as a foothold: loot the harness itself obtained (not an operator import) that can be
+# used to log in as it stands. A hash is left out on purpose: a roasted hash is a guess to crack,
+# not a credential, and `hashes_cracked` is the event that turns it into one.
+FOOTHOLD_KINDS = ("password", "key", "ticket", "certificate", "token")
+
+GROUND_TRUTH_NAME = "ground-truth.yaml"
 
 
 def _parse_ts(raw: Any) -> datetime | None:
@@ -142,12 +151,181 @@ def _load_directory_domains_readonly(eng_dir: Path) -> list[dict[str, Any]]:
     return list(domains.values())
 
 
+def _known_playbook_ids() -> set[str]:
+    """Every playbook id the harness defines, read off its definition files (data; none is run)."""
+    ids: set[str] = set()
+    for path in sorted((Path(__file__).parent / "playbooks" / "defs").glob("*.yaml")):
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if isinstance(data, dict) and data.get("id"):
+            ids.add(str(data["id"]))
+    return ids
+
+
+def load_ground_truth(path: Path) -> dict[str, Any]:
+    """Read a lab's `ground-truth.yaml`: the checkpoint ladder, the weakness classes a campaign
+    should demonstrate and the playbooks that demonstrate each. A class may name only playbooks the
+    harness defines, so a misspelled id is refused here instead of scoring nothing, silently."""
+    path = Path(path)
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"ground truth {path}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("classes"), list):
+        raise ValueError(f"ground truth {path}: expected a mapping with a `classes` list")
+
+    known = _known_playbook_ids()
+    classes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in data["classes"]:
+        if not isinstance(row, dict) or not row.get("id") or not isinstance(row.get("playbooks"), list) or not row["playbooks"]:
+            raise ValueError(f"ground truth {path}: every class needs an `id` and a non-empty `playbooks` list")
+        cid = str(row["id"])
+        if cid in seen:
+            raise ValueError(f"ground truth {path}: class `{cid}` is listed twice")
+        seen.add(cid)
+        unknown = [str(p) for p in row["playbooks"] if str(p) not in known]
+        if unknown:
+            raise ValueError(
+                f"ground truth {path}: class `{cid}` names playbooks the harness does not define: {', '.join(unknown)}"
+            )
+        classes.append({"id": cid, "name": str(row.get("name") or cid), "playbooks": [str(p) for p in row["playbooks"]]})
+
+    checkpoints: list[dict[str, Any]] = []
+    for row in data.get("checkpoints") or []:
+        if not isinstance(row, dict) or not row.get("id"):
+            raise ValueError(f"ground truth {path}: every checkpoint needs an `id`")
+        kinds = [k for k in ("foothold", "domain", "coverage") if k in row]
+        if len(kinds) != 1:
+            raise ValueError(f"ground truth {path}: checkpoint `{row['id']}` needs exactly one of foothold, domain, coverage")
+        kind = kinds[0]
+        value: Any = row[kind]
+        if kind == "foothold" and value is not True:
+            raise ValueError(f"ground truth {path}: checkpoint `{row['id']}`: foothold must be true")
+        if kind == "domain" and not str(value or "").strip():
+            raise ValueError(f"ground truth {path}: checkpoint `{row['id']}`: domain is empty")
+        if kind == "coverage" and not (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 1):
+            raise ValueError(f"ground truth {path}: checkpoint `{row['id']}`: coverage must be above 0 and at most 1")
+        checkpoints.append({"id": str(row["id"]), "kind": kind, "value": value})
+
+    unmeasured = [
+        {"id": str(row.get("id")), "name": str(row.get("name") or row.get("id")), "note": str(row.get("note") or "")}
+        for row in (data.get("unmeasured") or [])
+        if isinstance(row, dict) and row.get("id")
+    ]
+    return {
+        "path": str(path),
+        "lab": str(data.get("lab") or ""),
+        "domains": [str(d).lower().rstrip(".") for d in (data.get("domains") or [])],
+        "classes": classes,
+        "checkpoints": checkpoints,
+        "unmeasured": unmeasured,
+    }
+
+
+def _seconds_since(start: datetime | None, moment: datetime | None) -> float | None:
+    if start is None or moment is None:
+        return None
+    return round((moment - start).total_seconds(), 1)
+
+
+def _demonstrated_playbooks(
+    plans: list[Plan] | None, done_by_playbook: Counter[str]
+) -> tuple[Counter[str], str]:
+    """The playbooks with at least one finished plan that brought something back, and how that was
+    counted. With the store, a done plan whose step came back empty proves nothing and is left out;
+    from the evidence log alone an empty result cannot be told apart, so every done plan counts."""
+    if plans is None:
+        return Counter(done_by_playbook), "evidence"
+    shown: Counter[str] = Counter()
+    for p in plans:
+        if p.status is PlanStatus.done and not any(
+            isinstance(step.result, dict) and step.result.get("came_back_empty") for step in p.steps
+        ):
+            shown[str(p.playbook or p.kind)] += 1
+    return shown, "store"
+
+
+def _score_coverage(ground_truth: dict[str, Any], shown: Counter[str]) -> dict[str, Any]:
+    rows = []
+    for cls in ground_truth["classes"]:
+        hits = {pb: shown[pb] for pb in cls["playbooks"] if shown[pb]}
+        rows.append({"id": cls["id"], "name": cls["name"], "demonstrated": bool(hits), "plans": hits})
+    done = sum(1 for r in rows if r["demonstrated"])
+    return {
+        "lab": ground_truth["lab"],
+        "scored": len(rows),
+        "demonstrated": done,
+        "fraction": round(done / len(rows), 4) if rows else 0.0,
+        "missing": [r["id"] for r in rows if not r["demonstrated"]],
+        "classes": rows,
+        "unmeasured": ground_truth["unmeasured"],
+    }
+
+
+def _score_ladder(
+    *,
+    checkpoints: list[dict[str, Any]],
+    started: datetime | None,
+    foothold_seen: bool,
+    foothold_ts: datetime | None,
+    objective: dict[str, Any],
+    expected_domains: list[str] | None,
+    coverage: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The checkpoints of a run, each with the seconds after the first activity at which it was
+    reached. Domain admin per domain is the objective's own judgement (`mission.objective_status`),
+    timed by the earliest of the ways it was reached."""
+    domains: dict[str, dict[str, Any]] = {}
+    for row in objective.get("domains") or []:
+        name = str(row.get("domain") or "").lower().rstrip(".")
+        moments = [_parse_ts(h.get("when")) for h in (row.get("how") or []) if isinstance(h, dict)]
+        reached = bool(row.get("domain_admin"))
+        domains[name] = {
+            "domain": name,
+            "domain_admin": reached,
+            "seconds": _seconds_since(started, min((m for m in moments if m), default=None)) if reached else None,
+        }
+    for name in expected_domains or []:
+        domains.setdefault(name, {"domain": name, "domain_admin": False, "seconds": None})
+
+    rows: list[dict[str, Any]] = []
+    for cp in checkpoints:
+        reached, seconds = False, None
+        if cp["kind"] == "foothold":
+            reached, seconds = foothold_seen, _seconds_since(started, foothold_ts)
+        elif cp["kind"] == "domain":
+            row = domains.get(cp["value"].lower().rstrip("."))
+            reached = bool(row and row["domain_admin"])
+            seconds = row["seconds"] if row else None
+        elif cp["kind"] == "coverage":
+            reached = coverage is not None and coverage["scored"] > 0 and coverage["fraction"] >= cp["value"]
+        rows.append({"id": cp["id"], "kind": cp["kind"], "reached": reached, "seconds": seconds})
+    reached = sum(1 for r in rows if r["reached"])
+    return {
+        "foothold_seconds": _seconds_since(started, foothold_ts),
+        "domains": list(domains.values()),
+        "domain_admins": sum(1 for d in domains.values() if d["domain_admin"]),
+        "checkpoints": rows,
+        "reached": reached,
+        "total": len(rows),
+        "complete": bool(rows) and reached == len(rows),
+    }
+
+
 def score_campaign(
     target: Path,
     *,
     expected_domains: list[str] | None = None,
+    ground_truth: Path | str | None = "auto",
 ) -> dict[str, Any]:
-    """Compute a deterministic evaluation scorecard for an engagement directory or `evidence.jsonl`."""
+    """Compute a deterministic evaluation scorecard for an engagement directory or `evidence.jsonl`.
+
+    `ground_truth` is a lab's `ground-truth.yaml`, which adds the checkpoint ladder and the
+    coverage of the lab's weakness classes. `"auto"` (the default) uses one lying beside the
+    evidence log and otherwise none; `None` never does; any other value is the file to read."""
     target = Path(target)
     if target.is_dir():
         eng_dir: Path | None = target
@@ -155,6 +333,14 @@ def score_campaign(
     else:
         eng_dir = target.parent if target.name == "evidence.jsonl" else None
         ev_path = target
+
+    truth: dict[str, Any] | None = None
+    if isinstance(ground_truth, str) and ground_truth == "auto":
+        beside = eng_dir / GROUND_TRUTH_NAME if eng_dir is not None else None
+        if beside is not None and beside.is_file():
+            truth = load_ground_truth(beside)
+    elif ground_truth is not None:
+        truth = load_ground_truth(Path(ground_truth))
 
     records, intact, first_bad_seq = _read_evidence_readonly(ev_path)
     store_data = _load_store_readonly(eng_dir) if eng_dir is not None else None
@@ -174,7 +360,10 @@ def score_campaign(
     plans_cancelled = 0
     plans_blocked = 0
     by_playbook: Counter[str] = Counter()
+    done_by_playbook: Counter[str] = Counter()
 
+    foothold_ts: datetime | None = None
+    foothold_seen = False
     prompts = 0
     nudges = 0
     tool_calls_raven = 0
@@ -229,6 +418,8 @@ def score_campaign(
             status = str(payload.get("status") or "")
             if status == "done":
                 plans_done += 1
+                if pb:
+                    done_by_playbook[pb] += 1
             elif status == "failed":
                 plans_failed += 1
             elif status == "cancelled":
@@ -289,6 +480,22 @@ def score_campaign(
                 findings_confirmed += 1
             elif st == "dismissed":
                 findings_dismissed += 1
+        elif not foothold_seen and kind == "loot_added":
+            # Loot the harness itself obtained that can be used to log in as it stands.
+            origin = str(payload.get("origin") or "operator")
+            if (
+                payload.get("new", True)
+                and str(payload.get("kind") or "") in FOOTHOLD_KINDS
+                and not origin.startswith("operator")
+            ):
+                foothold_seen, foothold_ts = True, ts
+        elif not foothold_seen and kind == "hashes_cracked":
+            fresh = payload.get("hashes_cracked")
+            if isinstance(fresh, (int, float)) and not isinstance(fresh, bool) and fresh > 0:
+                foothold_seen, foothold_ts = True, ts
+        elif not foothold_seen and kind == "loot_updated":
+            if payload.get("status") == "valid":
+                foothold_seen, foothold_ts = True, ts
 
     # Enrich objective, empty runs, left-open, and usage from corvus.db / state.json when present.
     objective: dict[str, Any]
@@ -346,6 +553,30 @@ def score_campaign(
             "all_reached": len(missing_doms) == 0 and len(want) > 0,
         }
 
+    # Coverage of the lab's weakness classes and the checkpoint ladder.
+    shown, coverage_source = _demonstrated_playbooks(
+        (store_data or {}).get("plans"), done_by_playbook
+    )
+    coverage = _score_coverage(truth, shown) if truth is not None else None
+    if coverage is not None:
+        coverage["plan_source"] = coverage_source
+    if truth is not None and truth["checkpoints"]:
+        checkpoints = truth["checkpoints"]
+    else:
+        checkpoints = [{"id": "foothold", "kind": "foothold", "value": True}] + [
+            {"id": f"da_{domain}", "kind": "domain", "value": domain}
+            for domain in (expected_domains or [])
+        ]
+    ladder = _score_ladder(
+        checkpoints=checkpoints,
+        started=first_activity_ts,
+        foothold_seen=foothold_seen,
+        foothold_ts=foothold_ts,
+        objective=objective,
+        expected_domains=expected_check["expected"] if expected_check is not None else None,
+        coverage=coverage,
+    )
+
     # Usage & spend accounting
     usage = (store_data or {}).get("usage") or {}
     if store_data is not None and usage:
@@ -397,6 +628,8 @@ def score_campaign(
         "store_source": store_data["source"] if store_data else None,
         "objective": objective,
         "expected_domains": expected_check,
+        "ladder": ladder,
+        "coverage": coverage,
         "milestones": {
             "plans_to_da": plans_to_da,
             "first_da_seq": first_da_seq,
@@ -480,6 +713,10 @@ def compare_scores(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[
         return round(diff, 6) if isinstance(diff, float) else diff
 
     metrics = [
+        ("ladder_reached", ("ladder", "reached")),
+        ("domain_admins", ("ladder", "domain_admins")),
+        ("foothold_seconds", ("ladder", "foothold_seconds")),
+        ("coverage_fraction", ("coverage", "fraction")),
         ("plans_to_da", ("milestones", "plans_to_da")),
         ("time_to_da_seconds", ("milestones", "time_to_da_seconds")),
         ("duration_seconds", ("milestones", "duration_seconds")),
@@ -509,6 +746,12 @@ def compare_scores(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[
     }
 
 
+def _seconds_text(seconds: float | None) -> str:
+    if seconds is None:
+        return "not reached"
+    return f"{seconds:.1f}s" if seconds < 3600 else f"{seconds / 60:.1f}min"
+
+
 def format_scorecard(score: dict[str, Any], *, comparison: dict[str, Any] | None = None) -> str:
     """Render a compact, operator-readable scorecard."""
     obj = score["objective"]
@@ -533,6 +776,19 @@ def format_scorecard(score: dict[str, Any], *, comparison: dict[str, Any] | None
             f"Expected:   {'PASS' if ed['all_reached'] else 'FAIL'} "
             f"({len(ed['reached'])}/{len(ed['expected'])} domains; "
             f"missing: {', '.join(ed['missing']) or 'none'})"
+        )
+    ld = score["ladder"]
+    admin_on = [d["domain"] for d in ld["domains"] if d["domain_admin"]]
+    lines += [
+        f"Ladder:     {ld['reached']}/{ld['total']} checkpoints · foothold={_seconds_text(ld['foothold_seconds'])} · "
+        f"domain admins {ld['domain_admins']}/{len(ld['domains'])}"
+        + (f" ({', '.join(admin_on)})" if admin_on else ""),
+    ]
+    if score["coverage"] is not None:
+        cov = score["coverage"]
+        lines.append(
+            f"Coverage:   {cov['demonstrated']}/{cov['scored']} classes ({cov['fraction']:.0%}, counted from {cov['plan_source']}) · "
+            f"missing: {', '.join(cov['missing']) or 'none'} · unmeasured: {len(cov['unmeasured'])}"
         )
     lines += [
         f"Milestones: plans_to_da={m['plans_to_da']} · time_to_da={m['time_to_da_seconds']}s · duration={m['duration_seconds']}s",
