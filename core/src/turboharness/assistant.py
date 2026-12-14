@@ -540,6 +540,33 @@ PROVIDERS: dict[str, Provider] = {
         runtime="augur_openai",
         note="Direct Google Gemini API via Google's OpenAI-compatible endpoint (zero bridge) — works for both Raven and Murder of Crows.",
     ),
+    "deepseek": Provider(
+        "deepseek",
+        "DeepSeek API (AUGUR)",
+        third_party=True,
+        category="api",
+        suggested=("deepseek-flash", "deepseek-v4-pro"),  # api-docs.deepseek.com on 2026-12-14; the live list replaces them
+        listing="v1_models",  # GET {base}/v1/models, where the run's own requests go to {base}/v1/chat/completions
+        base_url_env="TH_ASSISTANT_DEEPSEEK_BASE_URL",
+        token_env="TH_ASSISTANT_DEEPSEEK_API_KEY",
+        default_base_url="https://api.deepseek.com",
+        runtime="augur_openai",
+        note="DeepSeek's own API (OpenAI-compatible) via AUGUR, pay per token. The model list is read from the endpoint. The endpoint reports no dollar cost for a run, so tokens are counted and the cost shown as unknown. Works for both Raven and Murder of Crows.",
+    ),
+    "deploy": Provider(
+        "deploy",
+        "Deploy.com API (AUGUR)",
+        third_party=True,
+        category="api",
+        # docs.deploy.com/models-and-pricing on 2026-12-14; the live list replaces them
+        suggested=("deepseek-ai/deepseek-v4.1-flash-1017", "zai-org/glm-5.3-flash"),
+        listing="models",  # GET {base}/models: the base already ends in its version (/api/v1)
+        base_url_env="TH_ASSISTANT_DEPLOY_BASE_URL",
+        token_env="TH_ASSISTANT_DEPLOY_API_KEY",
+        default_base_url="https://api.deploy.com/api/v1",
+        runtime="augur_openai",
+        note="Deploy.com's OpenAI-compatible API via AUGUR, pay per token, US servers. Hosts DeepSeek and GLM models; an id carries its creator's name (deepseek-ai/…). The model list is read from the endpoint. Works for both Raven and Murder of Crows.",
+    ),
     "custom_openai": Provider(
         "custom_openai",
         "Custom OpenAI-Compatible (AUGUR)",

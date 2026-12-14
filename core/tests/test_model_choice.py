@@ -546,3 +546,48 @@ def test_the_core_passes_the_list_and_the_override_through_and_records_what_was_
         ("crow_role_changed", "beta-2", True), ("crow_role_changed", "my-profile", False),
         ("assistant_model_changed", "my-profile", False)]
     assert KEY not in json.dumps(records)
+
+
+# -- DeepSeek's own API and Deploy.com ---------------------------------------------------------
+
+
+def test_deepseek_and_deploy_are_third_party_apis_asked_where_they_answer(tmp_path):
+    """Both speak the OpenAI-compatible API, on bases that differ by one path element: DeepSeek's
+    has no version and gets /v1 added by this harness, Deploy.com's already ends in /api/v1. The
+    list is read where each answers it and a run's own requests go beside it."""
+    from urllib.parse import urlsplit
+
+    from turboharness.augur.wire_openai import _completions_url
+
+    endpoint = Endpoint({"data": [{"id": "deepseek-flash"}, {"id": "deepseek-ai/deepseek-v4.1-flash-1017"}]})
+    brain = brain_at(tmp_path, endpoint)
+    for name, base, listed, chat in (
+        ("deepseek", "https://api.deepseek.com", "/v1/models", "/v1/chat/completions"),
+        ("deploy", "https://api.deploy.com/api/v1", "/api/v1/models", "/chat/completions"),
+    ):
+        spec = PROVIDERS[name]
+        assert spec.third_party and not spec.local and spec.category == "api", name
+        assert spec.runtime == "augur_openai" and spec.default_base_url == base, name
+        brain.update_config(provider=name, token=KEY)
+        assert asyncio.run(brain.list_models(name))["source"] == "live", name
+
+        host = urlsplit(base).hostname
+        # asked at the pinned address, for the provider's own name
+        (request,) = [r for r in endpoint.requests if r.headers["host"] == host]
+        assert request.method == "GET" and request.url.host == PUBLIC, name
+        assert request.url.path == listed and request.extensions.get("sni_hostname") == host, name
+        assert request.headers["authorization"] == f"Bearer {KEY}", name
+
+        built = brain.augur_spec_for(name, "deepseek-flash")
+        assert built.base_url == base and built.local is False and built.api_key == KEY, name
+        assert _completions_url(built.base_url) == base + chat, name
+
+        # a model the endpoint does not offer is refused, for the brain and for the crows
+        assert brain.model_check(name, "deepseek-flash")["state"] == "verified", name
+        assert brain.model_check(name, "astra-123123")["state"] == "not_offered", name
+        with pytest.raises(ModelError):
+            brain.set_model(name, "astra-123123")
+        murder = Murder(brain)
+        with pytest.raises(ModelError):
+            murder.set_role(name, "astra-123123")
+        assert murder.set_role(name, "deepseek-flash")["provider"] == name

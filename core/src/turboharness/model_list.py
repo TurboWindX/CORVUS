@@ -9,16 +9,22 @@ Where each path comes from (read on 2026-12-13):
 
   ollama      GET {base}/api/tags            docs.ollama.com/api/tags: {"models": [{"name", "model"}]}
   v1_models   GET {base}/v1/models           OpenAI's shape {"data": [{"id"}]}, served by LM Studio
-                                             (lmstudio.ai/docs/developer/openai-compat/models) and by
-                                             OpenRouter (openrouter.ai/api/v1/models, key optional).
+                                             (lmstudio.ai/docs/developer/openai-compat/models), by
+                                             OpenRouter (openrouter.ai/api/v1/models, key optional) and by
+                                             DeepSeek (base https://api.deepseek.com, api-docs.deepseek.com:
+                                             the same key on /v1/models as on /v1/chat/completions).
                                              For Z.ai's Anthropic-compatible endpoint and for a custom
                                              gateway this path is NOT documented: it is tried, and an
                                              endpoint without it has no list.
   models      GET {base}/models              the same shape on a base that already ends in a version:
-                                             api.openai.com/v1, and Google's
+                                             api.openai.com/v1, Google's
                                              generativelanguage.googleapis.com/v1beta/openai
-                                             (aistudio.google.com/docs/openai). Google does not document
-                                             whether ids carry a "models/" prefix: it is removed if there.
+                                             (aistudio.google.com/docs/openai) and Deploy.com's
+                                             api.deploy.com/api/v1 (docs.deploy.com/quickstart, which gives
+                                             that base to the OpenAI SDK; the list path itself is from a
+                                             probe on 2026-12-14, not from the documentation). Google does
+                                             not document whether ids carry a "models/" prefix: it is
+                                             removed if there.
   anthropic   GET {base}/v1/models?limit=1000  platform.claude.com/docs/en/api/models/list:
                                              {"data": [{"id", "display_name"}], "has_more", "last_id"},
                                              the next page with after_id.
