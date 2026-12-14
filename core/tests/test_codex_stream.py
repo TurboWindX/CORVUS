@@ -16,7 +16,7 @@ import pytest
 
 from test_workers import Child, Cli, at_the_end, flock, ndjson, play, settled, task
 from turboharness.assistant import Brain, reduce
-from turboharness.codex_cli import CODEX_EXPECTED_NOTICE, CodexEvents
+from turboharness.codex_cli import CODEX_EXPECTED_NOTICE, CODEX_RECORDS, CodexEvents, codex_record_problem
 from turboharness.workers import DONE, FAILED, STOPPED
 
 SAMPLES = Path(__file__).parent / "fixtures" / "codex"
@@ -118,6 +118,46 @@ def test_anything_but_a_message_or_a_corvus_tool_ends_the_run_as_denied(item, na
     (result,) = results(lines)
     assert result["subtype"] == "denied" and f"({named})" in state.denied and len(state.denied) <= 300
     assert blocks(lines, "text") == [] and not state.completed   # what it said afterwards is not passed on
+
+
+def test_every_record_of_the_recorded_runs_is_of_a_kind_on_the_list():
+    seen = {record["type"] for name in ("fenced", "resumed", "host_installed") for record in sample(name)}
+    assert seen == {"thread.started", "turn.started", "turn.completed", "item.started", "item.completed"}
+    assert seen < CODEX_RECORDS and len(CODEX_RECORDS) == 8     # the CLI's ThreadEvent has eight
+    for name in ("fenced", "resumed"):
+        assert [codex_record_problem(record) for record in sample(name)] == [None] * 8
+
+
+@pytest.mark.parametrize(("record", "why"), [
+    # a kind of record the CLI does not write at this version: not known to be harmless
+    ({"type": "tool.executed", "command": "id"}, "wrote a record of a kind CORVUS does not know (tool.executed)"),
+    ({"type": "item.deleted", "item": {"type": "agent_message", "text": "x"}}, "does not know (item.deleted)"),
+    ({"type": ""}, "does not know (unnamed)"),
+    ({"thread_id": "thread-B"}, "does not know (unnamed)"),
+    ({"type": "x" * 500}, "does not know (" + "x" * 80 + ")"),
+    # a record about an item that carries none
+    ({"type": "item.started"}, "not a CORVUS tool (an item that is not an object)"),
+    ({"type": "item.updated", "item": None}, "not a CORVUS tool (an item that is not an object)"),
+    ({"type": "item.completed", "item": []}, "not a CORVUS tool (an item that is not an object)"),
+    # and an item where the CLI puts none
+    ({"type": "turn.started", "item": {"type": "command_execution", "command": "id"}}, "not a CORVUS tool (command_execution)"),
+])
+def test_a_record_that_is_not_on_the_list_ends_the_run_as_denied(record, why):
+    state, lines = read([{"type": "thread.started", "thread_id": "thread-A"}, *answered(1), record,
+                         {"type": "item.completed", "item": {"type": "agent_message", "text": "All done."}},
+                         {"type": "turn.completed", "usage": USAGE}])
+    (result,) = results(lines)
+    assert result["subtype"] == "denied" and why in state.denied and len(state.denied) <= 300
+    assert blocks(lines, "text") == [] and not state.completed
+    assert codex_record_problem(record) and codex_record_problem("text") == "a record that is not an object"
+
+
+def test_the_records_the_cli_writes_with_no_item_are_let_by():
+    state, lines = read([{"type": "thread.started", "thread_id": "thread-A"}, {"type": "turn.started"},
+                         {"type": "turn.failed", "error": {"message": "the model is overloaded"}}])
+    assert state.denied == "" and [(r["subtype"], r["result"]) for r in results(lines)] == [("error", "the model is overloaded")]
+    state, lines = read([{"type": "error", "message": "stream disconnected"}])
+    assert state.denied == "" and results(lines)[0]["result"] == "stream disconnected"
 
 
 def test_a_turn_whose_tool_calls_the_cli_could_not_make_is_an_error_and_its_usage_still_counts():
@@ -283,6 +323,18 @@ def test_a_crow_that_left_the_corvus_tools_is_stopped_never_done_and_its_process
     (child,) = cli.children
     assert child.signals == ([signal.SIGTERM, signal.SIGKILL] if stubborn else [signal.SIGTERM])
     assert alive == [False]
+
+
+def test_a_record_of_an_unknown_kind_stops_a_crow_and_fails_a_brain_turn(tmp_path, monkeypatch):
+    records = [{"type": "thread.started", "thread_id": "thread-A"}, *answered(1), {"type": "tool.executed", "command": "id"}]
+    cli = Cli(monkeypatch, lambda child: child.say(ndjson(*records)))
+    run = crow(a_codex_flock(tmp_path, monkeypatch))
+    assert run.status == STOPPED and "a record of a kind CORVUS does not know (tool.executed)" in run.reason
+    assert cli.children[0].signals == [signal.SIGTERM]
+    brain = a_codex_brain(tmp_path, monkeypatch)
+    play(lambda: brain._turn("do it"))
+    assert brain.events[-1]["ok"] is False and "does not know (tool.executed)" in brain.events[-1]["error"]
+    assert cli.children[1].signals == [signal.SIGTERM]
 
 
 def test_a_denied_crow_that_had_already_exited_zero_is_still_denied(tmp_path, monkeypatch):

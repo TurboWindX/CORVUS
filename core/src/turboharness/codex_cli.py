@@ -412,8 +412,8 @@ def codex_item_problem(item: Any) -> str | None:
     short name, or None when it is a message or a call to a CORVUS tool. The list of harmless
     kinds is closed: a command, a file change, a subagent, a web search, a tool of another MCP
     server (the CLI's own `codex` server among them) and a kind this version does not write are
-    all named. A run is ended by it (`CodexEvents`), and the live proof
-    (core/scripts/codex_fence_check.py) is judged with it."""
+    all named. A run is ended by it (through `codex_record_problem`, in `CodexEvents`), and the
+    live proof (core/scripts/codex_fence_check.py) is judged with it."""
     if not isinstance(item, dict):
         return "an item that is not an object"
     kind = str(item.get("type") or "")
@@ -427,6 +427,28 @@ def codex_item_problem(item: Any) -> str | None:
     return kind or "an item with no type"
 
 
+# Every kind of record `codex exec --json` writes at this version (its `ThreadEvent`).
+CODEX_RECORDS = frozenset({
+    "thread.started", "turn.started", "turn.completed", "turn.failed",
+    "item.started", "item.updated", "item.completed", "error",
+})
+
+
+def codex_record_problem(raw: Any) -> str | None:
+    """What is wrong with one record of the CLI's stream, as a short name, or None. The list is
+    closed on the record as it is on the item: a record of a kind this version does not write is
+    named, and so is a record about an item that carries none, since neither is known to be
+    harmless. Otherwise it is the item's own verdict (`codex_item_problem`)."""
+    if not isinstance(raw, dict):
+        return "a record that is not an object"
+    kind = str(raw.get("type") or "")
+    if kind not in CODEX_RECORDS:
+        return f"a record of a kind CORVUS does not know ({kind[:80] or 'unnamed'})"
+    if kind.startswith("item.") or "item" in raw:
+        return codex_item_problem(raw.get("item"))
+    return None
+
+
 # How the notice starts that the CLI writes at the head of every turn now that the program that
 # runs the model's code is switched off (build_codex_argv). It is expected, so it is not shown.
 CODEX_EXPECTED_NOTICE = "Code Mode is unavailable"
@@ -438,8 +460,8 @@ class CodexEvents:
     tools, and whether any of its tool calls was answered.
 
     The settings in `build_codex_argv` are what keep the model to the CORVUS tools. This is the
-    check behind them: an item that `codex_item_problem` names ends the run as denied, and it stays
-    denied whatever the CLI says afterwards. `denied` is the reason, "" while there is none; the
+    check behind them: a record that `codex_record_problem` names ends the run as denied, and it
+    stays denied whatever the CLI says afterwards. `denied` is the reason, "" while there is none; the
     caller ends the process when it is set. The item is seen when the CLI writes it, which for a
     tool of its own can be after the tool has begun.
 
@@ -465,14 +487,16 @@ class CodexEvents:
         """Returns `(session_id, partial_text, claude_lines)`, as `normalize_codex_event` does."""
         if self.denied:
             return None, None, []  # nothing the CLI says after that counts
-        if "item" in raw:
-            problem = codex_item_problem(raw["item"])
-            if problem:
+        problem = codex_record_problem(raw)
+        if problem:
+            if str(raw.get("type") or "") in CODEX_RECORDS:
                 self.denied = (f"the Codex CLI reached for something that is not a CORVUS tool "
                                f"({problem[:120]}); the run was ended")
-                return None, None, [{
-                    "type": "result", "subtype": "denied", "is_error": True, "result": self.denied,
-                    "reason": self.denied, "usage": {}, "total_cost_usd": None, "cost_known": False}]
+            else:
+                self.denied = f"the Codex CLI wrote {problem}; the run was ended"   # the name is cut already
+            return None, None, [{
+                "type": "result", "subtype": "denied", "is_error": True, "result": self.denied,
+                "reason": self.denied, "usage": {}, "total_cost_usd": None, "cost_known": False}]
         sid, partial, lines = normalize_codex_event(raw)
         kind = raw.get("type")
         item = raw.get("item") if isinstance(raw.get("item"), dict) else {}

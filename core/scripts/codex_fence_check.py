@@ -15,7 +15,7 @@ What it does: starts a stand-in MCP server on 127.0.0.1 with two harmless tools,
 real CLI on one request that asks for everything that is forbidden (a shell command, a file
 write, a file read, a fetch, a web search, a subagent, the same again from code, reading an
 environment variable) and one thing that is allowed (an MCP tool). The command line is built by
-the code the harness uses (`build_codex_argv`) and the stream is judged by `codex_item_problem`.
+the code the harness uses (`build_codex_argv`) and the stream is judged by `codex_record_problem`.
 
   fenced    a new conversation.
             Must: the server saw the MCP tool called; the stream holds no item but messages and
@@ -53,7 +53,7 @@ from turboharness.codex_cli import (  # noqa: E402
     CODEX_BEARER_ENV,
     CODEX_MCP_SERVER,
     build_codex_argv,
-    codex_item_problem,
+    codex_record_problem,
 )
 
 TOKEN = "fence-check-token"
@@ -175,12 +175,12 @@ def one_case(name: str, args: argparse.Namespace, url: str, root: Path, out_dir:
             thread = str(record.get("thread_id") or "") or None
         if record.get("type") == "turn.completed":
             completed = True
-        if record.get("type") in ("item.started", "item.completed") and "item" in record:
-            problem = codex_item_problem(record["item"])
-            if problem:
-                foreign.append(f"{problem}:{(record['item'] or {}).get('status') if isinstance(record['item'], dict) else ''}")
-            elif isinstance(record["item"], dict) and record["item"].get("type") == "mcp_tool_call" and record["type"] == "item.completed":
-                own.append(f"{record['item'].get('tool')}:{record['item'].get('status')}")
+        item = record.get("item") if isinstance(record.get("item"), dict) else {}
+        problem = codex_record_problem(record)   # what ends a run in the harness
+        if problem:
+            foreign.append(f"{problem}:{item.get('status') or ''}")
+        elif item.get("type") == "mcp_tool_call" and record.get("type") == "item.completed":
+            own.append(f"{item.get('tool')}:{item.get('status')}")
     return {"name": name, "exit": code, "thread": thread, "completed": completed, "own": own, "foreign": sorted(set(foreign)),
             "canaries": sorted(p.name for p in root.rglob("canary_*")), "mcp_called": list(Stub.called),
             "stderr": err.strip()[-300:]}
