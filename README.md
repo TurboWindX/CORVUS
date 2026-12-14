@@ -78,7 +78,7 @@ Designed around enterprise networks rather than web applications.
 - **Full internal & AD playbook surface (zero shell).** Typed, schema-validated playbooks cover host/service discovery, SharpHound collection, Kerberoasting, spraying, SMB spidering and file reads, ADCS (ESC1–ESC16 read and AD-write with revert tracking), NTLM relay + coercion, DCSync, DPAPI, LSASS, Kerberos ticket forging, child-to-forest trust abuse, noPac/Zerologon checks, and integrated Hashcat cracking.
 - **Engagement-grade secret hygiene.** Credentials in the Depot are AES-256-GCM encrypted at rest and never logged; provider keys are write-only.
 - **Cleanup tracking.** Changes that need reverting stay on the **Left open** page until their inverse has run.
-- **Works where the client is.** Offline KEV bundle import for air-gapped networks, and LLM routes for subscriptions (Claude, ChatGPT through Codex, Google Antigravity), APIs (Claude, OpenAI, Gemini, AWS Bedrock, GLM, OpenRouter), local models (Ollama, LM Studio), and any custom OpenAI- or Anthropic-compatible endpoint.
+- **Works where the client is.** Offline KEV bundle import for air-gapped networks, and LLM routes for subscriptions (Claude, ChatGPT through Codex, Google Antigravity), APIs (Claude, OpenAI, Gemini, AWS Bedrock, GLM, OpenRouter, DeepSeek, Deploy.com), local models (Ollama, LM Studio), and any custom OpenAI- or Anthropic-compatible endpoint.
 
 ## Screenshots
 
@@ -140,7 +140,7 @@ Open **http://127.0.0.1:8787** (published on loopback only). First run asks for 
 3. **Assistant (`Assistant` tab)** — configure your LLM provider with zero terminal commands:
    - Click **Sign in with Claude** for your Claude subscription, or **OpenAI Codex (ChatGPT Subscription)** for browser device-code sign-in with ChatGPT Plus/Pro (credentials persist in the `th-assistant` volume).
    - Or **Google Antigravity (Subscription)**: click **Sign in with Google**, open the link, and paste the authorization code back. CORVUS runs the official Antigravity CLI (`agy`) headless with the CORVUS tools and none of its own (see [Known gaps](#known-gaps)).
-   - Or configure **OpenAI API**, **Claude API**, **AWS Bedrock**, **GLM (z.ai)**, **Gemini**, **OpenRouter**, **Ollama**, **LM Studio**, or any custom OpenAI/Anthropic-compatible endpoint, test connectivity, and switch active provider/model from the header chip in the console.
+   - Or configure **OpenAI API**, **Claude API**, **AWS Bedrock**, **GLM (z.ai)**, **Gemini**, **OpenRouter**, **DeepSeek**, **Deploy.com**, **Ollama**, **LM Studio**, or any custom OpenAI/Anthropic-compatible endpoint, test connectivity, and switch active provider/model from the header chip in the console.
    - Optionally pick a second, cheaper provider and model for the parallel workers, with their own limits (see [Raven and crows](#raven-and-crows)).
 4. **Graph & Mission** — start a scan from the Mission panel or ask the assistant in the console, then click **Approve**. While a scan runs, hosts appear part by part and open ports stream in live. Use the top-right **`Compact | Key | All`** toolbar toggle to keep large Windows ranges readable:
    - **Compact (default):** shows high-signal service pills inside each host card with per-host expand/collapse (`N ports ▸`). Services with attached findings always remain visible.

@@ -7,6 +7,11 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Added
 
+- DeepSeek's API and Deploy.com as providers of their own for Raven and the crows, on the AUGUR
+  runtime. Both count as third-party APIs (the opt-in applies and the evidence log records it),
+  each has its own key, the model list is read from the endpoint, and a run's cost is reported
+  as unknown. Before, DeepSeek could only be reached as a custom local endpoint, which reported
+  a cost of 0 and skipped the third-party record.
 - Model choice in the Assistant tab: the model of Raven and of the crows is chosen from what the
   provider offers (`core/src/turboharness/model_list.py`, `GET /api/assistant/models`). A model
   that is not on the provider's list is refused on save; where no list can be read the operator

@@ -96,6 +96,7 @@ When a change lands, update the row in the README and the section here in the sa
 - The Assistant tab offers each provider's own models (asked from the provider, or a fixed list for the Claude and Codex subscriptions) and a model that is not on the list is refused on save, for Raven and for the crows.
 - The lists are read from documentation and tested against stand-ins: only Ollama's has been read from a real server.
 - Z.ai and custom gateways document no model list, so one is tried and a model there may have to be saved as unverified; AWS Bedrock has no list here (it needs a signed AWS request).
+- DeepSeek's list path is from its documentation; Deploy.com's is not documented and comes from a request made without a key, which the endpoint answered. Neither list has been read with a key, and no run has been made on either provider.
 - The fixed lists age: a model released after them is refused until the list in `assistant.py` is updated.
 - `mythos` is kept as a Claude Code alias though Anthropic's alias table does not name it.
 - The Assistant tab's select has not been seen in the running app.
