@@ -180,7 +180,8 @@ def test_the_subscriptions_have_closed_lists_and_ask_nobody(tmp_path):
     claude = asyncio.run(brain.list_models("anthropic"))
     assert claude["source"] == "curated" and claude["checked_at"] is None and claude["error"] == ""
     ids = [m["id"] for m in claude["models"]]
-    assert {"opus", "sonnet", "haiku", "fable", "mythos", "claude-opus-5-5", "claude-haiku-5-5"} <= set(ids)
+    assert {"opus", "sonnet", "haiku", "fable", "claude-mythos-5-2", "claude-opus-5-5", "claude-haiku-5-5"} <= set(ids)
+    assert "mythos" not in ids  # the CLI refuses it as a name (seen at 2.1.332); the full id is the one it takes
     codex = asyncio.run(brain.list_models("codex"))
     assert codex["source"] == "curated" and [m["id"] for m in codex["models"]] == list(assistant.CODEX_MODELS)
     assert endpoint.requests == []
@@ -353,6 +354,32 @@ def test_ollama_tags_and_claude_aliases_count_as_offered(tmp_path):
     assert brain.model_check("anthropic_api", "opus")["state"] == "verified"        # the CLI's alias
     assert brain.model_check("anthropic_api", "claude-opus-9")["state"] == "not_offered"
     assert brain.model_check("openai", "opus")["state"] == "unverified"             # an alias is the CLI's, not everyone's
+    refused = brain.model_check("anthropic_api", "mythos")                          # offered once; the CLI does not take it
+    assert refused["state"] == "not_offered" and "use 'claude-mythos-5-2'" in refused["reason"]
+
+
+def test_a_role_saved_as_mythos_is_not_ready_and_is_told_the_name_the_cli_takes(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    saved = json.dumps({"provider": "anthropic", "model": "mythos", "effort": "high", "verified": True})
+    (state / "model.json").write_text(saved)
+    (state / "crow.json").write_text(json.dumps({"provider": "anthropic", "model": "mythos", "limits": {"calls": 5}}))
+
+    brain = brain_at(tmp_path)
+    murder = Murder(brain)
+    status, role = brain.available(), murder.role()
+    assert (brain.model, status["model_state"], status["model_verified"], status["ready"]) == ("mythos", "not_offered", False, False)
+    assert "'mythos' is not a model Claude (Subscription) offers" in status["reason"]
+    assert "use 'claude-mythos-5-2'" in status["reason"]
+    assert (role["model_state"], role["ready"]) == ("not_offered", False) and "use 'claude-mythos-5-2'" in role["why"]
+    assert (state / "model.json").read_text() == saved  # nothing the operator saved is rewritten for them
+    with pytest.raises(ModelError, match="use 'claude-mythos-5-2'"):  # and it cannot be saved anew
+        brain_at(tmp_path / "fresh").set_model("anthropic", "mythos")
+
+    brain.set_model("anthropic", "claude-mythos-5-2")
+    assert brain.available()["ready"] is True and brain.available()["model_state"] == "verified"
+    # a hint is for the Claude runtimes alone: elsewhere the name is just a name
+    assert "claude-mythos-5-2" not in brain.model_check("codex", "mythos")["reason"]
 
 
 def test_changing_the_effort_or_a_limit_does_not_ask_for_the_model_again(tmp_path):

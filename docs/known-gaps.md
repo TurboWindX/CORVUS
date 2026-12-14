@@ -98,7 +98,7 @@ When a change lands, update the row in the README and the section here in the sa
 - Z.ai and custom gateways document no model list, so one is tried and a model there may have to be saved as unverified; AWS Bedrock has no list here (it needs a signed AWS request).
 - DeepSeek's list path is from its documentation; Deploy.com's is not documented and comes from a request made without a key, which the endpoint answered. Neither list has been read with a key, and no run has been made on either provider.
 - The fixed lists age: a model released after them is refused until the list in `assistant.py` is updated.
-- `mythos` is kept as a Claude Code alias though Anthropic's alias table does not name it.
+- The fixed list for Claude Code was wrong once: it offered `mythos` as an alias, which the CLI refuses (seen at 2.1.332; `claude-mythos-5-2` answered). It is offered no longer, and a role saved with it is reported not ready and told the id to use. The other aliases (`opus`, `sonnet`, `haiku`, `fable`, `best`, `opusplan`) are from Anthropic's alias table; `fable` and `opus` were seen to answer in the stack, the rest were not tried.
 - The Assistant tab's select has not been seen in the running app.
 
 ## Web application surface

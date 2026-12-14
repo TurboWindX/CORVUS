@@ -5,6 +5,13 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ## [Unreleased]
 
+### Fixed
+
+- `mythos` is no longer offered as a model name for the Claude subscription or the Anthropic API:
+  Claude Code refuses it ("There's an issue with the selected model (mythos)", seen at 2.1.332),
+  and a role saved with it was shown as verified while every turn failed. `claude-mythos-5-2` is
+  offered in its place; a role saved as `mythos` loads, is reported not ready, and is told that id.
+
 ### Added
 
 - DeepSeek's API and Deploy.com as providers of their own for Raven and the crows, on the AUGUR

@@ -317,11 +317,15 @@ class ClaudeOAuthFlow:
 
 # What `claude --model` takes, for the curated lists below. The aliases are the ones in the alias
 # table of code.claude.com/docs/en/model-config (read 2026-12-13), without `default` (an empty
-# model already means it) and the `[1m]` forms (a model id here has no brackets). `mythos` is NOT
-# in that table: it is kept because roles saved by earlier versions use it, and is not verified.
+# model already means it) and the `[1m]` forms (a model id here has no brackets). `mythos` is not
+# in that table and the CLI refuses it ("There's an issue with the selected model (mythos)", seen
+# at 2.1.332 on 2026-12-14, where `claude-mythos-5-2` answered): it was offered here until then, so
+# a role saved with it is told the name to use (CLAUDE_FORMER_NAMES).
 # The full ids are the ones in Anthropic's model table (platform.claude.com/docs/en/about-claude/
 # models/overview, as cached 2026-11-03); the CLI takes a full model name as well as an alias.
-CLAUDE_CODE_ALIASES: tuple[str, ...] = ("opus", "sonnet", "haiku", "fable", "mythos", "best", "opusplan")
+CLAUDE_CODE_ALIASES: tuple[str, ...] = ("opus", "sonnet", "haiku", "fable", "best", "opusplan")
+# A name this harness once offered for Claude Code and the CLI does not take: the id to use instead.
+CLAUDE_FORMER_NAMES: dict[str, str] = {"mythos": "claude-mythos-5-2"}
 CLAUDE_MODEL_IDS: tuple[str, ...] = (
     "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1",
     "claude-fable-5", "claude-mythos-5",
@@ -382,7 +386,7 @@ PROVIDERS: dict[str, Provider] = {
         "Claude (Subscription)",
         third_party=False,
         category="subscription",
-        suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
+        suggested=("opus", "sonnet", "haiku", "fable", "claude-mythos-5-2"),
         listing="curated",
         curated=CLAUDE_CODE_ALIASES + CLAUDE_MODEL_IDS,
         needs_model=False,
@@ -443,7 +447,7 @@ PROVIDERS: dict[str, Provider] = {
         "Claude (Anthropic API)",
         third_party=False,
         category="api",
-        suggested=("opus", "sonnet", "haiku", "fable", "mythos"),
+        suggested=("opus", "sonnet", "haiku", "fable", "claude-mythos-5-2"),
         listing="anthropic",
         aliases=CLAUDE_CODE_ALIASES,
         token_env="TH_ASSISTANT_ANTHROPIC_API_KEY",
@@ -1400,6 +1404,8 @@ class Brain:
                 return answer("unverified", "unknown", f"{spec.label} needs an explicit model id")
             return answer("verified", "default")
         missing = f"{model!r} is not a model {spec.label} offers"
+        if model in CLAUDE_FORMER_NAMES and (CLAUDE_CODE_ALIASES[0] in spec.curated + spec.aliases):
+            missing += f": Claude Code takes no such name, use {CLAUDE_FORMER_NAMES[model]!r}"
         if spec.listing == "curated":
             return answer("verified", "curated") if model in spec.curated else answer("not_offered", "curated", missing)
         if spec.listing == "none":
