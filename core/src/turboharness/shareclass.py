@@ -351,7 +351,8 @@ class Rule:
     def context(self, text: str, before: int, after: int) -> str:
         """Every match of the rule in the text, each with `before` characters in front of it and
         `after` behind it, joined with CRLF. Empty when nothing matched."""
-        found = []
+        found: list[str] = []
+        total = 0
         for pattern in self.patterns:
             for match in pattern.finditer(text):
                 piece = match.group(0)
@@ -360,6 +361,9 @@ class Rule:
                 if after > 0:
                     piece += text[match.end():match.end() + after]
                 found.append(piece)
+                total += len(piece)
+                if len(found) >= 100 or total >= 65536:
+                    return "\r\n".join(found)
         return "\r\n".join(found)
 
 
@@ -699,7 +703,7 @@ def line(now: str, kind: str, rule: Rule, unc: str, size: int = 0, last_write: s
     """One result line, without its CRLF. A share and a directory carry no size and no time."""
     measured = (str(size), human(size), last_write) if kind == "File" else ("0", "", "")
     return "%s\t[%s]\t%s\t%s\tR\t%s\t%s\t%s\t%s\t%s" % (
-        now, kind, rule.triage, rule.name, *measured, unc, escape(context))
+        now, kind, rule.triage, rule.name, *measured, _plain(unc), escape(context))
 
 
 def _plain(text: str) -> str:
@@ -1305,6 +1309,7 @@ class Options:
         self.keep_dir, self.keep_limit, self.keep_count = keep_dir, max(keep_limit, 0), max(keep_count, 0)
         self.disk_reserve = max(disk_reserve, 0)
         self.kept: list[pathlib.Path] = []
+        self.keep_lock, self._keeping = threading.Lock(), 0
         # a dry run (--dry-run) opens no file: every rule that needs a file's bytes gives no line
         self.dry_run = dry_run
         # --filelist: a row for every share, folder and file the walk sees, at most FILELIST_MAX
@@ -1612,74 +1617,116 @@ def keep_file(session, host: str, share: str, rel: str, entry: Entry, opt: Optio
     rules_hit = ";".join(dict.fromkeys(sink.rules))
 
     def row(status: str, kept: str = "", digest: str = "", why: str = "") -> None:
-        sink.out.put(("file", "\t".join((status, unc, str(entry.size), str(opt.keep_limit), rules_hit, kept, digest, why))))
+        sink.out.put(("file", "\t".join((
+            status, _plain(unc), str(entry.size), str(opt.keep_limit),
+            _plain(rules_hit), _plain(kept), digest, _plain(why)))))
 
-    if len(opt.kept) >= opt.keep_count:
-        return row("LIMIT", why="over the count: at most %d files are kept in one run" % opt.keep_count)
-    if opt.keep_limit and entry.size > opt.keep_limit:
-        return row("TOO BIG", why="over the size limit: %s, the limit is %s" % (human(entry.size), human(opt.keep_limit)))
-    target = opt.keep_dir / host / leaf(share)
-    for part in rel.split("\\"):
-        target = target / part
+    def _safe_parts(parts: list[str]) -> list[str] | None:
+        cleaned: list[str] = []
+        for part in parts:
+            if not part or part in (".", "..") or "/" in part or "\\" in part or "\x00" in part:
+                return None
+            if len(part) >= 2 and part[1] == ":" and part[0].isalpha():
+                return None
+            cleaned.append(part)
+        return cleaned
+
+    share_leaf = leaf(share)
+    rel_parts = [part for part in rel.split("\\") if part]
+    safe_head = _safe_parts([host, share_leaf])
+    safe_rel = _safe_parts(rel_parts)
+    if safe_head is None or safe_rel is None or not safe_rel:
+        return row("NOT WRITTEN", why="refused unsafe remote path")
+    keep_root = opt.keep_dir.resolve()
+    target = keep_root.joinpath(*safe_head, *safe_rel)
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        free = shutil.disk_usage(str(target.parent)).free
+        resolved = target.resolve()
+        if not resolved.is_relative_to(keep_root) or resolved == keep_root:
+            return row("NOT WRITTEN", why="refused remote path outside keep directory")
     except OSError as exc:
         return row("NOT WRITTEN", why=reason(exc))
-    if free - opt.disk_reserve < entry.size:
-        return row("NO ROOM", why="the disk has %s free and keeps %s in reserve, and the file is %s" % (
-            human(free), human(opt.disk_reserve), human(entry.size)))
-    given = {"size": 0, "digest": hashlib.sha256()}
-    partial: pathlib.Path | None = None
-    try:
-        handle = tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, prefix="th-", suffix=".part", delete=False)
-        partial = pathlib.Path(handle.name)
-    except OSError as exc:
-        return row("NOT WRITTEN", why=reason(exc))
 
-    def write(data: bytes) -> None:
+    with opt.keep_lock:
+        if len(opt.kept) + opt._keeping >= opt.keep_count:
+            return row("LIMIT", why="over the count: at most %d files are kept in one run" % opt.keep_count)
+        if opt.keep_limit and entry.size > opt.keep_limit:
+            return row("TOO BIG", why="over the size limit: %s, the limit is %s" % (human(entry.size), human(opt.keep_limit)))
+        opt._keeping += 1
+
+    try:
         try:
-            handle.write(data)
-        except OSError as exc:              # the disk's own refusal, told apart from a broken read
-            raise _NotWritten(exc) from exc
-        given["digest"].update(data)
-        given["size"] += len(data)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(str(target.parent)).free
+        except OSError as exc:
+            return row("NOT WRITTEN", why=reason(exc))
+        budget = free - opt.disk_reserve
+        if budget < entry.size:
+            return row("NO ROOM", why="the disk has %s free and keeps %s in reserve, and the file is %s" % (
+                human(free), human(opt.disk_reserve), human(entry.size)))
+        given = {"size": 0, "digest": hashlib.sha256()}
+        partial: pathlib.Path | None = None
+        try:
+            handle = tempfile.NamedTemporaryFile(mode="wb", dir=target.parent, prefix="th-", suffix=".part", delete=False)
+            partial = pathlib.Path(handle.name)
+        except OSError as exc:
+            return row("NOT WRITTEN", why=reason(exc))
 
-    def abandon() -> None:
-        """Close what was open and remove the partial: nothing left beside the file's place (on
-        Windows an open file cannot be removed, so closing comes first)."""
-        with contextlib.suppress(OSError):
-            handle.close()
-        _drop(partial)
+        def write(data: bytes) -> None:
+            next_size = given["size"] + len(data)
+            if opt.keep_limit and next_size > opt.keep_limit:
+                err = OSError(errno.EFBIG, "stream exceeded size limit")
+                raise _NotWritten(err) from err
+            if next_size > budget:
+                err = OSError(errno.ENOSPC, "stream exceeded free disk reserve")
+                raise _NotWritten(err) from err
+            try:
+                handle.write(data)
+            except OSError as exc:              # the disk's own refusal, told apart from a broken read
+                raise _NotWritten(exc) from exc
+            given["digest"].update(data)
+            given["size"] = next_size
 
-    try:                                     # the read: the host's to break
-        if gate is None:                     # one file at a time per gate, as every read is
-            session.stream(share, rel, write)
-        else:
-            with gate:
+        def abandon() -> None:
+            """Close what was open and remove the partial: nothing left beside the file's place (on
+            Windows an open file cannot be removed, so closing comes first)."""
+            with contextlib.suppress(OSError):
+                handle.close()
+            _drop(partial)
+
+        try:                                     # the read: the host's to break
+            if gate is None:                     # one file at a time per gate, as every read is
                 session.stream(share, rel, write)
-    except _NotWritten as exc:               # the disk refused a chunk
-        abandon()
-        refused = exc.__cause__
-        said = "the disk filled" if isinstance(refused, OSError) and refused.errno == errno.ENOSPC else reason(refused)
-        return row("NOT WRITTEN", why=said + (" after %s" % human(given["size"]) if given["size"] else ""))
-    except BaseException as exc:             # noqa: BLE001 -- the read broke; said of, the partial removed
-        abandon()
-        return row("UNREADABLE", why=reason(exc) + (" after %s" % human(given["size"]) if given["size"] else ""))
-    try:                                     # the end of the writing: the disk's again
-        with handle:
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(partial, target)
-    except OSError as exc:
-        abandon()
-        _drop(target)
-        return row("NOT WRITTEN", why=reason(exc))
-    opt.kept.append(target)
-    stats.kept += 1
-    # where it was put, as one string with forward slashes whatever the run's own system writes
-    row("KEPT", kept="/".join([host, leaf(share)] + [part for part in rel.split("\\") if part]),
-        digest=given["digest"].hexdigest())
+            else:
+                with gate:
+                    session.stream(share, rel, write)
+        except _NotWritten as exc:               # the disk refused a chunk
+            abandon()
+            refused = exc.__cause__
+            if isinstance(refused, OSError) and refused.errno == errno.EFBIG:
+                return row("TOO BIG", why="over the size limit: %s, the limit is %s" % (
+                    human(given["size"]), human(opt.keep_limit)))
+            said = "the disk filled" if isinstance(refused, OSError) and refused.errno == errno.ENOSPC else reason(refused)
+            return row("NOT WRITTEN", why=said + (" after %s" % human(given["size"]) if given["size"] else ""))
+        except Exception as exc:                 # noqa: BLE001 -- the read broke; said of, the partial removed
+            abandon()
+            return row("UNREADABLE", why=reason(exc) + (" after %s" % human(given["size"]) if given["size"] else ""))
+        try:                                     # the end of the writing: the disk's again
+            with handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(partial, target)
+        except OSError as exc:
+            abandon()
+            _drop(target)
+            return row("NOT WRITTEN", why=reason(exc))
+        with opt.keep_lock:
+            opt.kept.append(target)
+        stats.kept += 1
+        # where it was put, as one string with forward slashes whatever the run's own system writes
+        row("KEPT", kept="/".join(safe_head + safe_rel), digest=given["digest"].hexdigest())
+    finally:
+        with opt.keep_lock:
+            opt._keeping -= 1
 
 
 def _scan_file(session, host: str, share: str, rel: str, entry: Entry, rules: RuleSet, opt: Options,
@@ -1877,7 +1924,7 @@ def host_names(text: str) -> dict[str, str]:
     return names
 
 
-def kerberos_needs(login: dict, hosts: list[str], dc: str | None, names: dict[str, str]) -> str | None:
+def kerberos_needs(login: dict, hosts: list[str], dc: str | None, names: dict[str, str], *, has_dfs: bool = False) -> str | None:
     """What the run still needs before anything is asked of any host, or None. A Kerberos login
     asks the KDC by address (this runner resolves no name) and names each host by the DNS name
     its service ticket is issued for (cifs/<name>): an address is no name to a KDC."""
@@ -1886,7 +1933,7 @@ def kerberos_needs(login: dict, hosts: list[str], dc: str | None, names: dict[st
             return "--dc and --hostnames go with a Kerberos login only: an NFS URL has no login"
         return None
     if not login.get("kerberos"):
-        if dc is not None or names:
+        if dc is not None or (names and not has_dfs):
             return "--dc and --hostnames go with a Kerberos login only"
         return None
     if dc is None:
@@ -2032,14 +2079,6 @@ def main(argv: list[str] | None = None) -> int:
     hosts = list(dict.fromkeys(args.targets or [login["host"]]))
     login["dc"] = args.dc.strip() or None
     try:
-        names = host_names(args.hostnames)
-        need = kerberos_needs(login, hosts, login["dc"], names)
-    except ValueError as exc:
-        need = str(exc)
-    if need:
-        print("shareclass: %s" % need, file=sys.stderr)
-        return 2
-    try:
         dfs_paths = [path.strip() for path in args.dfs.split(",") if path.strip()]
         if len(dfs_paths) > DFS_MAX_PATHS:
             raise ValueError("--dfs takes at most %d namespace paths" % DFS_MAX_PATHS)
@@ -2047,6 +2086,14 @@ def main(argv: list[str] | None = None) -> int:
             dfs_path(path)  # validated here, before anything is asked of any host
     except ValueError as exc:
         print("shareclass: %s" % exc, file=sys.stderr)
+        return 2
+    try:
+        names = host_names(args.hostnames)
+        need = kerberos_needs(login, hosts, login["dc"], names, has_dfs=bool(dfs_paths))
+    except ValueError as exc:
+        need = str(exc)
+    if need:
+        print("shareclass: %s" % need, file=sys.stderr)
         return 2
     if dfs_paths and login.get("nfs"):
         # a referral is asked over SMB and names SMB shares; an NFS run has neither

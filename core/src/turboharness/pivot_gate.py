@@ -457,7 +457,8 @@ class LigoloProcess:
             if self.fd is None or self._stop_event.is_set() or self.state != "waiting_agent" or self._attached:
                 return
             try:
-                os.write(self.fd, f"connect_agent --ip {target} --accept-fingerprint {self.dial.fingerprint}\n".encode("ascii"))
+                with self._command_lock:
+                    os.write(self.fd, f"connect_agent --ip {target} --accept-fingerprint {self.dial.fingerprint}\n".encode("ascii"))
             except OSError:
                 return
             deadline = time.monotonic() + CALL_WAIT_S
@@ -486,11 +487,12 @@ class LigoloProcess:
             if self.fd is None or self._stop_event.is_set() or self.state in ("active", "lost"):
                 return
             try:
-                os.write(self.fd, b"session\n")
-                time.sleep(0.8)
-                os.write(self.fd, b"\n")  # the first agent in the list is the only one admitted
-                time.sleep(0.8)
-                os.write(self.fd, f"tunnel_start --tun {self.tun_name}\n".encode("ascii"))
+                with self._command_lock:
+                    os.write(self.fd, b"session\n")
+                    time.sleep(0.8)
+                    os.write(self.fd, b"\n")  # the first agent in the list is the only one admitted
+                    time.sleep(0.8)
+                    os.write(self.fd, f"tunnel_start --tun {self.tun_name}\n".encode("ascii"))
             except OSError:
                 return
             deadline = time.monotonic() + 3.0
@@ -850,6 +852,8 @@ class PivotManager:
         carry the tunnel run in the pivot-ssh container, started by the core; until it reports the
         login, the pivot is "waiting_agent", and a job into it is refused."""
         with self._lock:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(pivot_id or "")):
+                raise PivotGateError(f"invalid pivot_id: {pivot_id!r}")
             if transport not in TRANSPORTS:
                 raise PivotGateError(f"transport: one of {', '.join(TRANSPORTS)}")
             live_count = sum(1 for p in self._pivots.values() if p.state in ("waiting_agent", "active"))
@@ -947,8 +951,13 @@ class PivotManager:
             )
             self._pivots[pivot_id] = live
             if transport == "ssh":
-                if on_before_start is not None:
-                    on_before_start()  # the rules of the new pivot are installed before anything uses it
+                try:
+                    if on_before_start is not None:
+                        on_before_start()  # the rules of the new pivot are installed before anything uses it
+                except Exception:
+                    self._pivots.pop(pivot_id, None)
+                    self._teardown_tun(interface, allowed)
+                    raise
                 return self._view(live, interfaces)
             try:
                 if on_before_start is not None:
@@ -999,6 +1008,8 @@ class PivotManager:
                 live.state = "active"
             elif state == "lost" and live.state != "stopped":
                 live.problem = "the ssh tunnel ended"
+                for rider in [other.id for other in self._pivots.values() if other.parent == pivot_id]:
+                    self.stop_pivot(rider)
                 self._teardown_tun(live.interface, live.cidrs)
                 del self._pivots[pivot_id]
                 return {"id": pivot_id, "state": "lost"}
@@ -1049,8 +1060,9 @@ class PivotManager:
                     f"control network ({control_net or 'not configured'}), never to a target")
             if live.process is None:
                 raise PivotGateError(f"pivot {pivot_id} has no proxy process to take the command")
-            listener_id = live.process.listener_add(addr, port, str(to), proto)
-            item = {"id": listener_id, "listen_addr": addr, "listen_port": port, "to": str(to),
+            canonical_to = f"[{to_ip}]:{to_port_n}" if to_ip.version == 6 else f"{to_ip}:{to_port_n}"
+            listener_id = live.process.listener_add(addr, port, canonical_to, proto)
+            item = {"id": listener_id, "listen_addr": addr, "listen_port": port, "to": canonical_to,
                     "proto": proto, "added_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             live.listeners.append(item)
             return dict(item)
@@ -1131,6 +1143,7 @@ class PivotManager:
                             self.stop_pivot(rider)  # reached only through this one: nowhere to go
                         self._teardown_tun(live.interface, live.cidrs)
                         live.process.stop()
+                        self._note_stubborn(live.process)
                         del self._pivots[pid]
                         changed = True
                         continue

@@ -45,7 +45,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 import httpx
 from pydantic import BaseModel, Field
 
@@ -755,6 +755,7 @@ class Brain:
         self._models_clock: Callable[[], float] = time.monotonic
         self._models_transport: httpx.AsyncBaseTransport | None = None  # a stand-in endpoint, in tests
         self._models_resolver = None
+        self._brain_mcp_token: str = ""
         self._init_threads()
         if self._legacy_token_totals:
             # Old usage files summed Codex reports but kept no per-thread baseline.
@@ -1060,7 +1061,19 @@ class Brain:
 
     def _save_creds(self) -> None:
         with contextlib.suppress(OSError):
-            self._creds_file.write_text(json.dumps(self._creds), encoding="utf-8")
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._creds_file.with_name(f"{self._creds_file.name}.{uuid.uuid4().hex[:8]}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(self._creds))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self._creds_file)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
             with contextlib.suppress(OSError):
                 os.chmod(self._creds_file, 0o600)
 
@@ -1557,41 +1570,37 @@ class Brain:
             }
         base = self._resolved_base_url(spec)[0] or spec.default_base_url
         token, _ = self._resolved_token(spec)
-        probe_url = f"{base.rstrip('/')}/api/tags" if spec.name == "ollama" else f"{base.rstrip('/')}/v1/models"
-        headers: dict[str, str] = {}
-        if token:
-            if spec.use_api_key:
-                headers["x-api-key"] = token
-                headers["anthropic-version"] = "2023-06-01"
-            else:
-                headers["Authorization"] = f"Bearer {token}"
+        listing = spec.listing if spec.listing not in ("none", "curated", "agy_cli") else "v1_models"
+        guard = NetGuardConfig(
+            denied_cidrs=self._augur_denied_cidrs(),
+            allow_local=spec.local or spec.runtime != "augur_openai",
+        )
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                resp = await client.get(probe_url, headers=headers)
-        except httpx.HTTPError as exc:
-            return {"ok": False, "provider": name, "detail": f"Could not reach {base}: {exc.__class__.__name__}"}
-        if resp.status_code in (401, 403):
-            return {
-                "ok": False,
-                "provider": name,
-                "detail": f"Endpoint {base} reachable, but credentials were rejected (HTTP {resp.status_code}).",
-            }
-        if resp.status_code < 500:
-            extra = ""
-            with contextlib.suppress(ValueError):
-                body = resp.json()
-                if isinstance(body, dict):
-                    items = body.get("models") or body.get("data")
-                    if isinstance(items, list):
-                        extra = f" ({len(items)} model{'s' if len(items) == 1 else ''} listed)"
-            if resp.status_code in (404, 405):
+            items = await model_list.fetch(
+                listing,
+                base,
+                token,
+                guard,
+                transport=self._models_transport,
+                resolver=self._models_resolver,
+            )
+            extra = f" ({len(items)} model{'s' if len(items) == 1 else ''} listed)"
+            return {"ok": True, "provider": name, "detail": f"Connected to {base}{extra}."}
+        except model_list.ModelListError as exc:
+            msg = str(exc)
+            if "HTTP 401" in msg or "HTTP 403" in msg:
+                return {
+                    "ok": False,
+                    "provider": name,
+                    "detail": f"Endpoint {base} reachable, but credentials were rejected ({msg}).",
+                }
+            if "HTTP 404" in msg or "HTTP 405" in msg:
                 return {
                     "ok": True,
                     "provider": name,
-                    "detail": f"Endpoint {base} reachable (HTTP {resp.status_code} on model-list probe — normal for some gateways).",
+                    "detail": f"Endpoint {base} reachable ({msg} — normal for some gateways).",
                 }
-            return {"ok": True, "provider": name, "detail": f"Connected to {base}{extra}."}
-        return {"ok": False, "provider": name, "detail": f"Endpoint {base} returned HTTP {resp.status_code}."}
+            return {"ok": False, "provider": name, "detail": f"Could not reach {base}: {msg}"}
 
     def emit(self, event: dict) -> None:
         self.seq += 1
@@ -1812,18 +1821,36 @@ class Brain:
         if shutil.which(self.agy) is not None or Path(self.agy).is_file():
             self.agy_version = await read_agy_version(self.agy, self.agy_env())
 
+    def _brain_bearer(self) -> str:
+        return (self._brain_mcp_token or "").strip() or os.environ.get("TH_MCP_TOKEN", "").strip()
+
     def _env(self, provider_name: str | None = None) -> dict[str, str]:
-        # Strip anything that would point the child at a backend, so each turn is
-        # shaped only by the chosen provider; a stray ambient key never leaks into it.
-        drop = (
+        # Strip ambient provider keys and the Brain's MCP token so each child turn sees only
+        # the chosen provider's credential (never cross-provider secrets or TH_MCP_TOKEN).
+        drop = {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "ANTHROPIC_BASE_URL",
             "ANTHROPIC_MODEL",
             "CLAUDE_CODE_USE_BEDROCK",
             "AWS_BEARER_TOKEN_BEDROCK",
-        )
-        env = {k: v for k, v in os.environ.items() if k not in drop}
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "AGY_ADC_AUTH",
+            "TH_MCP_TOKEN",
+            CODEX_BEARER_ENV,
+        }
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in drop and not k.startswith("TH_ASSISTANT_")
+        }
         env.setdefault("DISABLE_AUTOUPDATER", "1")
         provider = PROVIDERS.get(provider_name or self.provider, PROVIDERS["anthropic"])
         if provider.name == "anthropic":
@@ -1875,7 +1902,7 @@ class Brain:
         mints one per crow, bound to its slice), so that core can tell its calls from the brain's.
         Each config is a file of its own: two runs never share one."""
         base_cfg = self.workspace / ".mcp.json"
-        token = (bearer or "").strip() or os.environ.get("TH_MCP_TOKEN", "").strip()
+        token = (bearer or "").strip() or self._brain_bearer()
         if not token:
             return base_cfg
         try:
@@ -1888,11 +1915,20 @@ class Brain:
             headers["Authorization"] = f"Bearer {token}"
             server["headers"] = headers
         runtime_cfg = self.state_dir / name
-        tmp = runtime_cfg.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        tmp = runtime_cfg.with_name(f"{runtime_cfg.name}.{uuid.uuid4().hex[:8]}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(cfg, indent=1))
+                fh.flush()
+            os.replace(tmp, runtime_cfg)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            raise
         with contextlib.suppress(OSError):
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, runtime_cfg)
+            os.chmod(runtime_cfg, 0o600)
         return runtime_cfg
 
     def _mcp_config_path(self) -> Path:
@@ -2011,7 +2047,7 @@ class Brain:
             return
 
         core_base = self._core_base_url()
-        bearer = os.environ.get("TH_MCP_TOKEN", "").strip()
+        bearer = self._brain_bearer()
         wire = OpenAIWire(
             netguard_config=NetGuardConfig(
                 denied_cidrs=self._augur_denied_cidrs(),
@@ -2111,12 +2147,31 @@ class Brain:
                 self.start(nxt, "operator")
 
     def codex_env(self, *, bearer_token: str | None = None) -> dict[str, str]:
-        """Clean subprocess environment for OpenAI Codex CLI (drops conflicting API keys)."""
-        drop = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")
-        env = {k: v for k, v in os.environ.items() if k not in drop}
+        """Clean subprocess environment for OpenAI Codex CLI (drops conflicting API keys and TH_MCP_TOKEN)."""
+        drop = {
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "AGY_ADC_AUTH",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "TH_MCP_TOKEN",
+        }
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in drop and not k.startswith("TH_ASSISTANT_")
+        }
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
-        tok = bearer_token if bearer_token is not None else os.environ.get("TH_MCP_TOKEN", "").strip()
+        tok = bearer_token if bearer_token is not None else self._brain_bearer()
         if tok:
             env[CODEX_BEARER_ENV] = tok
         else:
@@ -2132,7 +2187,7 @@ class Brain:
         bearer_token: str | None = None,
         effort: str | None = None,
     ) -> list[str]:
-        tok = bearer_token if bearer_token is not None else os.environ.get("TH_MCP_TOKEN", "").strip()
+        tok = bearer_token if bearer_token is not None else self._brain_bearer()
         eff = self.effort if effort is None else effort
         return build_codex_argv(
             binary=self.codex,
@@ -2182,7 +2237,7 @@ class Brain:
         if problem:
             raise ModelError(problem)
         if bearer is None:
-            bearer = os.environ.get("TH_MCP_TOKEN", "").strip()
+            bearer = self._brain_bearer()
         if system_prompt is None:
             with contextlib.suppress(OSError):
                 system_prompt = (self.workspace / "CLAUDE.md").read_text(encoding="utf-8")
@@ -2385,7 +2440,7 @@ class Brain:
         root: Path | None = None
         if agy:
             try:
-                argv, root = await self.agy_command(session_id=None, name="side")
+                argv, root = await self.agy_command(session_id=None, name=f"side-{uuid.uuid4().hex[:10]}")
             except Exception as exc:
                 return {"ok": False, "text": "", "tools": [], "error": f"could not prepare the Antigravity CLI: {exc}"}
         elif codex:
@@ -2561,8 +2616,11 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
                                                               if c.status == workers.QUEUED)}}
 
     @app.post("/turn")
-    async def turn(body: TurnBody) -> dict:
-        if brain.problem:
+    async def turn(body: TurnBody, x_th_mcp_token: str = Header(default="", alias="X-TH-MCP-Token")) -> dict:
+        if x_th_mcp_token.strip():
+            brain._brain_mcp_token = x_th_mcp_token.strip()
+        spec = PROVIDERS.get(brain.provider, PROVIDERS["anthropic"])
+        if brain.problem and spec.runtime == "claude_cli":
             raise HTTPException(503, brain.problem)
         if not brain.signed_in():
             raise HTTPException(
@@ -2749,8 +2807,11 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
             raise HTTPException(409, str(exc)) from exc
 
     @app.post("/side")
-    async def side_question(body: SideQuestionBody) -> dict:
-        if brain.problem:
+    async def side_question(body: SideQuestionBody, x_th_mcp_token: str = Header(default="", alias="X-TH-MCP-Token")) -> dict:
+        if x_th_mcp_token.strip():
+            brain._brain_mcp_token = x_th_mcp_token.strip()
+        spec = PROVIDERS.get(brain.provider, PROVIDERS["anthropic"])
+        if brain.problem and spec.runtime == "claude_cli":
             raise HTTPException(503, brain.problem)
         if not brain.signed_in():
             raise HTTPException(409, "Assistant provider is not signed in or configured yet.")

@@ -4970,3 +4970,26 @@ table.scope td {
   margin-top: 2px;
   flex: none;
 }
+
+/* The token of an MCP client of the operator's own (McpClientCard) */
+.mcp-client-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mcp-client-card .config-actions {
+  margin-top: 0;
+  align-items: center;
+}
+
+.mcp-client-card pre {
+  margin: 8px 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px;
+}

@@ -362,18 +362,19 @@ RUN mkdir -p /tmp/ligolo-extract \
 # first, and through it every port of every host read "open" (pivot_tun.py says why).
 RUN ssh -V
 
+# Assistant egress gate: slim firewall-only stage (nftables + iproute2, no offensive tools).
+FROM base AS assistant-gate
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends nftables iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["python", "-m", "turboharness", "assistant-gate"]
+
 # Runner: the only image that carries tools and sits on a target network. The egress gate is built
 # from this same target (compose.yaml).
 FROM tools AS runner
-# The same pinned uv and the same lock as the core image: the runner's harness deps are
-# reproducible too. uv is copied from base (it is not installed into the tools stage's python).
-COPY --from=base /usr/local/bin/uv /usr/local/bin/uv
-ENV PATH="/app/.venv/bin:$PATH" \
-    UV_PYTHON_DOWNLOADS=never
-COPY core/pyproject.toml core/uv.lock ./
-RUN uv sync --frozen --no-dev --no-cache --no-install-project
-COPY core/src ./src
-RUN uv sync --frozen --no-dev --no-cache
+# Reuse the locked /app venv built in `base` instead of re-running uv sync or shipping uv.
+COPY --from=base /app /app
+ENV PATH="/app/.venv/bin:$PATH"
 # CORVUS's own share classifier (core/src/turboharness/shareclass.py) is what the snaffle plan runs
 # (tools/snaffle.py names /opt/impacket/bin/python and this copy of the package's source): the
 # standard library and impacket, reading Snaffler's default rule set from the package

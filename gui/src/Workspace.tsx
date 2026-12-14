@@ -36,7 +36,7 @@ export function Workspace({
   visible: boolean;
 }) {
   const sending = plans.some((plan) => plan.status === "running" || plan.status === "approved");
-  const graph = usePoll<GraphData>("/graph", sending ? 1000 : 3000); // watch closely while something runs
+  const graph = usePoll<GraphData>("/graph", sending ? 1000 : 3000, visible); // pause while Workspace is hidden
   const [selected, setSelected] = useState<string | null>(null);
   const [kick, setKick] = useState(0);
   const [size, setSize] = useState<ConsoleSize>("normal");
@@ -92,6 +92,7 @@ export function Workspace({
           openView={openView}
           size={size}
           setSize={setSize}
+          visible={visible}
         />
       </div>
       <div className="side">

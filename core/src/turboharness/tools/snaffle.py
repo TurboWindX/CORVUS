@@ -731,8 +731,8 @@ class SnaffleRequest(TicketLogin, BaseModel):
         return f"{scheme}://{account}:{secret}@{self.hosts[0]}"
 
     def named(self) -> str:
-        """The classifier's --hostnames: address=DNS name for every host, in the hosts' order."""
-        return ",".join(f"{host}={self.hostnames[host]}" for host in self.hosts)
+        """The classifier's --hostnames: address=DNS name for every named host, in the hosts' order."""
+        return ",".join(f"{host}={self.hostnames[host]}" for host in self.hosts if self.hostnames and host in self.hostnames)
 
     def login_secrets(self) -> set[str]:
         """The secret values the job itself logs in with, lower-cased."""
@@ -774,8 +774,10 @@ def build_argv(req: SnaffleRequest, *, out_dir: str, base: str, mask: bool = Fal
         *(["--dry-run"] if req.dry_run else []),
         *(["--filelist"] if req.file_list else []),
         *(["--rules" if req.rule_mode == "replace" else "--add-rules", rules_dir] if req.rule_files else []),
-        # a Kerberos login: the KDC by address, and each host by the name its ticket is for
-        *(["--dc", req.domain_controller, "--hostnames", req.named()] if req.kerberos() else []),
+        # a Kerberos login: the KDC by address, and each host by the name its ticket is for;
+        # an NTLM + DFS run also passes --hostnames so referral targets map back to plan hosts
+        *(["--dc", req.domain_controller] if req.kerberos() else []),
+        *(["--hostnames", req.named()] if req.hostnames else []),
         *(["-m", hold, "--keep-count", str(req.keep_max_files)] if req.keep_files else []),
         *(["--users", users_file, "--user-min-len", str(USER_MIN_LEN)] if req.user_names else []),
         "-b", base, "-o", out_dir,
@@ -864,11 +866,10 @@ def read_results(out_dir: Path) -> tuple[list[str], list[str]]:
     for path in sorted(out_dir.iterdir()):
         if not path.is_file() or not path.name.endswith(".tsv") or "_files_" in path.name or "_filelist_" in path.name:
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if "_error_" in path.name:
-            errors += text.splitlines()
-        else:
-            lines += text.splitlines()
+        target = errors if "_error_" in path.name else lines
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                target.append(raw.rstrip("\r\n"))
     return lines, errors
 
 
@@ -1059,23 +1060,24 @@ def read_listing(out_dir: Path, hosts: set[str], max_rows: int = LISTING_ROWS) -
     if not out_dir.is_dir():
         return {"listing": listing, "shares": shares, "rows": 0, "cut": False}
     for path in sorted(out_dir.glob("Snaffler_filelist_*.tsv")):
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            row = parse_listing_row(raw)
-            if row is None:
-                continue
-            if row["kind"] == "cut":
-                cut = True
-                continue
-            if row["host"].lower() not in hosts:
-                continue
-            rows += 1
-            key = row["host"] + (chr(92) if _UNC.match(row["unc"]) else ":") + row["share"]
-            share = shares.setdefault(key, {"host": row["host"], "share": row["share"], "files": 0, "folders": 0, "bytes": 0})
-            if row["kind"] == "file":
-                share["files"] += 1
-                share["bytes"] += int(row["size"])
-            elif row["kind"] == "dir":
-                share["folders"] += 1
-            if len(listing) < max_rows:
-                listing.append({name: row[name] for name in ("kind", "host", "share", "path", "unc", "size", "last_write")})
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                row = parse_listing_row(raw.rstrip("\r\n"))
+                if row is None:
+                    continue
+                if row["kind"] == "cut":
+                    cut = True
+                    continue
+                if row["host"].lower() not in hosts:
+                    continue
+                rows += 1
+                key = row["host"] + (chr(92) if _UNC.match(row["unc"]) else ":") + row["share"]
+                share = shares.setdefault(key, {"host": row["host"], "share": row["share"], "files": 0, "folders": 0, "bytes": 0})
+                if row["kind"] == "file":
+                    share["files"] += 1
+                    share["bytes"] += int(row["size"])
+                elif row["kind"] == "dir":
+                    share["folders"] += 1
+                if len(listing) < max_rows:
+                    listing.append({name: row[name] for name in ("kind", "host", "share", "path", "unc", "size", "last_write")})
     return {"listing": listing, "shares": shares, "rows": rows, "cut": cut}

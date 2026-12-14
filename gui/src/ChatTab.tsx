@@ -20,8 +20,12 @@ type Act = (fn: () => Promise<unknown>) => Promise<void>;
 const PROVIDER_SHORT: Record<string, string> = {
   anthropic: "Claude",
   anthropic_api: "Claude API",
+  codex: "Codex",
+  antigravity: "Antigravity",
   glm: "GLM",
   gemini: "Gemini",
+  deepseek: "DeepSeek",
+  deploy: "Deploy.com",
   bedrock: "Bedrock",
   openrouter: "OpenRouter",
   ollama: "Ollama",
@@ -152,6 +156,9 @@ export function ChatTab({
 
   useEffect(() => {
     void refresh(true);
+  }, [refresh]);
+
+  useEffect(() => {
     const id = setInterval(() => void refresh(false), state?.busy ? 600 : 2500);
     return () => clearInterval(id);
   }, [refresh, state?.busy]);
@@ -207,17 +214,17 @@ export function ChatTab({
   }, [graph.data, plans, intel.data, findings.data]);
 
   const mentionMatch = /(?:^|\s)@([^\s@]*)$/.exec(draft);
+  const mentionQuery = mentionMatch ? mentionMatch[1].toLowerCase() : null;
   const mentionSuggestions = useMemo(() => {
-    if (!mentionMatch) return [];
-    const q = mentionMatch[1].toLowerCase();
+    if (mentionQuery === null) return [];
     return allMentions
-      .filter((m) => !q || m.label.toLowerCase().includes(q) || m.sub.toLowerCase().includes(q) || m.kind.includes(q))
+      .filter((m) => !mentionQuery || m.label.toLowerCase().includes(mentionQuery) || m.sub.toLowerCase().includes(mentionQuery) || m.kind.includes(mentionQuery))
       .slice(0, 8);
-  }, [mentionMatch, allMentions]);
+  }, [mentionQuery, allMentions]);
 
   useEffect(() => {
     setMentionIdx(0);
-  }, [mentionMatch?.[1]]);
+  }, [mentionQuery]);
 
   const insertMention = (opt: MentionOption) => {
     setDraft((prev) => prev.replace(/(^|\s)@[^\s@]*$/, `$1${opt.insert} `));

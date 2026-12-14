@@ -202,6 +202,7 @@ class Depot:
         self.items: dict[str, LootItem] = {}
         self.imports: dict[str, LootImport] = {}
         self._index: dict[tuple, str] = {}
+        self._in_flight_bytes: int = 0
         self.quota_path = directory / "file-quota.json"
         directory.mkdir(parents=True, exist_ok=True)
         # sealed files too large to be values: one file per item, under this engagement's directory
@@ -392,41 +393,42 @@ class Depot:
         return data
 
     def summary(self) -> dict:
-        kinds: dict[str, int] = defaultdict(int)
-        hashes: dict[str, dict] = {}
-        valid = 0
-        for item in self.items.values():
-            kinds[item.kind.value] += 1
-            valid += item.status is LootStatus.valid
-            if item.kind is not LootKind.hash:
-                continue
-            row = hashes.setdefault(
-                item.hash_type or "unknown",
-                {
-                    "type": item.hash_type or "unknown",
-                    "name": HASH_TYPES.get(item.hash_type, (None, "not recognised"))[1],
-                    "hashcat_mode": item.hashcat_mode,
-                    "total": 0, "cracked": 0, "blank": 0, "machine": 0, "to_crack": 0,
-                },
-            )
-            row["total"] += 1
-            if item.cracked_as:
-                row["cracked"] += 1
-            elif "blank" in item.tags:
-                row["blank"] += 1
-            elif "machine" in item.tags:
-                row["machine"] += 1
-            else:
-                row["to_crack"] += 1
-        return {
-            "locked": self.locked,
-            "lock_reason": self.lock_reason,
-            "total": len(self.items),
-            "kinds": dict(kinds),
-            "valid": valid,
-            "hashes": sorted(hashes.values(), key=lambda r: -r["total"]),
-            "imports": len(self.imports),
-        }
+        with self._lock:
+            kinds: dict[str, int] = defaultdict(int)
+            hashes: dict[str, dict] = {}
+            valid = 0
+            for item in self.items.values():
+                kinds[item.kind.value] += 1
+                valid += item.status is LootStatus.valid
+                if item.kind is not LootKind.hash:
+                    continue
+                row = hashes.setdefault(
+                    item.hash_type or "unknown",
+                    {
+                        "type": item.hash_type or "unknown",
+                        "name": HASH_TYPES.get(item.hash_type, (None, "not recognised"))[1],
+                        "hashcat_mode": item.hashcat_mode,
+                        "total": 0, "cracked": 0, "blank": 0, "machine": 0, "to_crack": 0,
+                    },
+                )
+                row["total"] += 1
+                if item.cracked_as:
+                    row["cracked"] += 1
+                elif "blank" in item.tags:
+                    row["blank"] += 1
+                elif "machine" in item.tags:
+                    row["machine"] += 1
+                else:
+                    row["to_crack"] += 1
+            return {
+                "locked": self.locked,
+                "lock_reason": self.lock_reason,
+                "total": len(self.items),
+                "kinds": dict(kinds),
+                "valid": valid,
+                "hashes": sorted(hashes.values(), key=lambda r: -r["total"]),
+                "imports": len(self.imports),
+            }
 
     def listing(self, kind: str = "", q: str = "", host: str = "", offset: int = 0, limit: int = 200) -> dict:
         q, host = q.strip().lower(), host.strip().lower()
@@ -745,12 +747,12 @@ class Depot:
         may not exceed."""
         if not isinstance(size, int) or size < 0:
             return "a file's size is a number of bytes"
-        used = self.files.total()
+        used = self.files.total() + self._in_flight_bytes
         if used + size > self.file_quota_gb() * 1024 ** 3:
             return ("over the engagement's file quota: %.1f GiB is stored, the quota is %d GiB, and this file is %.1f GiB"
                     % (used / 1024 ** 3, self.file_quota_gb(), size / 1024 ** 3))
         free = shutil.disk_usage(_existing(self.files.directory)).free
-        if size > free - FILE_RESERVE:
+        if size + self._in_flight_bytes > free - FILE_RESERVE:
             return ("not enough disk: %.1f GiB free, %.1f GiB kept in reserve, and this file is %.1f GiB"
                     % (free / 1024 ** 3, FILE_RESERVE / 1024 ** 3, size / 1024 ** 3))
         return None
@@ -794,18 +796,25 @@ class Depot:
             raise DepotError("a file is announced by its SHA-256, as 64 hex characters")
         with self._lock:
             self._need_key()
-            refused = self.file_room(size)
-            if refused:
-                raise DepotError(refused, status=409)
             known = self.has_file(sha256)
+            if known is None:
+                refused = self.file_room(size)
+                if refused:
+                    raise DepotError(refused, status=409)
+                self._in_flight_bytes += size
         source = LootSource(origin=origin, tool=tool, at=_now(), by=operator)
         if known is not None:
             # already in the depot: nothing is taken in. The stream is the caller's to close.
             with self._lock:
                 return self._file_again(known, source, found_on, note, name), False
         item_id = f"loot-{uuid.uuid4().hex[:10]}"
-        record = self.files.seal(item_id, chunks)
         try:
+            try:
+                record = self.files.seal(item_id, chunks, max_bytes=size)
+            except FileStoreError as exc:
+                raise DepotError(
+                    f"what arrived is not the file that was announced ({exc})", status=409
+                ) from exc
             if record["size"] != size or record["sha256"] != sha256:
                 raise DepotError("what arrived is not the file that was announced (its size or its digest differs)", status=409)
             with self._lock:
@@ -836,11 +845,15 @@ class Depot:
         except BaseException:
             self.files.remove(item_id)
             raise
+        finally:
+            with self._lock:
+                self._in_flight_bytes = max(0, self._in_flight_bytes - size)
 
     def _file_again(self, item: LootItem, source: LootSource, found_on: str, note: str, name: str) -> dict:
         """A file the depot already holds, met again: one more source on the item it is."""
         with self._lock:
-            item.sources.append(source)
+            if len(item.sources) < MAX_SOURCES:
+                item.sources.append(source)
             item.sightings += 1
             item.last_seen = source.at
             if found_on.strip() and found_on.strip() not in item.found_on:

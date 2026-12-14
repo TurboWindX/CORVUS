@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Engagement, Mission, NetworkInfo, Plan, RelaySession } from "./api";
+import type { Engagement, Mission, NetworkInfo, PivotSession, Plan, RelaySession } from "./api";
 import { deriveNavIndicators } from "./navstatus";
 
 function makePlan(overrides: Partial<Plan> & { id: string; kind: string }): Plan {
@@ -178,5 +178,29 @@ describe("deriveNavIndicators", () => {
     expect(ind["Left open"]).toMatchObject({ label: "1", tone: "deny" });
     expect(ind.Network).toMatchObject({ dot: true, tone: "deny" });
     expect(ind.Autonomy).toMatchObject({ label: "L3", tone: "deny" });
+  });
+
+  it("counts active pivots in the Left open navigation badge", () => {
+    const activePivot = {
+      id: "piv-1",
+      status: "stopped",
+      kind: "ligolo",
+      agent_addr: "10.0.0.20",
+      cidrs: ["10.10.0.0/24"],
+      started_at: "2026-12-11T10:00:00Z",
+      agent_path: "/tmp/agent",
+      agent_removed: false,
+    } as unknown as PivotSession;
+
+    const ind = deriveNavIndicators({
+      mission: null,
+      plans: [],
+      relays: [],
+      pivots: [activePivot],
+      engagement: null,
+      network: null,
+    });
+
+    expect(ind["Left open"]).toMatchObject({ label: "1", tone: "ask" });
   });
 });

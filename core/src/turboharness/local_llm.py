@@ -1,7 +1,7 @@
 """Turnkey local model management for CORVUS (one-click pull, delete, and role activation).
 
 Talks to Ollama over verified local endpoints only:
-  1. The bundled CORVUS `local-llm` sidecar (`TH_LOCAL_LLM_URL`, default `http://10.213.251.4:11434`)
+  1. The bundled CORVUS `local-llm` sidecar (`TH_LOCAL_LLM_URL`, default `http://10.213.252.3:11434`)
   2. A native host Ollama instance (`TH_HOST_OLLAMA_URL`, default `http://host.docker.internal:11434`)
 
 Never accepts arbitrary URLs from callers (zero SSRF surface). One-click activation wires the
@@ -29,7 +29,7 @@ from pydantic import BaseModel, Field
 from .assistant import PROVIDERS, Brain, ModelError
 
 _MODEL_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-DEFAULT_BUNDLED_URL = "http://10.213.251.4:11434"
+DEFAULT_BUNDLED_URL = "http://10.213.252.3:11434"
 DEFAULT_HOST_URL = "http://host.docker.internal:11434"
 BRAIN_LOCAL_ADVISORY = (
     "Local models are best suited for bounded Crow worker tasks (log/config triage, "

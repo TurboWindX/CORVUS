@@ -3,7 +3,7 @@
  * Kept pure so every badge/dot rule is unit-tested with Vitest and adds zero extra network requests.
  */
 
-import type { Engagement, IntelStatus, Mission, NetworkInfo, Plan, RelaySession } from "./api";
+import type { Engagement, IntelStatus, Mission, NetworkInfo, PivotSession, Plan, RelaySession } from "./api";
 import { collectLeftOpen } from "./leftopen";
 import { describeRelayLive } from "./relaylive";
 
@@ -24,6 +24,7 @@ export interface NavStatusInput {
   mission: Mission | null;
   plans: Plan[];
   relays: RelaySession[];
+  pivots?: PivotSession[];
   engagement: Engagement | null;
   network: NetworkInfo | null;
   intel?: IntelStatus | null;
@@ -31,7 +32,7 @@ export interface NavStatusInput {
 
 export function deriveNavIndicators(input: NavStatusInput): Record<string, NavIndicator> {
   const out: Record<string, NavIndicator> = {};
-  const { mission, plans, relays, engagement, network, intel } = input;
+  const { mission, plans, relays, pivots = [], engagement, network, intel } = input;
 
   // Plans: waiting approval count takes priority; otherwise show a live dot when something runs.
   const waiting = mission?.waiting.length ?? plans.filter((p) => p.status === "pending_approval").length;
@@ -85,8 +86,8 @@ export function deriveNavIndicators(input: NavStatusInput): Record<string, NavIn
     };
   }
 
-  // Left open: unreverted AD/SQL/relay writes; red if any failed auto-revert is urgent.
-  const leftOpen = collectLeftOpen(plans, relays).open;
+  // Left open: unreverted AD/SQL/relay writes and open pivots/agents; red if any failed auto-revert is urgent.
+  const leftOpen = collectLeftOpen(plans, relays, pivots).open;
   if (leftOpen.length > 0) {
     const urgent = leftOpen.some((item) => item.urgent);
     out["Left open"] = {

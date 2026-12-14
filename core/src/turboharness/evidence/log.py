@@ -124,10 +124,11 @@ class EvidenceLog:
             return record
 
     def read(self, limit: int | None = None) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            return []
-        records = list(self._iter())
-        return records[-limit:] if limit else records
+        with self._lock:
+            if not self.path.exists():
+                return []
+            records = list(self._iter())
+            return records[-limit:] if limit else records
 
     def verify(self) -> tuple[bool, int | None]:
         """Return (intact, seq of first bad record)."""

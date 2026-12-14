@@ -12,6 +12,7 @@ Code: `core/src/turboharness/egress.py`
 - `egress.adapter` or `egress.chain` in `scope.yaml` defines the sole exit path for tool traffic.
 - `gate` installs an `nftables` default-drop ruleset in the runner's namespace so only that adapter (or the configured OpenVPN / WireGuard hop chain) and replies to `core` can pass.
 - Missing/down adapter fails closed.
+- An OpenVPN profile is read against a list of the directives a client needs (ciphers, certificates, routes, timers); every other line is taken out and named to the operator, and so is a directive written with leading dashes or in quotes. The list was once of what to refuse, which `setenv opt <directive>` got past. `gate` sets the device and the remote itself.
 - Before every job, `runner` verifies routing through the locked adapter and drops results if the adapter changes mid-run.
 
 ### Multi-engagement & live VPN reload
@@ -74,6 +75,7 @@ Code: `core/src/turboharness/lockout.py`
 - Every job that logs in (33 runner routes, not only `spray`) is held to a count, per account, of the logins CORVUS has sent: `core/src/turboharness/lockout.py`, enforced in `runner` below approval, in the one function that starts a job.
 - A login is written to the runner's own ledger before it is sent and counts until the domain's observation window has passed with nothing new; it stops counting only on positive proof that it was accepted, and a success resets nothing.
 - An account with no attempt to spare is skipped and named; jobs on one domain take turns.
+- A job that logs in more than once is counted for each: one for every host of a share classification or a plugin, every module of a `gpp` read, every file of a file read. The job runs only if the account has room for all of them.
 - No limit readable from the domain and none declared, an account or domain that cannot be named, a ledger that cannot be read or is new and unseeded: nothing is sent.
 - No autonomy level, mandate or request field turns it off.
 
@@ -90,6 +92,11 @@ Cross-tool workflows (`coverage-review`, `advisory-triage`, `finding-reporting`)
 Code: `core/src/turboharness/workers.py`, `murder.py`
 
 The worker runner and its caps live in the assistant service; `core` mints and revokes per-worker bearer leases, filters each worker's tool list, refuses out-of-slice targets, and rolls finished worker spend into the engagement budget.
+
+- A worker is never given a relay tool (`relay_start`, `relay_coerce`, `relay_stop`), a pivot tool or a murder of its own. The address a coercion is pointed at (`listener_ip`, `victim`) is held to the worker's slice like any target.
+- A call to `/mcp` with a worker's token is that worker's; a call with no token used to be the brain's. `core` now makes a token of its own when `TH_MCP_TOKEN` is not set and sends it to the assistant service with each turn, so the brain always brings one, and while any worker lease is live a call with no token is refused. An MCP client of the operator's own that brings no token is refused during that time too.
+- Such a client (an editor, a second assistant) is given a token in the **Assistant** tab, under *Your own MCP client*: **Make a token** shows it once, with the entry to paste into the client's `.mcp.json`. `core` keeps its SHA-256 only (`mcp-client.token` in its data directory), so it cannot be shown again; **Replace token** ends the one in use at once, **Revoke** ends it with no successor, and both are written to the evidence log without the token. A client that brings it is served as the brain is, with or without workers running, and also where the deployment sets `TH_MCP_TOKEN`. There is one such token at a time.
+- A lease ends when its worker ends, or is revoked. One that nobody ends (the assistant service restarted) runs out by itself: a worker that has reached `core` has its run's seconds and ten minutes from its first request; one still waiting for its turn is kept for as long as the assistant service lists it, and for two hours after.
 
 ## State, evidence and findings
 

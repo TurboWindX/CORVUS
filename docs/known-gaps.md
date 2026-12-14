@@ -16,6 +16,7 @@ When a change lands, update the row in the README and the section here in the sa
 - The ledger counts what CORVUS sent: wrong passwords typed by an account's own user or sent by another tool are seen only when a spray is given a login that can read the directory.
 - A password sent in a web form body is not recognised as a login and is not counted (HTTP Basic is; Bearer, Cookie and header credentials are tokens and are left out).
 - Tools whose result is not proof of an accepted login keep counting every use, so a held account can run few jobs per window with them.
+- A job is counted once for each host, module or file it logs in for, and is refused when the account has no room for all of them: with a threshold of 5, a share classification of more than 4 hosts on one account does not run. Whether each tool goes on to the next host after a first refused login was not established; the count takes it that it does.
 - A domain given only by its short name, a local account with no declared limit, and a plugin handed a secret without its account are refused, not guessed.
 - A ledger that is lost is rebuilt from the active engagement's evidence log only.
 
@@ -108,7 +109,7 @@ When a change lands, update the row in the README and the section here in the sa
 **Not proven or not built:** Not yet run against a real internal application. No recording proxy, browser automation, JavaScript rendering or authenticated crawling.
 
 - `web_probe`, `web_map` and `web_request` (MCP `web_inspect`, `core/src/turboharness/tools/web.py`) inspect internal HTTP/API endpoints: read-only fingerprinting (status, title, TLS subject/SANs/expiry, headers, auth schemes, SSO redirect targets), bounded GETs of an allowlisted metadata path set, and one governed request with an optional Depot credential (Bearer, Cookie, Basic or a named header).
-- Redirects are not followed by the HTTP client: each hop is re-checked against the plan's networks and a metadata hard-deny, and an out-of-scope hop is reported as `redirect_blocked_out_of_scope` and never sent.
+- Redirects are not followed by the HTTP client: each hop is re-checked against the plan's networks and a metadata hard-deny, and an out-of-scope hop is reported as `redirect_blocked_out_of_scope` and never sent. A hop is sent to the address that was checked, and the credential and the request's own `Authorization` and `Cookie` headers do not follow a hop to another origin or from HTTPS to HTTP. The first request is sent by name, not to a checked address, and the sending of a hop to its checked address is tested as a function only (the tests' transport turns it off).
 - What is not built: a recording HTTP proxy, browser automation or JavaScript rendering, multi-step/authenticated crawling, and any write beyond the one request an operator approves.
 - Proven against a loopback HTTP server and a mocked transport (`core/tests/test_web.py`, `test_web_e2e.py`), not yet against a real internal application; TLS details are best effort, and response bodies are capped at 512 KiB.
 
@@ -183,12 +184,13 @@ When a change lands, update the row in the README and the section here in the sa
 
 **Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest.
 
-**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there.
+**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there. The `assistant-gate` image, the `runner` image's environment and the Compose changes of 2026-12-14 have not been built or run.
 
 - Every base and lab image is pinned by digest.
 - `core`'s own Python dependencies are installed from the tracked `core/uv.lock` with `uv sync --frozen` (uv itself pinned to 0.13.15), and the Claude Code CLI is pinned to 2.1.332 instead of the `stable` channel.
 - The other tool environments are pinned in `core/Dockerfile` (Impacket 0.13.1, certipy-ad 5.1.0, mitm6 0.3.0, the krbrelayx commit; Codex rust-v0.177.3 and the Antigravity CLI 1.5.30 by archive digest).
 - Still floating: `apt` packages follow the distribution, so a rebuild can differ there.
+- Not built since they were written (2026-12-14): the `assistant-gate` image of its own (`nftables` and `iproute2` on the base image, no tools), the `runner` image taking the locked environment from the base stage, and the Compose changes of the same day (every service without capabilities it does not need and with `no-new-privileges`, `local-llm` on a network of its own).
 
 ## No independent audit
 

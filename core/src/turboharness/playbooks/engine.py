@@ -1181,7 +1181,7 @@ class PlaybookEngine:
             self.store.save()
             self.evidence.append("plan_finished", {"plan": plan.id, "status": "cancelled"})
             raise
-        except (RunnerError, PlaybookError, nmap.NmapParseError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- never leave a plan wedged in running on unexpected I/O errors
             if step is not None:
                 step.error = str(exc)
             self._finish(plan, PlanStatus.failed, str(exc))
@@ -1406,7 +1406,12 @@ class PlaybookEngine:
         folder.mkdir(parents=True, exist_ok=True)
         texts = []
         for number, targets in enumerate(parts, start=1):
-            # what allowed this plan to run without the operator may have ended since the last part
+            # Re-check scope and autonomy between sweep chunks so mid-sweep exclusions or
+            # window closures stop remaining parts immediately.
+            if number > 1:
+                worsened = self._scope_worsened(self._scope(), plan.scope, plan.action_class, targets)
+                if worsened:
+                    return "", True, worsened
             stop = self.autonomy.still_valid(plan) if self.autonomy is not None and number > 1 else None
             if stop:
                 return "", True, stop

@@ -113,6 +113,14 @@ export function EngagementTab({
   const [bannerOk, setBannerOk] = useState<string | null>(null);
   const loadedKey = useRef<string>("");
 
+const toLocalInputValue = (iso: string | null | undefined): string => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+
   const loadIntoForm = (cfg: ScopeConfigData) => {
     setName(cfg.engagement);
     setKind(cfg.kind);
@@ -120,8 +128,8 @@ export function EngagementTab({
     setAuthorizedBy(cfg.authorization.authorized_by ?? "");
     setReference(cfg.authorization.reference ?? "");
     setContact(cfg.authorization.contact ?? "");
-    setNotBefore(cfg.window.not_before ? cfg.window.not_before.slice(0, 16) : "");
-    setNotAfter(cfg.window.not_after ? cfg.window.not_after.slice(0, 16) : "");
+    setNotBefore(toLocalInputValue(cfg.window.not_before));
+    setNotAfter(toLocalInputValue(cfg.window.not_after));
     setInScopeCidrs(joinLines(cfg.in_scope.cidrs));
     setInScopeDomains(joinLines(cfg.in_scope.domains));
     setExcludedCidrs(joinLines(cfg.excluded.cidrs));
@@ -191,8 +199,14 @@ export function EngagementTab({
           }),
     in_scope: { cidrs: splitLines(inScopeCidrs), domains: splitLines(inScopeDomains) },
     excluded: { cidrs: splitLines(excludedCidrs), domains: splitLines(excludedDomains) },
-    auth_dependency: { cidrs: [], domains: splitLines(authDepDomains) },
-    third_party_infra: { cidrs: [], domains: splitLines(thirdPartyDomains) },
+    auth_dependency: {
+      cidrs: creating ? [] : [...(data.detail.config.auth_dependency.cidrs ?? [])],
+      domains: splitLines(authDepDomains),
+    },
+    third_party_infra: {
+      cidrs: creating ? [] : [...(data.detail.config.third_party_infra.cidrs ?? [])],
+      domains: splitLines(thirdPartyDomains),
+    },
   });
 
   const save = (activate: boolean, overrideEgress?: ScopeConfigData["egress"], customOk?: string) =>
@@ -371,7 +385,7 @@ export function EngagementTab({
     link.href = url;
     link.download = `${data.detail.config.engagement}-scope.yaml`;
     link.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const doReset = () =>

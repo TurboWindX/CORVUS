@@ -183,6 +183,9 @@ CROW_NEVER = {
     "finding_retest": "only the brain records a retest",
     "pivot_propose": "only the brain or operator proposes a pivot",
     "pivot_stop": "only the brain or operator tears down a pivot",
+    "relay_start": "only the brain or operator starts a persistent relay listener",
+    "relay_coerce": "only the brain or operator fires coercion toward a relay listener",
+    "relay_stop": "only the brain or operator stops a relay listener",
 }
 # ... and the lease itself knows the list, so a token minted by any other way is refused at the door
 from .murder import CrowLease as _CrowLease  # noqa: E402  (here, not at the top: the list must exist first)
@@ -503,9 +506,11 @@ class Murder:
                 f"{spec.label} would send engagement data outside Anthropic; "
                 "enable third-party providers in Assistant settings first")
         model = (model or "").strip()[:200]
+        if model and not re.fullmatch(r"[A-Za-z0-9._:/@-]{1,200}", model):
+            raise ModelError("model id has unexpected characters")
         if spec.needs_model and not model:
             raise ModelError(f"{spec.label} needs a model id for the crows")
-        if any(c.status == RUNNING for c in self.crows.values()):
+        if any(c.status in OPEN for c in self.crows.values()):
             raise ModelError("crows are running: wait for them to end before changing their model")
         next_effort = normalize_effort(effort) if effort is not None else self.effort
         unchanged = provider == self.provider and model == self.model
@@ -648,6 +653,7 @@ class Murder:
         """Build the deny list for AUGUR outbound provider requests: caller-passed engagement scope
         CIDRs + control net + internal brain addresses (no hardcoded subnets in augur/)."""
         denied: list[str] = list(run.denied_cidrs)
+        denied.extend(self.brain._augur_denied_cidrs())
         ctrl = os.environ.get("TH_CONTROL_NET", "").strip()
         if ctrl:
             denied.append(ctrl)
@@ -1048,16 +1054,19 @@ class Murder:
             if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
             held = _block_text(block.get("content"))[:20000]
-            for plan_id in _PLAN_ID.findall(held):
-                if plan_id not in run.plans and len(run.plans) < 64:
-                    run.plans.append(plan_id)
-            if refusal:
-                continue
             try:
                 answer = json.loads(held)
             except ValueError:
                 continue
-            error = answer.get("error") if isinstance(answer, dict) else None
+            if not isinstance(answer, dict):
+                continue
+            pid = answer.get("plan_id")
+            if isinstance(pid, str) and re.fullmatch(r"[A-Za-z0-9_-]{3,40}", pid):
+                if pid not in run.plans and len(run.plans) < 64:
+                    run.plans.append(pid)
+            if refusal:
+                continue
+            error = answer.get("error")
             if isinstance(error, str) and _REFUSED.match(error):
                 refusal = error[:420]
         return refusal

@@ -173,6 +173,12 @@ class Store:
             "cache_creation_tokens": 0,
             "cost_usd": 0.0,
             "last_turn_at": None,
+            "crow_runs": 0,
+            "crow_cost_usd": 0.0,
+            "crow_input_tokens": 0,
+            "crow_output_tokens": 0,
+            "crow_cache_read_tokens": 0,
+            "crow_cache_creation_tokens": 0,
         }
         self.exploration_notes: dict[str, dict[str, Any]] = {}
         self.murders: dict[str, dict[str, Any]] = {}

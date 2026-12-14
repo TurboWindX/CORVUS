@@ -279,14 +279,14 @@ class AnthropicWire:
     ) -> WireResponse:
         """One request. The address is checked and pinned for it, so that an attempt made after
         a wait does not lean on a check made before the wait; a refusal by the guard is final."""
-        pinned = check_and_pin_url(target_url, netguard_config, resolver=self._resolver)
+        pinned = await asyncio.to_thread(check_and_pin_url, target_url, netguard_config, resolver=self._resolver)
 
         headers: dict[str, str] = {
+            **provider.extra_headers,
             "Host": pinned.host_header,
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "anthropic-version": ANTHROPIC_VERSION,
-            **provider.extra_headers,
         }
         if provider.api_key:
             headers["x-api-key"] = provider.api_key
@@ -356,8 +356,11 @@ class AnthropicWire:
         got_usage = False
         usage = TurnUsage()
 
+        max_bytes = 16 * 1024 * 1024
         async for line in resp.aiter_lines():
             response_bytes += len(line.encode("utf-8", errors="replace")) + 1
+            if response_bytes > max_bytes:
+                raise AugurError("provider stream exceeded 16 MiB cap")
             stripped = line.strip()
             if not stripped or not stripped.startswith("data:"):
                 continue

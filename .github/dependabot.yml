@@ -27,6 +27,18 @@ updates:
       timezone: "Etc/UTC"
     open-pull-requests-limit: 5
     groups:
+      react-major-minor-patch:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "vitest"
+          - "@vitest/*"
       gui-npm-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]

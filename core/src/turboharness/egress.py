@@ -517,22 +517,27 @@ def egress_problem(adapter: str | None, info: dict) -> str | None:
 
 # Directives the gate never takes from a profile: anything that runs a program, moves the
 # process elsewhere, or decides the device and the remote (the gate sets those itself).
-_DROPPED = {
-    "dev", "dev-type", "dev-node", "remote", "remote-random", "remote-random-hostname", "proto", "port", "rport",
-    "up", "down", "route-up", "route-pre-down", "ipchange", "tls-verify", "auth-user-pass-verify",
-    "client-connect", "client-disconnect", "learn-address", "plugin", "script-security", "up-restart", "up-delay",
-    "down-pre", "daemon", "log", "log-append", "status", "writepid", "management", "management-hold",
-    "management-query-passwords", "management-client", "user", "group", "chroot", "cd", "persist-tun",
-    "auth-user-pass", "auth-retry", "auth-federate", "block-outside-dns", "register-dns", "config", "iproute",
-    "connect-retry", "auth-nocache",
-    # ... nor anything that moves the dial: the address it leaves from (`local`, `lport`), a proxy
-    # it would go through (`socks-proxy`, `http-proxy`), or a file it would write as root in the
-    # gate (`tls-export-cert`). The routes a profile asks for, and the ones its server pushes, are
-    # the tunnel's business and are kept: most profiles live on them. What must never go into a
-    # tunnel is the control network, and that is held by the rules (see ruleset), not by trusting
-    # the routing.
-    "local", "lport", "socks-proxy", "http-proxy", "tls-export-cert",
+# Directives an OpenVPN client profile may carry into `gate` (which runs as root with NET_ADMIN).
+# Everything else -- including scripts, plugins, management sockets, proxies, file writers, and
+# obfuscated forms like `--plugin` or `"plugin"` -- is stripped by default rather than relying on
+# a blocklist. Inline certificate/key blocks are restricted to `_OVPN_INLINE_TAGS`.
+_OVPN_ALLOWED = {
+    "client", "tls-client", "nobind", "persist-key", "resolv-retry",
+    "remote-cert-tls", "remote-cert-ku", "remote-cert-eku", "verify-x509-name", "x509-username-field",
+    "cipher", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers", "auth", "key-direction",
+    "tls-version-min", "tls-version-max", "tls-cipher", "tls-ciphersuites", "peer-fingerprint",
+    "comp-lzo", "compress", "allow-compression", "tun-mtu", "link-mtu", "mssfix", "fragment",
+    "keepalive", "ping", "ping-restart", "ping-exit", "ping-timer-rem", "reneg-sec",
+    "hand-window", "server-poll-timeout", "connect-timeout", "mute", "mute-replay-warnings", "verb",
+    "float", "explicit-exit-notify", "route", "route-nopull", "route-metric", "route-delay",
+    "redirect-gateway", "pull", "pull-filter", "dhcp-option", "ignore-unknown-option",
+    "sndbuf", "rcvbuf", "fast-io", "inactive", "topology", "ifconfig", "ifconfig-ipv6", "route-ipv6",
 }
+_OVPN_INLINE_TAGS = {
+    "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "dh", "extra-certs",
+    "crl-verify", "secret", "peer-fingerprint",
+}
+_OVPN_HANDLED = {"remote", "proto", "port", "rport", "dev", "dev-type"}
 _PROTO = {"udp": "udp", "udp4": "udp", "udp6": "udp", "tcp": "tcp", "tcp4": "tcp", "tcp6": "tcp",
           "tcp-client": "tcp", "tcp4-client": "tcp", "tcp6-client": "tcp"}
 _TAG = re.compile(r"^<(/?)([A-Za-z0-9-]+)>$")
@@ -551,27 +556,45 @@ class Profile:
         port, proto = 1194, "udp"
         pending: list[tuple[str, str | None, str | None, list | None]] = []
         block: str | None = None
+        drop_block: str | None = None
         local = None  # [port, proto] inside a <connection> block
         for raw in text.replace("\r", "").split("\n"):
             line = raw.strip()
             tag = _TAG.match(line)
+            if drop_block:
+                if tag and tag.group(1) and tag.group(2).lower() == drop_block:
+                    drop_block = None
+                continue
             if block and block != "connection":  # inline certificate or key: data, kept verbatim
                 self.kept.append(raw)
-                if tag and tag.group(1) and tag.group(2) == block:
+                if tag and tag.group(1) and tag.group(2).lower() == block:
                     block = None
                 continue
             if tag:
-                if tag.group(2) == "connection":
+                tag_name = tag.group(2).lower()
+                if tag_name == "connection":
                     block, local = (None, None) if tag.group(1) else ("connection", [None, None])
                     continue
+                if tag_name not in _OVPN_INLINE_TAGS:
+                    if not tag.group(1):
+                        drop_block = tag_name
+                        self.removed.append(f"<{tag_name}>")
+                    continue
                 if not tag.group(1):
-                    block = tag.group(2)
+                    block = tag_name
                 self.kept.append(raw)
                 continue
             if not line or line.startswith(("#", ";")):
                 continue
             words = line.split()
-            name = words[0].lower()
+            raw_name = words[0]
+            # OpenVPN accepts `--directive` and quoted directive names; strip both to classify
+            # and never pass a leading-dash or quoted/escaped directive through verbatim.
+            obfuscated = (
+                raw_name.startswith("-")
+                or any(ch in raw_name for ch in ("'", '"', "\\"))
+            )
+            name = raw_name.strip("\"'").lstrip("-").lower()
             if name == "remote" and len(words) >= 2:
                 # port and proto of a <connection> block may come after its remote line
                 pending.append((words[1], words[2] if len(words) > 2 else None, words[3] if len(words) > 3 else None, local))
@@ -591,9 +614,9 @@ class Profile:
                 self.wants_password = True
             elif name == "auth-federate":
                 self.problem = "this profile uses a browser (SAML) login, which the gate cannot do"
-            if name in _DROPPED:
-                if name not in ("remote", "proto", "port", "rport", "dev", "dev-type"):
-                    self.removed.append(name)
+            if obfuscated or name not in _OVPN_ALLOWED:
+                if name not in _OVPN_HANDLED:
+                    self.removed.append(name or raw_name)
                 continue
             if block != "connection":
                 self.kept.append(line)

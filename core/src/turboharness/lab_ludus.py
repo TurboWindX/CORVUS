@@ -652,20 +652,8 @@ class LudusLab:
             raise LabError("WireGuard and scope import is unavailable.", 501)
         rng = await self.get_range()
         wg = await self.get_wireguard()
-        cidrs: list[str] = []
-        for vm in rng.get("vms") or []:
-            raw_ip = str(vm.get("ip") or "").strip().split("/")[0]
-            if not raw_ip:
-                continue
-            try:
-                addr = ipaddress.ip_address(raw_ip)
-            except ValueError:
-                continue
-            if addr.version == 4 and not (addr.is_loopback or addr.is_link_local or addr.is_multicast):
-                net = str(ipaddress.ip_network(f"{addr}/24", strict=False))
-                if net not in cidrs:
-                    cidrs.append(net)
-        return await self.on_sync(wg, cidrs)
+        nets = lab_networks(rng)
+        return await self.on_sync(wg, nets["cidrs"])
 
 
     # ------------------------------------------------------------------ building a range

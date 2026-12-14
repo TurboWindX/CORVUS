@@ -7,7 +7,7 @@ import ipaddress
 import re
 
 from . import plugins as plugin_sdk
-from .auth import OperatorAuth
+from .auth import ClientToken, OperatorAuth
 from .autonomy import AutonomyService
 from .coverage import _covers, coverage_report
 from .depot import Depot
@@ -78,6 +78,8 @@ class Harness:
         self.settings = settings
         self.manager = EngagementManager(settings)
         self.auth = OperatorAuth(settings.data_dir / "operator.auth")
+        # the token of an MCP client of the operator's own, made in the GUI (auth.ClientToken)
+        self.mcp_client = ClientToken(settings.data_dir / "mcp-client.token")
         self.runner: Runner = runner or HttpRunner(settings.runner_url)
         self.gate: GateClient = gate or UnixGateClient(settings.gate_ctl_sock)
         # the other end of an `ssh_tun` pivot: the pivot-ssh container, over its own private socket

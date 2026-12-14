@@ -243,7 +243,10 @@ def build_codex_argv(
         argv += ["-m", model.strip()]
 
     if session_id:
-        argv.append(session_id)
+        clean_sid = str(session_id).strip()
+        if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", clean_sid) or clean_sid.startswith("-"):
+            raise ValueError(f"invalid codex session_id: {session_id!r}")
+        argv.append(clean_sid)
 
     argv.append("-")
     return argv

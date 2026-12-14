@@ -1,4 +1,4 @@
-import { ChangeEvent, Fragment, useState } from "react";
+import { ChangeEvent, Fragment, useEffect, useState } from "react";
 import { api, DirectorySummary, download, downloadGet, FileQuota, LootItem, LootListing, usePoll } from "./api";
 import { DepotSections, partitionDepotItems } from "./depotsections";
 
@@ -496,11 +496,19 @@ function DepotOverviewCards({
 export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
   const [kind, setKind] = useState("");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [open, setOpen] = useState<string | null>(null);
   const [secrets, setSecrets] = useState<Record<string, Secret>>({});
   const [passphrase, setPassphrase] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(query), 200);
+    return () => clearTimeout(t);
+  }, [query]);
+  useEffect(() => {
+    if (!signedIn) setSecrets({});
+  }, [signedIn]);
   const { data, refresh } = usePoll<LootListing>(
-    `/loot?limit=300&kind=${kind}&q=${encodeURIComponent(query)}`,
+    `/loot?limit=300&kind=${kind}&q=${encodeURIComponent(debouncedQuery)}`,
     4000,
   );
   const allLoot = usePoll<LootListing>("/loot?limit=500", 5000);
@@ -611,7 +619,7 @@ export function DepotTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
                       <td className="value">
                         {item.file ? (
                           <FileCell item={item} off={off} act={act} />
-                        ) : secret ? (
+                        ) : secret && !off ? (
                           <>
                             <code>{secret.value || "(no value; see details)"}</code>
                             <button onClick={() => void navigator.clipboard.writeText(secret.value)}>Copy</button>

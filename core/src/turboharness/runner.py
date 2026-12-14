@@ -298,6 +298,7 @@ async def _supervise(job: dict, workdir: Path, steps, *, result_key: str, initia
                 ended(job)
             except Exception:  # noqa: BLE001 -- a fault in the hold's bookkeeping is not the job's
                 pass
+        job["_sealed"] = True
 
 
 def _expire(jobs: dict, seconds: int, held=()) -> None:
@@ -684,6 +685,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             with contextlib.suppress(OSError):
                 Path(job["output"]).unlink()
             job["finished"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            job["_sealed"] = True
 
     async def run_collect(job: dict, workdir: Path, req: sharphound.SharphoundRequest, lock: dict) -> None:
         """Run bloodhound-ce-python in a throwaway directory and keep the zip it drops."""
@@ -1078,7 +1080,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 job.update(status="failed", valid=[], stderr="lockout guard: no permit for this job. Nothing was sprayed.")
                 return
             allowed = {account.name for account in permit.sent}
-            users = [user for user in req.users if user.lower() in allowed]
+            users = [user for user in req.users if lockout.account_name(user) in allowed]
             if not users:
                 job.update(status="failed", valid=[], stderr="lockout guard: no account has room. Nothing was sprayed.")
                 return
@@ -3065,7 +3067,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 # time. Any other job asks only to learn a policy the anonymous read did not give.
                 limit = await _read_counts(job, workdir, scope, login, limit)
             limits[scope] = limit
-        return governor.ledger.reserve(job["id"], login.accounts, login.kind, limits, reasons)
+        return governor.ledger.reserve(job["id"], login.accounts, login.kind, limits, reasons, attempts=login.attempts)
 
     # A result that only an accepted login can have produced: data read back over the session.
     # A tool whose result is not listed here keeps counting unless NetExec itself said "[+]".
@@ -3804,7 +3806,12 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         if job is None:
             raise HTTPException(404, "unknown job")
         job["polled"] = time.monotonic()  # when the core last asked: the crack job's watchdog reads it
-        return job
+        view = {k: v for k, v in job.items() if k != "_sealed"}
+        # Never publish "done" while post-exec gate() verification, lockout acceptance, or
+        # workspace/hold finalization is still in flight.
+        if view.get("status") == "done" and not job.get("_sealed"):
+            view["status"] = "running"
+        return view
 
     @app.get("/jobs/{job_id}/files/{file_id}")
     async def get_job_file(job_id: str, file_id: str):
@@ -3814,7 +3821,7 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
         down for it ride the headers, for the core to check what it seals against."""
         job = jobs.get(job_id)
         hold = holds.get(job_id)
-        if job is None or hold is None or job["status"] != "done" or file_id not in hold["files"]:
+        if job is None or hold is None or job["status"] != "done" or not job.get("_sealed") or file_id not in hold["files"]:
             raise HTTPException(404, "no such file for this job")
         kept = hold["files"][file_id]
         try:
@@ -3872,9 +3879,11 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             if job_id in jobs and jobs[job_id]["status"] == "running":
                 jobs[job_id]["status"] = "cancelled"
         for job_id, proc in list(procs.items()):
-            jobs[job_id]["status"] = "cancelled"
-            kill_process_group(proc)
-            killed += 1
+            if job_id in jobs:
+                jobs[job_id]["status"] = "cancelled"
+            with contextlib.suppress(Exception):
+                kill_process_group(proc)
+                killed += 1
         # Live relay listeners are persistent and must die too: an idle listener left up is a live
         # backdoor on the target network. Shred each one's loot dir as it goes.
         for sid, rec in list(relays.items()):
@@ -3882,9 +3891,11 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
                 rec["status"] = "cancelled"
                 proc = rec.pop("proc", None)
                 if proc is not None:
-                    kill_process_group(proc)
-                    killed += 1
-                _shred(Path(rec["workdir"]))
+                    with contextlib.suppress(Exception):
+                        kill_process_group(proc)
+                        killed += 1
+                with contextlib.suppress(Exception):
+                    _shred(Path(rec["workdir"]))
                 rec["stdout"] = ""
         return {"killed": killed}
 

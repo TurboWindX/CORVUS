@@ -299,17 +299,17 @@ class OpenAIWire:
 
         The address is checked and pinned for it, so that an attempt made after a wait does not
         lean on a check made before the wait; a refusal by the guard is final."""
-        pinned = check_and_pin_url(target_url, netguard_config, resolver=self._resolver)
+        pinned = await asyncio.to_thread(check_and_pin_url, target_url, netguard_config, resolver=self._resolver)
 
         endpoint_key = (provider.base_url.rstrip("/"), provider.model)
         with _NO_STREAM_OPTIONS_LOCK:
             use_stream_options = endpoint_key not in _NO_STREAM_OPTIONS
 
         headers: dict[str, str] = {
+            **provider.extra_headers,
             "Host": pinned.host_header,
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            **provider.extra_headers,
         }
         if provider.api_key:
             headers["Authorization"] = f"Bearer {provider.api_key}"
@@ -410,10 +410,23 @@ class OpenAIWire:
         response_bytes = 0
 
         # Non-streaming JSON fallback (some OpenAI-compat servers ignore `stream: true`)
+        max_bytes = 16 * 1024 * 1024
         if "application/json" in content_type:
-            raw = await resp.aread()
+            chunks = bytearray()
+            async for chunk in resp.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > max_bytes:
+                    raise AugurError("provider response exceeded 16 MiB cap")
+            raw = bytes(chunks)
             response_bytes = len(raw)
-            data = json.loads(raw.decode("utf-8", errors="replace"))
+            try:
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError as exc:
+                raise AugurError(f"provider returned invalid JSON: {exc}") from exc
+            if not isinstance(data, dict):
+                raise AugurError("provider returned unexpected JSON shape")
+            if err := _stream_error(data):
+                raise AugurError(f"provider error: {err[0]}")
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
             text = str(msg.get("content") or "")
@@ -438,6 +451,8 @@ class OpenAIWire:
 
         async for line in resp.aiter_lines():
             response_bytes += len(line.encode("utf-8", errors="replace")) + 1
+            if response_bytes > max_bytes:
+                raise AugurError("provider stream exceeded 16 MiB cap")
             stripped = line.strip()
             if not stripped or stripped.startswith(":"):
                 continue

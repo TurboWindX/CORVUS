@@ -8,8 +8,12 @@ export type ConsoleSize = "small" | "normal" | "tall";
 const PROVIDER_SHORT: Record<string, string> = {
   anthropic: "Claude",
   anthropic_api: "Claude API",
+  codex: "Codex",
+  antigravity: "Antigravity",
   glm: "GLM",
   gemini: "Gemini",
+  deepseek: "DeepSeek",
+  deploy: "Deploy.com",
   bedrock: "Bedrock",
   openrouter: "OpenRouter",
   ollama: "Ollama",
@@ -191,6 +195,7 @@ export function Console({
   openView,
   size: height,
   setSize,
+  visible = true,
 }: {
   act: Act;
   signedIn: boolean;
@@ -203,6 +208,7 @@ export function Console({
   openView: (view: string) => void;
   size: ConsoleSize;
   setSize: (size: ConsoleSize) => void;
+  visible?: boolean;
 }) {
   const [state, setState] = useState<AssistantState | null>(null);
   const [events, setEvents] = useState<AssistantEvent[]>([]);
@@ -242,10 +248,11 @@ export function Console({
   }, []);
 
   useEffect(() => {
+    if (!visible) return;
     void refresh();
     const timer = setInterval(() => void refresh(), busy ? 300 : 2500); // often while an answer is being written
     return () => clearInterval(timer);
-  }, [refresh, busy, kick]);
+  }, [refresh, busy, kick, visible]);
 
   const active = plans.filter((plan) => ACTIVE.includes(plan.status));
   useEffect(() => {

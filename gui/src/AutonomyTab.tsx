@@ -33,6 +33,12 @@ function MandateForm({
   const [name, setName] = useState("");
   const [targets, setTargets] = useState("");
   const [chosen, setChosen] = useState<string[]>(playbooks.map((playbook) => playbook.id));
+  const [touchedChosen, setTouchedChosen] = useState(false);
+  useEffect(() => {
+    if (!touchedChosen && chosen.length === 0 && playbooks.length > 0) {
+      setChosen(playbooks.map((playbook) => playbook.id));
+    }
+  }, [playbooks, chosen.length, touchedChosen]);
   const [ceiling, setCeiling] = useState("active_safe");
   const [profile, setProfile] = useState("fast");
   const [hours, setHours] = useState("4");
@@ -123,9 +129,10 @@ function MandateForm({
               <input
                 type="checkbox"
                 checked={chosen.includes(playbook.id)}
-                onChange={(e) =>
-                  setChosen(e.target.checked ? [...chosen, playbook.id] : chosen.filter((id) => id !== playbook.id))
-                }
+                onChange={(e) => {
+                  setTouchedChosen(true);
+                  setChosen(e.target.checked ? [...chosen, playbook.id] : chosen.filter((id) => id !== playbook.id));
+                }}
               />
               {playbook.title} <span className="muted">({playbook.action_class.replace("_", " ")})</span>
             </label>

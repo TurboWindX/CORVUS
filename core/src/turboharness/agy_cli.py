@@ -685,12 +685,17 @@ class AgyLoginFlow:
             return self.status()
         reader = self._reader
         if reader is not None:
-            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
+            try:
                 await asyncio.wait_for(asyncio.shield(reader), 30)
+            except asyncio.CancelledError:
+                raise
+            except (asyncio.TimeoutError, Exception):
+                pass
         return self.status()
 
     async def logout(self) -> dict:
         await self.cancel()
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._binary_fn(), "logout",
@@ -701,7 +706,13 @@ class AgyLoginFlow:
                 stderr=asyncio.subprocess.PIPE,
             )
             await asyncio.wait_for(proc.communicate(), 20)
-        except (OSError, asyncio.TimeoutError):
+        except asyncio.TimeoutError:
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(OSError, asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), 5)
+        except OSError:
             pass
         # the CLI's own sign-out is the one that counts; this only makes sure the file is gone
         for name in (AGY_TOKEN_FILE, AGY_TOKEN_FILE + "-session"):

@@ -177,17 +177,24 @@ class AutonomyService:
             "plans_left": None if mandate.unlimited else max(0, mandate.max_plans - mandate.plans_used),
         }
 
+    def _effective_level(self) -> int:
+        level = self.level
+        while level > 0 and self.lock(level):
+            level -= 1
+        return level
+
     def create(self, request: MandateRequest, operator: str) -> Mandate:
-        ceiling = LEVELS[self.level][1]
-        if self.level < 2 or ceiling is None:
+        eff = self._effective_level()
+        ceiling = LEVELS[eff][1]
+        if eff < 2 or ceiling is None:
             raise AutonomyError(
-                f"autonomy level is L{self.level}; raise it to L2 or L3 before signing a mandate"
+                f"autonomy level is L{eff}; raise it to L2 or L3 before signing a mandate"
             )
         if request.ceiling is ActionClass.destructive:
             raise AutonomyError("destructive actions are never covered by a mandate")
         if RANK[request.ceiling] > RANK[ceiling]:
             raise AutonomyError(
-                f"L{self.level} allows mandates up to {ceiling.value}, not {request.ceiling.value}"
+                f"L{eff} allows mandates up to {ceiling.value}, not {request.ceiling.value}"
             )
         kind = self.kind
         if request.hours > MAX_HOURS[kind]:
@@ -275,10 +282,11 @@ class AutonomyService:
         or revoking this one. The scope policy is not relaxed: the mandate only ever covers in-scope
         targets, and each plan still contains only what scope allows. Destructive actions are never
         covered, at any level."""
-        ceiling = LEVELS[self.level][1]
-        if self.level < 2 or ceiling is None:
+        eff = self._effective_level()
+        ceiling = LEVELS[eff][1]
+        if eff < 2 or ceiling is None:
             raise AutonomyError(
-                f"autonomy level is L{self.level}; raise it to L2 or L3 before authorizing an unattended run"
+                f"autonomy level is L{eff}; raise it to L2 or L3 before authorizing an unattended run"
             )
         engine = self._scope()
         targets = list(engine.config.in_scope.cidrs)
@@ -403,14 +411,15 @@ class AutonomyService:
             return None, waiting + "kill switch is engaged."
         if _is_operator_only(playbook):
             return None, waiting + f"{playbook} always requires direct operator approval (never covered by a mandate)."
-        name, ceiling, _ = LEVELS[self.level]
+        eff = self._effective_level()
+        name, ceiling, _ = LEVELS[eff]
         if ceiling is None or RANK[action_class] > RANK[ceiling]:
             return None, (
-                f"{waiting}autonomy level L{self.level} ({name}) does not run "
+                f"{waiting}autonomy level L{eff} ({name}) does not run "
                 f"{action_class.value} actions on its own."
             )
         if action_class is ActionClass.passive:
-            return f"autonomy:L{self.level}", f"Approved automatically: passive action at L{self.level}."
+            return f"autonomy:L{eff}", f"Approved automatically: passive action at L{eff}."
         reasons = []
         for mandate in self.store.mandates.values():
             why = self._mismatch(mandate, action_class, playbook, targets, profile)

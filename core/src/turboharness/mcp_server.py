@@ -1412,10 +1412,11 @@ def build_mcp(
             options["mitm6_domains"] = mitm6_domains
         if wpad:
             options["wpad"] = True
+        who = (f"crow:{lease.name}" if (lease := current_crow()) is not None else "brain")
         try:
             session = await relay_session.start_relay(
                 harness.playbooks, harness.relays, relay_target=relay_target, scenario=scenario,
-                listener_ip=listener_ip, requested_by="brain", credential_id=credential_id,
+                listener_ip=listener_ip, requested_by=who, credential_id=credential_id,
                 account=account, salt=salt, timeout_s=timeout_s, pivot_id=pivot_id,
                 pivot_listen_addr=pivot_listen_addr, pivot_listen_port=pivot_listen_port, **options)
         except (PlaybookError, ValueError) as exc:
@@ -1433,10 +1434,11 @@ def build_mcp(
         method: one of the names above. domain/username: the account reaching its RPC; its secret is
         credential_id (a depot loot id). Nothing fires until approved (or a mandate covers it); the
         caught auth lands at the listener -- relay_stop collects what it produced."""
+        who = (f"crow:{lease.name}" if (lease := current_crow()) is not None else "brain")
         try:
             session = await relay_session.coerce(
                 harness.playbooks, harness.relays, session_id, victim=victim, method=method,
-                domain=domain, username=username, credential_id=credential_id, requested_by="brain")
+                domain=domain, username=username, credential_id=credential_id, requested_by=who)
         except (PlaybookError, ValueError, DepotError) as exc:
             return {"error": str(exc)}
         return _relay_view(session, gui_url)
@@ -1445,9 +1447,10 @@ def build_mcp(
     async def relay_stop(session_id: str) -> dict:
         """Tear a listener down and ingest its loot: hashes/certs to the depot, AD writes as
         revertible ChangeRecords; the runner shreds. Always stop an idle listener."""
+        who = (f"crow:{lease.name}" if (lease := current_crow()) is not None else "brain")
         try:
             session = await relay_session.stop_relay(harness.playbooks, harness.relays, session_id,
-                                                     operator="brain")
+                                                     operator=who)
         except PlaybookError as exc:
             return {"error": str(exc)}
         return _relay_view(session, gui_url)
@@ -2074,7 +2077,14 @@ def build_mcp(
             return {"error": "murder dispatch requires the assistant service"}
         if harness.store.kill_switch:
             return {"error": "kill switch engaged: release it before dispatching crows"}
-        budget = harness.autonomy.budget_status()
+        live_usage = None
+        try:
+            st = await assistant_call("GET", "/state", timeout=5.0)
+            if isinstance(st, dict) and isinstance(st.get("usage"), dict):
+                live_usage = st["usage"]
+        except Exception:
+            live_usage = None
+        budget = harness.autonomy.budget_status(live_usage)
         if budget["exceeded"]:
             return {"error": f"engagement budget exceeded ({', '.join(budget['reasons'])})"}
 
@@ -2092,16 +2102,23 @@ def build_mcp(
         crow_limits = role.get("limits") if isinstance(role, dict) else None
         if not isinstance(crow_limits, dict):
             crow_limits = None
-        # If a USD cap is active, refuse remote AUGUR workers whose wire cannot measure USD spend
-        # instead of silently counting $0.00 (local models have real marginal cost $0.00 -> cost_known=True).
+        # If a USD cap is active, fail closed unless the assistant confirms cost_known=True
+        # (local models have real marginal cost $0.00 -> cost_known=True).
         if harness.store.budget.get("max_cost_usd") is not None:
-            if isinstance(role, dict) and role.get("cost_known") is False:
-                pname = role.get("label") or role.get("provider") or "worker"
+            if not (isinstance(role, dict) and role.get("cost_known") is True):
+                if isinstance(role, dict):
+                    pname = role.get("label") or role.get("provider") or "worker"
+                    return {
+                        "error": (
+                            f"USD spend cap (${harness.store.budget['max_cost_usd']}) is active, but worker role "
+                            f"{pname!r} runs on AUGUR and cannot measure USD cost; set a token cap (max_tokens) "
+                            "or clear max_cost_usd before dispatching"
+                        )
+                    }
                 return {
                     "error": (
-                        f"USD spend cap (${harness.store.budget['max_cost_usd']}) is active, but worker role "
-                        f"{pname!r} runs on AUGUR and cannot measure USD cost; set a token cap (max_tokens) "
-                        "or clear max_cost_usd before dispatching"
+                        f"USD spend cap (${harness.store.budget['max_cost_usd']}) is active, but the worker "
+                        "role could not be verified; refusing to dispatch without proof that spend is measurable"
                     )
                 }
 

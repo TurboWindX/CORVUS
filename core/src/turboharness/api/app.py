@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import re
+import secrets
 import contextlib
 import hmac
 from urllib.parse import urlsplit
@@ -228,6 +229,25 @@ def _download_name(name: str) -> str:
     the slashes go), and none of its characters that a header could not carry."""
     base = re.split(r"[\\/]", name)[-1]
     return re.sub(r"[^A-Za-z0-9._ -]+", "_", base).strip(" .")[:120] or "file"
+
+
+async def _read_bounded(request: Request, max_bytes: int) -> bytes:
+    """Read a request body incrementally, failing with 413 as soon as it exceeds `max_bytes`."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(413, "file too large")
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, "file too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class AssistantBody(BaseModel):
@@ -955,9 +975,16 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     settings = settings or Settings.from_env()
     harness = Harness(settings, runner=runner, gate=gate)
 
+    expected_mcp = settings.mcp_token
+    brain_mcp_token = expected_mcp or secrets.token_urlsafe(32)
+
     async def assistant_call(method: str, path: str, *, timeout: float = 20.0, **kwargs) -> dict:
         if not settings.assistant_url:
             raise HTTPException(404, "this instance has no assistant container")
+        if method.upper() == "POST" and path in ("/turn", "/side"):
+            hdrs = dict(kwargs.pop("headers", None) or {})
+            hdrs.setdefault("X-TH-MCP-Token", brain_mcp_token)
+            kwargs["headers"] = hdrs
         try:
             async with httpx.AsyncClient(base_url=settings.assistant_url, timeout=timeout) as client:
                 reply = await client.request(method, path, **kwargs)
@@ -1005,8 +1032,6 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     app.add_middleware(McpOriginCheck, allowed_hosts=settings.allowed_hosts)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
-    expected_mcp = settings.mcp_token
-
     @app.middleware("http")
     async def mcp_context_and_guard(request: Request, call_next):
         if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
@@ -1024,6 +1049,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                     return await call_next(request)
                 finally:
                     unbind_crow(tok)
+            if supplied and harness.mcp_client.matches(supplied):
+                # an MCP client of the operator's own, with the token they made for it in the GUI
+                return await call_next(request)
             if expected_mcp:
                 if not supplied or not hmac.compare_digest(supplied, expected_mcp):
                     return Response(
@@ -1032,8 +1060,17 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                         media_type="application/json",
                     )
             elif supplied:
+                if not hmac.compare_digest(supplied, brain_mcp_token):
+                    return Response(
+                        '{"detail":"invalid or revoked crow MCP token"}',
+                        status_code=401,
+                        media_type="application/json",
+                    )
+            elif harness.crows.active_leases():
+                # While any crow lease is active, never allow an unauthenticated /mcp fallback
+                # to escalate a crow out of its lease into Brain privileges.
                 return Response(
-                    '{"detail":"invalid or revoked crow MCP token"}',
+                    '{"detail":"MCP bearer token required while crows are active"}',
                     status_code=401,
                     media_type="application/json",
                 )
@@ -1098,6 +1135,39 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     async def logout(x_operator_token: str = Header(default="")) -> dict:
         harness.auth.logout(x_operator_token)
         return {"ok": True}
+
+    # The token of an MCP client of the operator's own (an editor, a second assistant). The brain
+    # and the crows have theirs from core; this one is made here, by the operator, for a client
+    # core does not start. `required`: whether a call with no token is refused at this moment.
+
+    def mcp_token_view() -> dict:
+        return {**harness.mcp_client.status(),
+                "required": bool(expected_mcp) or bool(harness.crows.active_leases())}
+
+    @app.get("/api/mcp-token")
+    async def mcp_token_state(who: str = Depends(operator)) -> dict:
+        return mcp_token_view()
+
+    @app.post("/api/mcp-token")
+    async def mcp_token_issue(who: str = Depends(operator)) -> dict:
+        """Make the token, replacing the one before it. The answer is the only place it is shown."""
+        replaced = harness.mcp_client.status()["set"]
+        try:
+            token = harness.mcp_client.issue()
+        except OSError as exc:
+            raise HTTPException(500, f"the token could not be stored ({type(exc).__name__})") from exc
+        harness.evidence.append("mcp_client_token_issued", {"replaced": replaced}, operator=who)
+        return {**mcp_token_view(), "token": token}
+
+    @app.post("/api/mcp-token/revoke")
+    async def mcp_token_revoke(who: str = Depends(operator)) -> dict:
+        try:
+            had = harness.mcp_client.revoke()
+        except OSError as exc:
+            raise HTTPException(500, f"the token could not be removed ({type(exc).__name__})") from exc
+        if had:
+            harness.evidence.append("mcp_client_token_revoked", {}, operator=who)
+        return mcp_token_view()
 
     @app.get("/api/engagement")
     async def engagement() -> dict:
@@ -1206,7 +1276,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         x_filename: str = Header(default="", alias="X-Filename"),
         who: str = Depends(operator),
     ) -> dict:
-        raw = await request.body()
+        raw = await _read_bounded(request, 256 * 1024)
         try:
             info = harness.manager.upload_vpn_file(name, x_filename, raw)
             harness.evidence.append(
@@ -2274,7 +2344,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 "Content-Disposition": f'attachment; filename="{_download_name(kept.name)}"',
                 "Content-Length": str(kept.size),
                 "X-TH-Sha256": kept.sha256,
-                "X-TH-Name": kept.name[:200],
+                "X-TH-Name": _download_name(kept.name),
                 "Cache-Control": "no-store",
             },
         )
@@ -2304,10 +2374,9 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         """Body: the zip SharpHound wrote (or one of its JSON files), as raw bytes."""
         from ..directory import MAX_ARCHIVE, DirectoryError
 
-        if int(request.headers.get("content-length") or 0) > MAX_ARCHIVE:
-            raise HTTPException(413, "file too large")
+        raw = await _read_bounded(request, MAX_ARCHIVE)
         try:
-            return await run_in_threadpool(harness.directory.import_archive, await request.body(), x_filename, who)
+            return await run_in_threadpool(harness.directory.import_archive, raw, x_filename, who)
         except DirectoryError as exc:
             raise HTTPException(exc.status, str(exc)) from exc
 

@@ -7,6 +7,37 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Fixed
 
+- A code review of the whole tree (2026-12-14) found these, now closed. A crow that left out
+  its token was served by `/mcp` as the brain when `TH_MCP_TOKEN` was not set: core now makes a
+  token of its own, hands it to the brain with each turn, and refuses a call with no token while
+  any crow lease is live (an MCP client of the operator's own then brings the token made for
+  it in the Assistant tab, below). A crow is never given a relay tool, the address a coercion
+  is pointed at is held to its slice, and a lease nobody ends runs out by itself. An OpenVPN
+  profile is read against a list of the
+  directives a client needs, not a list of the ones to refuse, which `setenv opt <directive>`
+  got past. The web tool no longer carries a credential to another origin on a redirect, sends
+  a hop to the address it checked, and takes a name only if every address it resolves to is in
+  the plan's networks. A file kept from a share can no longer be written outside the keep
+  directory by its remote name, and is cut off at the size limit while it arrives. The runner
+  no longer reports a job as done before its check of the egress lock and its clean-up are
+  over. The operator's sign-in counts failed attempts only and is safe to call from two
+  requests at once; credential files are written whole, readable by their owner alone.
+- A job that logs in for several hosts, modules or files is counted on the lockout ledger for
+  each of them, and runs only if the account has room for all: a share classification of more
+  hosts than the account has attempts to spare is refused. A spray given `DOMAIN\user` or
+  `user@domain` names no longer drops them as accounts without room.
+- In the GUI, proposing, approving, rejecting and stopping a pivot sent a body core could not
+  read, so those buttons failed. The scope window moved by the browser's offset from UTC each
+  time the scope was loaded and saved. A save of the scope form no longer drops a custom
+  action matrix, the egress DNS servers or the addresses of the two restricted tiers, none of
+  which the form shows. Polling stops for a hidden console and map, and an answer to an
+  earlier request no longer replaces a later one.
+- An AUGUR turn stopped by its token cap no longer leaves a tool call without its answer in
+  the conversation (the next turn was refused by the provider), a provider's answer is read to
+  16 MiB and no further, and the check of a provider's address no longer holds the event loop.
+  The **Test** button of a provider reads the model list through the same address guard as the
+  list itself. A provider other than Claude Code no longer waits on Claude Code being
+  installed.
 - In the Compose stack, core now trusts the Host header of its own address on the `brain`
   network, for the app and for the MCP endpoint's own check. Before, every request of the
   assistant's MCP client was answered `400 Invalid host header`, so no AUGUR provider connected
@@ -35,8 +66,22 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   and a role saved with it was shown as verified while every turn failed. `claude-mythos-5-2` is
   offered in its place; a role saved as `mythos` loads, is reported not ready, and is told that id.
 
+### Changed
+
+- In the Compose stack, `core` and `local-llm` drop every capability, and every service runs
+  with `no-new-privileges`. `local-llm` is on a network of its own with the assistant
+  (`10.213.252.0/29`), off the network `core` is on. `assistant-gate` is built as an image of
+  its own with the firewall tools and none of the runner's. None of this has been built or run
+  yet (`docs/known-gaps.md`, Build reproducibility); rebuild with `docker compose up --build -d`.
+- CI installs the backend from `uv.lock`, and its workflow token can only read the repository.
+
 ### Added
 
+- A token for an MCP client of the operator's own (an editor, a second assistant), made in the
+  **Assistant** tab under *Your own MCP client*: no environment variable. It is shown once,
+  with the entry for the client's `.mcp.json`; core keeps its SHA-256 only. **Replace token**
+  ends the one in use at once and **Revoke** ends it; both are in the evidence log, without
+  the token. A client that brings it is served as the brain is, while crows run too.
 - DeepSeek's API and Deploy.com as providers of their own for Raven and the crows, on the AUGUR
   runtime. Both count as third-party APIs (the opt-in applies and the evidence log records it),
   each has its own key, the model list is read from the endpoint, and a run's cost is reported

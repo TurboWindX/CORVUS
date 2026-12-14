@@ -32,6 +32,7 @@ services:
       # Out-of-tree plugins (plugins/README.md). Read-only here and in the runner: the core lists
       # and verifies them, the runner verifies them again and is the only one that starts one.
       TH_PLUGINS_DIR: /plugins
+      TH_MCP_TOKEN: ${TH_MCP_TOKEN:-}
     volumes:
       - ${TH_ENGAGEMENT:-./engagements/demo}:/engagement:ro
       - th-engagements:/engagements
@@ -39,6 +40,8 @@ services:
       - ${TH_PLUGINS:-./plugins}:/plugins:ro
       - th-gate-ctl:/run/corvus-gate
       - th-pivot-ctl:/run/corvus-pivot
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:8787:8787"
     networks:
@@ -53,19 +56,21 @@ services:
   # LLM endpoints (blocking all private/metadata/target subnets), and optional host local
   # LLM ports (11434/1234/8000). The assistant container has no NET_ADMIN and cannot alter it.
   assistant-gate:
-    build: { <<: *build, target: runner }
+    build: { <<: *build, target: assistant-gate }
     command: ["python", "-m", "turboharness", "assistant-gate"]
     environment:
       TH_CORE_ADDR: 10.213.251.2:8787
-      TH_LOCAL_LLM_ADDR: 10.213.251.4:11434
+      TH_LOCAL_LLM_ADDR: 10.213.252.3:11434
       TH_ASSISTANT_ALLOW_HOST_LLM: ${TH_ASSISTANT_ALLOW_HOST_LLM:-0}
       TH_ASSISTANT_LOCAL_PORTS: ${TH_ASSISTANT_LOCAL_PORTS:-11434,1234,8000}
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
       brain: { ipv4_address: 10.213.251.3 }
+      ollama: { ipv4_address: 10.213.252.2 }
       brain-out: {}
     healthcheck:
       test: ["CMD", "python", "-m", "turboharness", "assistant-gate-check"]
@@ -83,7 +88,8 @@ services:
     environment:
       TH_ASSISTANT_BIND: 10.213.251.3
       TH_CORE_ADDR: 10.213.251.2:8787
-      TH_LOCAL_LLM_URL: http://10.213.251.4:11434
+      TH_LOCAL_LLM_URL: http://10.213.252.3:11434
+      TH_MCP_TOKEN: ${TH_MCP_TOKEN:-}
     volumes:
       - th-assistant:/home/th
     cap_drop: [ALL]
@@ -95,8 +101,9 @@ services:
 
   # Bundled local model runtime (Ollama): idle footprint is tiny (~30 MB RAM, 0 GB models
   # until the operator clicks Install in the Assistant tab). Reached by `assistant` on the
-  # internal `brain` network at 10.213.251.4:11434; `brain-out` lets Ollama pull model weights
-  # on demand. Add `-f compose.local-llm.gpu.yaml` for NVIDIA GPU passthrough.
+  # internal `ollama` network at 10.213.252.3:11434, a network core is not on; `brain-out` lets
+  # Ollama pull model weights on demand. Add `-f compose.local-llm.gpu.yaml` for NVIDIA GPU
+  # passthrough.
   local-llm:
     image: ollama/ollama:latest
     environment:
@@ -106,8 +113,10 @@ services:
       OLLAMA_KEEP_ALIVE: ${TH_LOCAL_LLM_KEEP_ALIVE:-2h}
     volumes:
       - th-local-llm:/root/.ollama
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     networks:
-      brain: { ipv4_address: 10.213.251.4 }
+      ollama: { ipv4_address: 10.213.252.3 }
       brain-out: {}
     restart: unless-stopped
 
@@ -130,6 +139,7 @@ services:
     # NET_ADMIN: the rules, the routes, the TUN. SETUID and SETGID for one thing only: the
     # tunnel proxy of a pivot is started under the unprivileged uid that owns its TUN, never root.
     cap_add: [NET_ADMIN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
     devices: ["/dev/net/tun"]
     # A pivot's tunnel server runs without privileges and listens on a port firewalls pass (443 by
     # default), which is below 1024: in this namespace alone, low ports need no privilege.
@@ -191,6 +201,7 @@ services:
       - ${TH_PLUGINS:-./plugins}:/plugins:ro
     cap_drop: [ALL]
     cap_add: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
     # No network of its own: it shares the gate's, and starts only once the lock is in place.
     network_mode: service:gate
     depends_on:
@@ -225,6 +236,10 @@ networks:
   brain:
     internal: true
     ipam: { config: [{ subnet: 10.213.251.0/29 }] }
+  # Assistant <-> local-llm only, keeping local-llm isolated from core:8787 and assistant:8792.
+  ollama:
+    internal: true
+    ipam: { config: [{ subnet: 10.213.252.0/29 }] }
   # The assistant's way to Anthropic.
   brain-out: {}
   # Stand-in for a client network. No route out, so the runner can only reach

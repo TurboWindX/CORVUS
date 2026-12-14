@@ -299,6 +299,7 @@ export function App() {
     mission: mission.data,
     plans: planList,
     relays: relayList,
+    pivots: pivotList,
     engagement: engagement.data,
     network: network.data,
     intel: intel.data,

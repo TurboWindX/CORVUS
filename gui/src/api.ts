@@ -84,9 +84,7 @@ export type {
 };
 
 export type PortRange = "top" | "internal" | "all";
-export interface Plan extends Omit<CorePlan, "port_range"> {
-  port_range: PortRange;
-}
+export type Plan = CorePlan;
 export type Step = StepState;
 
 export interface GraphNode {
@@ -1208,7 +1206,7 @@ export async function download(path: string, body: unknown, fallbackName: string
   link.href = url;
   link.download = name;
   link.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** What the depot holds as sealed files, against the engagement's quota (an operator sets it). */
@@ -1243,36 +1241,76 @@ export async function downloadGet(path: string, fallbackName: string): Promise<v
   link.href = url;
   link.download = name;
   link.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** Poll an endpoint. Returns the latest data, the last error and a manual refresh. */
-export function usePoll<T>(path: string, everyMs = 2000) {
+export function usePoll<T>(path: string, everyMs = 2000, enabled = true) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const alive = useRef(true);
+  const seq = useRef(0);
+  const inFlight = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const mounted = useRef(true);
 
-  const refresh = useCallback(async () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  // A tick of the timer waits for the request already on its way. A refresh the caller asks for
+  // (after an action of the operator's) replaces it: that answer may predate the action.
+  const load = useCallback(async (replace: boolean) => {
+    if (inFlight.current) {
+      if (!replace) return;
+      abortRef.current?.abort();
+    }
+    const callSeq = ++seq.current;
+    inFlight.current = true;
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const next = await api<T>(path);
-      if (alive.current) {
+      const response = await fetch(`/api${path}`, {
+        headers: { "X-Operator-Token": getToken() },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({ detail: response.statusText }));
+        throw new Error(typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail));
+      }
+      const next = (await response.json()) as T;
+      if (mounted.current && callSeq === seq.current) {
         setData(next);
         setError(null);
       }
     } catch (err) {
-      if (alive.current) setError((err as Error).message);
+      if ((err as Error).name === "AbortError") return;
+      if (mounted.current && callSeq === seq.current) setError((err as Error).message);
+    } finally {
+      if (abortRef.current === controller) {
+        inFlight.current = false;
+      }
     }
   }, [path]);
+  const refresh = useCallback(() => load(true), [load]);
 
   useEffect(() => {
-    alive.current = true;
-    void refresh();
-    const timer = setInterval(() => void refresh(), everyMs);
+    // Cancel any previous path's in-flight request so stale responses never overwrite newer paths.
+    seq.current += 1;
+    abortRef.current?.abort();
+    inFlight.current = false;
+    if (!enabled) return;
+    void load(false);
+    const timer = setInterval(() => void load(false), everyMs);
     return () => {
-      alive.current = false;
+      abortRef.current?.abort();
+      inFlight.current = false;
       clearInterval(timer);
     };
-  }, [refresh, everyMs]);
+  }, [load, everyMs, enabled]);
 
   return { data, error, refresh };
 }

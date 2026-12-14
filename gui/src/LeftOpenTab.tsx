@@ -93,7 +93,7 @@ export function LeftOpenTab({
     signedIn && act
       ? (pivotId: string) => {
           void act(async () => {
-            await api(`/pivots/${pivotId}/agent-removed`, { method: "POST" });
+            await api(`/pivots/${pivotId}/agent-removed`, {});
             await pivots.refresh();
           });
         }

@@ -41,7 +41,17 @@ function statusBadge(status: string) {
   return <span className={`badge ${status}`}>{status.replace(/_/g, " ")}</span>;
 }
 
-function CoerceForm({ session, act, refresh }: { session: RelaySession; act: Act; refresh: () => void }) {
+function CoerceForm({
+  session,
+  act,
+  refresh,
+  signedIn,
+}: {
+  session: RelaySession;
+  act: Act;
+  refresh: () => void;
+  signedIn: boolean;
+}) {
   const [victim, setVictim] = useState("");
   const [method, setMethod] = useState("All");
   const [domain, setDomain] = useState("");
@@ -78,7 +88,7 @@ function CoerceForm({ session, act, refresh }: { session: RelaySession; act: Act
       <input placeholder="domain (corp.example)" value={domain} onChange={(e) => setDomain(e.target.value)} />
       <input placeholder="trigger username" value={username} onChange={(e) => setUsername(e.target.value)} />
       <input placeholder="depot credential id" value={credentialId} onChange={(e) => setCredentialId(e.target.value)} />
-      <button disabled={!ready}>Fire coercion</button>
+      <button disabled={!signedIn || !ready}>Fire coercion</button>
     </form>
   );
 }
@@ -99,7 +109,17 @@ function CoerceRow({ c }: { c: CoerceRecord }) {
   );
 }
 
-function SessionCard({ session, act, refresh }: { session: RelaySession; act: Act; refresh: () => void }) {
+function SessionCard({
+  session,
+  act,
+  refresh,
+  signedIn,
+}: {
+  session: RelaySession;
+  act: Act;
+  refresh: () => void;
+  signedIn: boolean;
+}) {
   const [polled, setPolled] = useState<RelaySession | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
 
@@ -211,7 +231,7 @@ function SessionCard({ session, act, refresh }: { session: RelaySession; act: Ac
 
       {active.status === "pending_approval" && (
         <div className="decide">
-          <button className="approve" onClick={() => act1("approve")}>
+          <button className="approve" disabled={!signedIn} onClick={() => act1("approve")}>
             Approve &amp; start listener
           </button>
           <span className="muted">
@@ -224,9 +244,9 @@ function SessionCard({ session, act, refresh }: { session: RelaySession; act: Ac
 
       {active.status === "listening" && (
         <>
-          <CoerceForm session={active} act={act} refresh={refresh} />
+          <CoerceForm session={active} act={act} refresh={refresh} signedIn={signedIn} />
           <div className="decide">
-            <button onClick={() => act1("stop")}>Stop &amp; collect loot</button>
+            <button disabled={!signedIn} onClick={() => act1("stop")}>Stop &amp; collect loot</button>
             <span className="muted">
               An idle listener keeps catching auth — stop it when done. Each coercion also draws one from the mandate
               budget.
@@ -392,14 +412,14 @@ export function RelayTab({ act, signedIn }: { act: Act; signedIn: boolean }) {
             onChange={(e) => setOpt(name, e.target.value)}
           />
         ))}
-        <button disabled={!relayTarget.trim() || !listenerIp.trim()}>Propose listener</button>
+        <button disabled={!signedIn || !relayTarget.trim() || !listenerIp.trim()}>Propose listener</button>
       </form>
 
       {sessions.length === 0 && (
         <div className="empty">No relay sessions. Start a listener above, or ask the assistant to set one up.</div>
       )}
       {sessions.map((session) => (
-        <SessionCard key={session.id} session={session} act={act} refresh={() => void refresh()} />
+        <SessionCard key={session.id} session={session} act={act} refresh={refresh} signedIn={signedIn} />
       ))}
     </div>
   );

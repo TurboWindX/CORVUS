@@ -37,6 +37,7 @@ _ALWAYS_DENIED: tuple[IPNetwork, ...] = (
     ipaddress.ip_network("::/128"),          # unspecified
     ipaddress.ip_network("fe80::/10"),       # IPv6 link-local
     ipaddress.ip_network("ff00::/8"),        # IPv6 multicast
+    ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
 )
 
 # Private / local ranges denied for remote providers (`allow_local=False`).
@@ -98,7 +99,11 @@ def check_and_pin_url(
     """Resolve `url`, validate every returned IP against `config`, and return a pinned target."""
     cfg = config or NetGuardConfig()
     raw = (url or "").strip()
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise NetGuardError(f"invalid provider URL: {exc}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise NetGuardError(f"provider URL must use http or https, not {scheme!r}")
@@ -108,7 +113,6 @@ def check_and_pin_url(
     if not hostname:
         raise NetGuardError("provider URL is missing a hostname")
 
-    port = parsed.port or (443 if scheme == "https" else 80)
     denied_custom = _parse_denied_cidrs(cfg.denied_cidrs)
 
     # Direct IP literal or DNS resolution

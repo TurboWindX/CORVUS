@@ -43,8 +43,15 @@ _TARGET_KEYS = frozenset(
         "relay_target",
         "target_ip",
         "asset",
+        "victim",
+        "listener_ip",
+        "pivot_listen_addr",
     }
 )
+# How long a lease lives when nothing ends it (CrowTokenRegistry._deadline): the time past its
+# run's own limit, and the time a crow may stay unheard of.
+DEFAULT_LEASE_TTL_S = 7200.0
+LEASE_GRACE_S = 600.0
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 
 
@@ -133,7 +140,7 @@ class CrowLease:
                     continue
                 if not self.allows_target(item):
                     return (
-                        f"crow {self.crow_id} ({self.name}) refused: target {item!r} "
+                        f"crow {self.crow_id} ({self.name}) refused: parameter {key!r} "
                         f"is outside its slice ({', '.join(self.addresses)})"
                     )
         return None
@@ -141,7 +148,7 @@ class CrowLease:
 
 # Refused by the lease itself, whoever fills never_tools: a worker starts no murder of its own and
 # moves no network boundary.
-NEVER_BUILT_IN = ("murder_", "pivot_propose", "pivot_stop")
+NEVER_BUILT_IN = ("murder_", "pivot_propose", "pivot_stop", "relay_start", "relay_coerce", "relay_stop")
 
 
 _CURRENT_CROW: ContextVar[CrowLease | None] = ContextVar("corvus_current_crow", default=None)
@@ -170,6 +177,9 @@ class CrowTokenRegistry:
         self._clock = clock
         self._calls: dict[str, int] = {}          # tool calls seen, per crow
         self._first_seen: dict[str, float] = {}   # when a crow first reached core, per crow
+        # when a crow was last known to be wanted, per crow: at its minting, and each time the
+        # assistant service lists it as waiting or running (reconcile_views)
+        self._listed: dict[str, float] = {}
 
     def mint_murder(
         self,
@@ -261,12 +271,39 @@ class CrowTokenRegistry:
                 tok = tokens[lease.name]
                 self._by_token[tok] = lease
                 self._token_by_crow[lease.crow_id] = tok
+                self._listed[lease.crow_id] = self._clock()
         return mid, crow_ids, tokens, leases
+
+    def _deadline(self, lease: CrowLease) -> float:
+        """When a lease ends by itself. A lease is ended by the crow's end (reconcile_views) or by
+        a revocation; this is for the lease nobody ends, because the assistant service restarted
+        or dropped the crow before core heard of its end.
+
+        A crow that has reached core is given its run's seconds from that first request, and a
+        grace: its time limit is counted from its start, which is no later, so the lease outlives
+        the run. A crow that has not reached core yet is waiting for its turn, for as long as the
+        crows before it take: its lease is kept while the assistant service still lists it, and
+        ends DEFAULT_LEASE_TTL_S after it was last listed."""
+        first = self._first_seen.get(lease.crow_id)
+        if first is None:
+            return self._listed.get(lease.crow_id, 0.0) + DEFAULT_LEASE_TTL_S
+        run = max(lease.max_seconds, 60) if lease.max_seconds > 0 else DEFAULT_LEASE_TTL_S
+        return first + run + LEASE_GRACE_S
+
+    def _prune_expired_locked(self) -> None:
+        now = self._clock()
+        expired = [lease.crow_id for lease in self._by_token.values() if now >= self._deadline(lease)]
+        for cid in expired:
+            self._forget(cid)
+            tok = self._token_by_crow.pop(cid, None)
+            if tok is not None:
+                self._by_token.pop(tok, None)
 
     def lookup(self, token: str) -> CrowLease | None:
         if not token:
             return None
         with self._lock:
+            self._prune_expired_locked()
             for stored, lease in self._by_token.items():
                 if hmac.compare_digest(stored, token):
                     return lease
@@ -305,6 +342,7 @@ class CrowTokenRegistry:
     def _forget(self, crow_id: str) -> None:
         self._calls.pop(crow_id, None)
         self._first_seen.pop(crow_id, None)
+        self._listed.pop(crow_id, None)
 
     def revoke_crow(self, crow_id: str) -> bool:
         with self._lock:
@@ -332,14 +370,17 @@ class CrowTokenRegistry:
             self._token_by_crow.clear()
             self._calls.clear()
             self._first_seen.clear()
+            self._listed.clear()
             return n
 
     def active_leases(self) -> list[CrowLease]:
         with self._lock:
+            self._prune_expired_locked()
             return list(self._by_token.values())
 
     def reconcile_views(self, crow_views: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Revoke leases for any finished crow and return crows newly finished (once each)."""
+        """Revoke leases for any finished crow and return crows newly finished (once each). A crow
+        the assistant service lists as not ended is still wanted: its lease is kept (_deadline)."""
         newly_finished: list[dict[str, Any]] = []
         with self._lock:
             for view in crow_views:
@@ -347,7 +388,11 @@ class CrowTokenRegistry:
                     continue
                 cid = str(view.get("id") or "")
                 status = str(view.get("status") or "")
-                if not cid or status not in TERMINAL_CROW_STATUSES:
+                if not cid:
+                    continue
+                if status not in TERMINAL_CROW_STATUSES:
+                    if cid in self._token_by_crow:
+                        self._listed[cid] = self._clock()
                     continue
                 self.revoke_crow(cid)
                 if cid not in self._accounted_crows:

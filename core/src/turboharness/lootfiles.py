@@ -109,7 +109,8 @@ class FileStore:
 
     # -- writing -----------------------------------------------------------------------------
 
-    def seal(self, item_id: str, chunks: Iterable[bytes], *, chunk_size: int = CHUNK) -> dict:
+    def seal(self, item_id: str, chunks: Iterable[bytes], *, chunk_size: int = CHUNK,
+             max_bytes: int | None = None) -> dict:
         """Seal what `chunks` yields as the file of item `item_id`, and return what the item
         records: size, sha256 and the number of chunks. Written under a temporary name and
         renamed when whole, so a seal that stops part-way (a full disk, a source that broke off)
@@ -133,6 +134,8 @@ class FileStore:
                     held += piece
                     digest.update(piece)
                     total += len(piece)
+                    if max_bytes is not None and total > max_bytes:
+                        raise FileStoreError("stream exceeded announced file size")
                     # one full chunk is held back while more may come: only a chunk that is known
                     # to be the last is sealed as one, so a file of exactly so many chunks has
                     # that many, with no empty one after them
@@ -145,10 +148,10 @@ class FileStore:
                 self._write(out, aead, prefix, item_id, bytes(held), count, last=True)
                 count += 1
                 del held[:]
-                out.flush()
-                os.fsync(out.fileno())
                 out.seek(0)
                 out.write(_ENVELOPE.pack(MAGIC, VERSION, chunk_size, count, total, digest.digest(), prefix))
+                out.flush()
+                os.fsync(out.fileno())
             os.replace(temporary, path)
         except BaseException:
             with contextlib.suppress(OSError):

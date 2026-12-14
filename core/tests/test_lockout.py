@@ -785,9 +785,10 @@ def test_a_job_that_logs_in_is_on_the_ledger_before_its_tool_starts(settings, mo
         reply = c.post(path, json=LOGIN_BODIES[path])
         assert reply.status_code == 200, reply.text
         state = _wait(c, reply.json()["id"])
+    expected = 2 if path == "/gpp" else 1  # /gpp runs two nxc modules by default
     assert state["lockout"]["sent"] == [[ALICE.scope, "alice"]], state
-    assert _count(roomy_lockout, ALICE) == 1
-    assert all(count == 1 for count in seen_at_start), "a tool started before its login was written down"
+    assert _count(roomy_lockout, ALICE) == expected
+    assert all(count == expected for count in seen_at_start), "a tool started before its login was written down"
     assert SECRET not in json.dumps(state)
 
 

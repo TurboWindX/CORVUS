@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, CrowRole, errorStatus, LocalLLMStatus, ModelChoice, ProviderInfo, usePoll } from "./api";
+import { McpClientCard } from "./McpClientCard";
 import { ModelField } from "./ModelField";
 import { modelBadge } from "./modelChoice";
 
@@ -153,23 +154,30 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   // Poll OAuth status while a Claude sign-in flow is starting or awaiting confirmation.
   useEffect(() => {
     if (!signedIn || !oauth || (oauth.state !== "starting" && oauth.state !== "completing")) return;
+    let alive = true;
     const timer = setInterval(() => {
       void api<OAuthStatus>("/assistant/oauth/status")
         .then((next) => {
+          if (!alive) return;
           setOauth(next);
           if (next.signed_in || next.state === "done") void modelPoll.refresh();
         })
         .catch(() => {});
     }, 1000);
-    return () => clearInterval(timer);
-  }, [signedIn, oauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [signedIn, oauth?.state, modelPoll.refresh]);
 
   // Poll Codex device-auth status while waiting for the user to approve in their browser.
   useEffect(() => {
     if (!signedIn || !codexOauth || (codexOauth.state !== "starting" && codexOauth.state !== "awaiting_user")) return;
+    let alive = true;
     const timer = setInterval(() => {
       void api<CodexOAuthStatus>("/assistant/codex/oauth/status")
         .then((next) => {
+          if (!alive) return;
           setCodexOauth(next);
           if (next.signed_in || next.state === "done") {
             void modelPoll.refresh();
@@ -178,8 +186,11 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
         })
         .catch(() => {});
     }, 1500);
-    return () => clearInterval(timer);
-  }, [signedIn, codexOauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [signedIn, codexOauth?.state, modelPoll.refresh]);
 
   // Fast-poll local model status while a model pull is in progress.
   useEffect(() => {
@@ -188,7 +199,7 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
       void localPoll.refresh();
     }, 1200);
     return () => clearInterval(timer);
-  }, [localInfo?.pull?.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [localInfo?.pull?.status, localPoll.refresh]);
 
   const startClaudeSignIn = () =>
     act(async () => {
@@ -252,16 +263,21 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
   // Poll the Antigravity sign-in while the CLI is starting or checking the pasted code.
   useEffect(() => {
     if (!signedIn || !agyOauth || (agyOauth.state !== "starting" && agyOauth.state !== "verifying")) return;
+    let alive = true;
     const timer = setInterval(() => {
       void api<AgyOAuthStatus>("/assistant/agy/oauth/status")
         .then((next) => {
+          if (!alive) return;
           setAgyOauth(next);
           if (next.signed_in || next.state === "done") void modelPoll.refresh();
         })
         .catch(() => {});
     }, 1000);
-    return () => clearInterval(timer);
-  }, [signedIn, agyOauth?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [signedIn, agyOauth?.state, modelPoll.refresh]);
 
   const startAgySignIn = () =>
     act(async () => {
@@ -1186,6 +1202,8 @@ export function AssistantTab({ act, signedIn }: { act: Act; signedIn: boolean })
           </div>
         </label>
       </section>
+
+      <McpClientCard act={act} signedIn={signedIn} />
 
       {savedNotice && <div className="banner ok">{savedNotice}</div>}
       {testResult && (

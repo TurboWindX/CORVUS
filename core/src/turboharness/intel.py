@@ -397,17 +397,20 @@ class IntelCache:
     def sync_online(self, timeout: float = 20.0, client: httpx.Client | None = None) -> dict[str, Any]:
         """Fetch CISA KEV catalog and enrich cached CVEs with FIRST EPSS scores."""
         own_client = client is None
-        http = client or httpx.Client(timeout=timeout, follow_redirects=True, headers={"User-Agent": "TurboHarness-Intel/1.0"})
+        http = client or httpx.Client(timeout=timeout, follow_redirects=False, headers={"User-Agent": "TurboHarness-Intel/1.0"})
         now = _now_iso()
         kev_entries: list[dict[str, Any]] = []
         kev_error: str | None = None
         epss_error: str | None = None
         epss_updated = 0
+        max_feed_bytes = 32 * 1024 * 1024
 
         try:
             try:
                 resp = http.get(CISA_KEV_URL)
                 resp.raise_for_status()
+                if len(resp.content) > max_feed_bytes:
+                    raise IntelError("CISA KEV feed exceeded 32 MiB size limit")
                 kev_entries = parse_kev_catalog(resp.json())
             except Exception as exc:
                 kev_error = f"CISA KEV sync failed: {exc}"

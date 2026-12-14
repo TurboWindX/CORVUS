@@ -331,8 +331,13 @@ async def run_turn(
         }
 
         if total_usage.total_tokens > lim.tokens:
-            # past the cap already: no closing step, which would only go further past it
-            convo.append(openai_assistant_msg)
+            # past the cap already: no closing step, which would only go further past it.
+            # Never persist dangling tool_calls without matching tool replies (breaks next turn).
+            if reply.tool_calls:
+                if reply.text:
+                    convo.append({"role": "assistant", "content": reply.text})
+            else:
+                convo.append(openai_assistant_msg)
             yield _capped(token_reason)
             return
 
@@ -364,6 +369,13 @@ async def run_turn(
         user_result_blocks: list[dict[str, Any]] = []
 
         for tc in executable_calls:
+            if lim.seconds and (clock() - started) >= lim.seconds:
+                err_msg = f"AUGUR local rejection: turn wall-clock limit ({lim.seconds}s) reached before calling {_clip_name(tc.name)!r}"
+                user_result_blocks.append(
+                    {"type": "tool_result", "tool_use_id": tc.id, "content": err_msg, "is_error": True}
+                )
+                convo.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
+                continue
             calls_used += 1
             clipped = _clip_name(tc.name)
 

@@ -194,6 +194,7 @@ class Login:
     # is {"username", "password" or "nt_hash", "kind", "secrets"}; it stays in the runner's memory.
     reader: dict | None = None
     own: dict | None = None
+    attempts: int = 1
 
     @property
     def scopes(self) -> list[str]:
@@ -254,6 +255,28 @@ def accounts_for(username: str, domain: str | None, *, local_host: str | None, d
     return [Account(scope, name) for scope in scopes]
 
 
+def account_name(raw_user: str) -> str:
+    """Normalized bare lower-cased account name (stripping downlevel DOMAIN\\ or UPN @domain)."""
+    text = raw_user.strip()
+    if found := _DOWNLEVEL.match(text) or _UPN.match(text):
+        text = found.group("name")
+    return text.lower()
+
+
+def _attempt_count(request: BaseModel) -> int:
+    """Upper bound on authentication attempts a single job may send per account."""
+    kind = type(request).__name__
+    if kind == "PluginRequest":
+        return max(1, len(getattr(request, "targets", None) or ()))
+    if kind == "SnaffleRequest":
+        return max(1, len(getattr(request, "hosts", None) or ()))
+    if kind == "GppRequest":
+        return max(1, len(getattr(request, "modules", None) or ()))
+    if kind == "FileReadRequest":
+        return max(1, len(getattr(request, "files", None) or ()))
+    return 1
+
+
 def _set(request: BaseModel, name: str) -> Any:
     value = getattr(request, name, None)
     return value if value not in (None, "", False) else None
@@ -280,7 +303,13 @@ def login_of(request: Any, declared: Declared) -> Login | None:
         return _plugin_login(request, declared)
     nested = getattr(request, "login", None)
     if isinstance(nested, BaseModel):  # a request that wraps another's login (pullfile)
-        return login_of(nested, declared)
+        inner = login_of(nested, declared)
+        if inner is None:
+            return None
+        hosts = getattr(nested, "hosts", None) or ()
+        return Login(inner.accounts, inner.kind, many=inner.many, read_from=inner.read_from,
+                     protocol=inner.protocol, secrets=inner.secrets, reader=inner.reader,
+                     own=inner.own, attempts=max(inner.attempts, len(hosts)))
 
     secret_fields = _LOGIN_SECRET_FIELDS.get(kind_of_model, tuple(LOGIN_SECRETS))
     held = [(name, _set(request, name)) for name in secret_fields if _set(request, name)]
@@ -312,7 +341,8 @@ def login_of(request: Any, declared: Declared) -> Login | None:
             raise Unidentified("a local account, and the request names no host")
     accounts = accounts_for(str(username), domain, local_host=local_host, declared=declared)
     own = None if local_host else _reader(accounts[0].name, _set(request, "password"), _set(request, "nt_hash"))
-    return Login(tuple(accounts), kind, read_from=read_from, protocol=protocol, secrets=frozenset(secrets), own=own)
+    return Login(tuple(accounts), kind, read_from=read_from, protocol=protocol, secrets=frozenset(secrets),
+                 own=own, attempts=_attempt_count(request))
 
 
 def _reader(username: Any, password: Any, nt_hash: Any) -> dict | None:
@@ -374,7 +404,8 @@ def _plugin_login(request: Any, declared: Declared) -> Login | None:
     host = next(iter(getattr(request, "targets", None) or []), None)
     domain = _set(request, "secret_domain")
     accounts = accounts_for(str(username), domain, local_host=None if domain else host, declared=declared)
-    return Login(tuple(accounts), "password", secrets=frozenset({str(request.secret)}))
+    return Login(tuple(accounts), "password", secrets=frozenset({str(request.secret)}),
+                 attempts=_attempt_count(request))
 
 
 # -- the policy ----------------------------------------------------------------------------------
@@ -413,9 +444,9 @@ def strictest(read: Limit | None, declared: Limit | None) -> Limit | None:
     return Limit(threshold, max(read.window_s, declared.window_s), "read+declared")
 
 
-def room(count: int, limit: Limit) -> bool:
-    """May one more login be sent to an account that stands at `count`?"""
-    return limit.threshold == 0 or count + 1 <= limit.threshold - MARGIN
+def room(count: int, limit: Limit, needed: int = 1) -> bool:
+    """May `needed` more logins be sent to an account that stands at `count`?"""
+    return limit.threshold == 0 or count + max(1, needed) <= limit.threshold - MARGIN
 
 
 # -- the ledger ----------------------------------------------------------------------------------
@@ -609,12 +640,13 @@ class Ledger:
                               (account.scope, account.name)))
 
     def reserve(self, job: str, accounts: Iterable[Account], kind: str, limits: dict[str, Limit | None],
-                reasons: dict[str, str] | None = None) -> Decision:
+                reasons: dict[str, str] | None = None, *, attempts: int = 1) -> Decision:
         """Judge each account and write down the ones that may be sent, in one transaction that is
         on the disk when this returns. An account with no limit for its scope is skipped with the
         reason given for that scope."""
         self.must_be_seeded()
         now = self.clock()
+        needed = max(1, int(attempts))
         decision = Decision(job, now, kind, {s: l for s, l in limits.items() if l is not None}, [], [], [])
         rows = []
         for account in accounts:
@@ -626,12 +658,15 @@ class Ledger:
             count, locked, free_at = self.standing(account, limit.window_s)
             if locked:
                 why = "the domain reports the account as locked"
-            elif not room(count, limit):
+            elif not room(count, limit, needed):
+                more = "one more" if needed == 1 else f"{needed} more"
                 why = (f"{count} of {limit.threshold} wrong passwords are counted against it in the window; "
-                       f"one more would leave fewer than {MARGIN} spare")
+                       f"{more} would leave fewer than {MARGIN} spare")
             else:
                 decision.sent.append(account)
-                rows.append((f"{job}:{account.scope}:{account.name}", account.scope, account.name, kind, job, now, 0))
+                for idx in range(needed):
+                    row_id = f"{job}:{account.scope}:{account.name}" if idx == 0 else f"{job}:{account.scope}:{account.name}#{idx}"
+                    rows.append((row_id, account.scope, account.name, kind, job, now, 0))
                 continue
             decision.skipped.append({"scope": account.scope, "name": account.name, "why": why,
                                      "free_at": _iso(free_at) if free_at else None})
@@ -651,8 +686,8 @@ class Ledger:
         sent = set(decision.sent)
         for account in accounts:
             if account in sent and account not in decision.accepted:
-                self._run("UPDATE attempts SET accepted=1 WHERE id=?",
-                          (f"{decision.job}:{account.scope}:{account.name}",))
+                self._run("UPDATE attempts SET accepted=1 WHERE job=? AND scope=? AND name=?",
+                          (decision.job, account.scope, account.name))
                 decision.accepted.append(account)
 
 

@@ -164,7 +164,15 @@ class WebRequest(WebSpec):
             raise ValueError("auth none takes no credential")
 
     def secret_forms(self) -> set[str]:
-        return secret_forms(self.secret or "")
+        forms = secret_forms(self.secret or "")
+        if self.auth is AuthKind.basic and self.username and self.secret:
+            raw = f"{self.username}:{self.secret}".encode("utf-8")
+            b64 = base64.b64encode(raw).decode("ascii")
+            b64u = base64.urlsafe_b64encode(raw).decode("ascii")
+            for variant in (b64, b64.rstrip("="), b64u, b64u.rstrip("=")):
+                if len(variant) >= 4:
+                    forms.add(variant)
+        return forms
 
 
 def _action_class(mode: Mode, method: str) -> ActionClass:
@@ -292,26 +300,37 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "")
 
 
-def _allowed_host(host: str, allowed: list[ipaddress._BaseNetwork]) -> tuple[bool, str]:
+def _unwrap_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    return address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped else address
+
+
+def _resolve_allowed_host(host: str, allowed: list[ipaddress._BaseNetwork]) -> tuple[bool, str, str | None]:
+    clean = host.split("%", 1)[0]
     try:
-        address = ipaddress.ip_address(host)
+        address = _unwrap_ip(ipaddress.ip_address(clean))
     except ValueError:
         try:
-            answers = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None)}
-        except OSError as exc:
-            return False, f"does not resolve here ({exc.__class__.__name__})"
+            raw_answers = [info[4][0].split("%", 1)[0] for info in socket.getaddrinfo(host, None)]
+            answers = [_unwrap_ip(ipaddress.ip_address(raw)) for raw in raw_answers]
+        except (OSError, ValueError) as exc:
+            return False, f"does not resolve here ({exc.__class__.__name__})", None
         if not answers:
-            return False, "does not resolve to an address"
-        addresses = answers
+            return False, "does not resolve to an address", None
+        addresses = list(dict.fromkeys(answers))
     else:
-        addresses = {address}
-    if any(address in net for address in addresses for net in _METADATA):
-        return False, "a cloud metadata endpoint"
+        addresses = [address]
+    if any(addr.version == net.version and addr in net for addr in addresses for net in _METADATA):
+        return False, "a cloud metadata endpoint", None
     if not allowed:
-        return False, "the plan allowed no networks for a hop"
-    if not any(address in net for address in addresses for net in allowed):
-        return False, "not in the plan's allowed networks"
-    return True, ""
+        return False, "the plan allowed no networks for a hop", None
+    if not all(any(addr.version == net.version and addr in net for net in allowed) for addr in addresses):
+        return False, "not in the plan's allowed networks", None
+    return True, "", str(addresses[0])
+
+
+def _allowed_host(host: str, allowed: list[ipaddress._BaseNetwork]) -> tuple[bool, str]:
+    ok, why, _ = _resolve_allowed_host(host, allowed)
+    return ok, why
 
 
 async def _tls_info(host: str, port: int, timeout: float) -> dict | None:
@@ -376,25 +395,78 @@ def _http_meta(headers: httpx.Headers, body: bytes) -> dict:
             "auth_schemes": schemes, "security_headers": security}
 
 
-async def _once(client: httpx.AsyncClient, url: str, spec, secrets: set[str]) -> dict:
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _pin_url(url: str, pinned_ip: str | None) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Pin a hostname URL to the already-validated IP to prevent DNS-rebinding TOCTOU."""
+    if not pinned_ip:
+        return url, {}, {}
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return url, {}, {}
+    except ValueError:
+        pass
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = f"{ip_host}:{parts.port}" if parts.port else ip_host
+    pinned = parts._replace(netloc=netloc).geturl()
+    host_hdr = f"{host}:{parts.port}" if parts.port else host
+    ext = {"sni_hostname": host} if parts.scheme.lower() == "https" else {}
+    return pinned, {"Host": host_hdr}, ext
+
+
+async def _once(
+    client: httpx.AsyncClient,
+    url: str,
+    spec,
+    secrets: set[str],
+    *,
+    send_auth: bool = True,
+    method: str | None = None,
+    body: str | None = None,
+    pinned_ip: str | None = None,
+) -> dict:
     """One request with NO automatic redirect; returns status, capped body, and the raw Location."""
     headers = dict(spec.headers or {})
-    if spec.auth is AuthKind.bearer:
-        headers["Authorization"] = f"Bearer {spec.secret}"
-    elif spec.auth is AuthKind.cookie:
-        headers["Cookie"] = f"{spec.auth_name}={spec.secret}"
-    elif spec.auth is AuthKind.basic:
-        token = base64.b64encode(f"{spec.username}:{spec.secret}".encode()).decode()
-        headers["Authorization"] = f"Basic {token}"
-    elif spec.auth is AuthKind.header:
-        headers[spec.auth_name] = spec.secret
-    async with client.stream(spec.method.upper(), url, headers=headers,
-                             content=(spec.body.encode() if spec.body else None)) as response:
-        body, truncated = await _read_body(response, MAX_RESPONSE_BYTES)
+    if send_auth:
+        if spec.auth is AuthKind.bearer:
+            headers["Authorization"] = f"Bearer {spec.secret}"
+        elif spec.auth is AuthKind.cookie:
+            headers["Cookie"] = f"{spec.auth_name}={spec.secret}"
+        elif spec.auth is AuthKind.basic:
+            token = base64.b64encode(f"{spec.username}:{spec.secret}".encode()).decode()
+            headers["Authorization"] = f"Basic {token}"
+        elif spec.auth is AuthKind.header:
+            headers[spec.auth_name] = spec.secret
+    else:
+        for key in list(headers):
+            kl = key.lower()
+            if kl in ("authorization", "cookie") or (spec.auth is AuthKind.header and spec.auth_name and kl == spec.auth_name.lower()):
+                headers.pop(key, None)
+    req_url, pin_hdrs, ext = _pin_url(url, pinned_ip)
+    headers.update(pin_hdrs)
+    verb = (method or spec.method).upper()
+    payload = spec.body if body is None else body
+    req = client.build_request(
+        verb,
+        req_url,
+        headers=headers,
+        content=(payload.encode() if payload else None),
+        extensions=ext or None,
+    )
+    async with client.stream(req.method, req.url, headers=req.headers, content=req.content, extensions=req.extensions) as response:
+        resp_body, truncated = await _read_body(response, MAX_RESPONSE_BYTES)
         return {"status": response.status_code, "headers": dict(list(response.headers.items())[:MAX_HEADERS]),
-                "body": body, "truncated": truncated,
+                "body": resp_body, "truncated": truncated,
                 "location": response.headers.get("location"),
-                "meta": _http_meta(response.headers, body)}
+                "meta": _http_meta(response.headers, resp_body)}
 
 
 def _hop_url(base: str, location: str) -> str | None:
@@ -438,6 +510,11 @@ async def inspect(request: WebRequest, *, transport=None) -> dict:
             chain: list[dict] = []
             blocked_here: list[dict] = []
             current = url
+            initial_origin = _origin_tuple(url)
+            send_auth = True
+            method = request.method.upper()
+            body = request.body
+            pinned_ip: str | None = None
             for _hop in range(MAX_REDIRECTS + 1):
                 if requests >= MAX_REQUESTS:
                     truncated = True
@@ -445,7 +522,11 @@ async def inspect(request: WebRequest, *, transport=None) -> dict:
                             "redirects": chain, "blocked_redirects": blocked_here}
                 requests += 1
                 try:
-                    once = await _once(client, current, request, secrets)
+                    once = await _once(
+                        client, current, request, secrets,
+                        send_auth=send_auth, method=method, body=body,
+                        pinned_ip=pinned_ip if transport is None else None,
+                    )
                 except httpx.HTTPError as exc:
                     return {"url": current, "error": f"{type(exc).__name__}: {exc}",
                             "redirects": chain, "blocked_redirects": blocked_here}
@@ -456,13 +537,20 @@ async def inspect(request: WebRequest, *, transport=None) -> dict:
                         blocked_here.append({"from": current, "to": location, "why": "not an http(s) URL"})
                         return _result_from_once(current, once, chain, blocked_here)
                     host = urlsplit(hop).hostname or ""
-                    ok, why = _allowed_host(host, allowed)
+                    ok, why, next_ip = await asyncio.to_thread(_resolve_allowed_host, host, allowed)
                     if not ok:
                         blocked_here.append({"from": current, "to": hop,
                                              "why": f"redirect blocked: {why}"})
                         return _result_from_once(current, once, chain, blocked_here)
+                    hop_origin = _origin_tuple(hop)
+                    if hop_origin != initial_origin or (initial_origin[0] == "https" and hop_origin[0] != "https"):
+                        send_auth = False
+                    if once["status"] == 303 or (once["status"] in (301, 302) and method == "POST"):
+                        method = "GET"
+                        body = ""
                     chain.append({"from": current, "to": hop, "status": once["status"]})
                     current = hop
+                    pinned_ip = next_ip
                     continue
                 return _result_from_once(current, once, chain, blocked_here)
             blocked_here.append({"from": current, "to": "", "why": f"more than {MAX_REDIRECTS} redirects"})

@@ -432,6 +432,14 @@ class Proposer:
             self._baseline_crows = False
 
     @staticmethod
+    def _safe_token(value: Any, fallback: str = "the target") -> str:
+        """Allowlist-filter any field before interpolating into a trusted harness nudge."""
+        text = str(value or "").strip()
+        if text and re.fullmatch(r"[A-Za-z0-9._:@/\\$-]{1,120}", text):
+            return text
+        return fallback
+
+    @staticmethod
     def _core_refusal(crow: dict) -> str:
         """Why core refused the crow's call, when it did: core's own sentence, read off the crow's
         record only when it is about THIS crow (a worker's record describes nothing else)."""
@@ -440,7 +448,10 @@ class Proposer:
         if (not reason.startswith(REFUSED_BY_CORE) or not reason.endswith(")")
                 or not held.startswith(f"crow {crow.get('id')} (") or len(reason) > 460):
             return ""
-        return held[:-1]
+        text = held[:-1]
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            return ""
+        return text
 
     @staticmethod
     def _crow_line(crow: dict) -> str:
@@ -544,7 +555,9 @@ class Proposer:
                         "for their addresses. ")
             elif plan.kind == "gpo_abuse":
                 if result.get("created"):
-                    sentences.append(GPO_WRITTEN.format(task=result.get("task", ""), gpo=result.get("gpo", "")))
+                    task_name = self._safe_token(result.get("task"), "the scheduled task")
+                    gpo_name = self._safe_token(result.get("gpo"), "the GPO")
+                    sentences.append(GPO_WRITTEN.format(task=task_name, gpo=gpo_name))
                 elif result.get("removed"):
                     sentences.append(
                         "The scheduled task is out of the GPO. What its command did on the hosts that applied it "
@@ -554,11 +567,13 @@ class Proposer:
                                      "GPO that already has tasks), do not simply retry. ")
             elif plan.kind == "esc5":
                 if result.get("ca_key_stored"):
+                    ca_name = self._safe_token(result.get("ca"), "the CA")
+                    upn_name = self._safe_token(result.get("upn"), "the forged account")
                     sentences.append(
-                        f"The private key of the certificate authority {result.get('ca', '')} is in the depot: "
+                        f"The private key of the certificate authority {ca_name} is in the depot: "
                         "propose it as a finding (finding_propose), and say in the report that the CA's key "
                         "pair has to be renewed. "
-                        + (f"Then cert_auth on {result.get('upn', '')}'s certificate (certificate_id from "
+                        + (f"Then cert_auth on {upn_name}'s certificate (certificate_id from "
                            "loot_list), then dcsync or escalation_paths with what it gives. "
                            if result.get("forged_stored") else "")
                         + ("Check the plan's note: the tool's own clean-up on the CA host was not seen to "
@@ -588,7 +603,7 @@ class Proposer:
                 if result.get("left_open"):
                     close = {"grant_rights": "remove_rights", "grant_ownership": "restore_ownership",
                              "add_group_member": "remove_group_member"}.get(str(result.get("operation")), "")
-                    owner = str(result.get("original_owner") or "")
+                    owner = self._safe_token(result.get("original_owner"), "")
                     if close:
                         sentences.append(
                             f"The directory write was kept on purpose ({close} takes it off). Propose the next step "
@@ -783,8 +798,9 @@ class Proposer:
                     failed = int(result.get("failed") or 0)
                 except (TypeError, ValueError):
                     failed = 0
+                safe_listener = self._safe_token(result.get("listener"), "the listener")
                 sentences.append(
-                    f"The SQL Server was made to authenticate toward {result.get('listener', '')} as the account "
+                    f"The SQL Server was made to authenticate toward {safe_listener} as the account "
                     f"its service runs as ({failed} of the module's statements refused). What it sent is at the "
                     "listener: read it with relay_status if a relay session listens there, then ask "
                     "escalation_paths once it lands in the depot. ")
@@ -916,6 +932,18 @@ class Proposer:
                     f"(plans: {len(plans)}, worker groups: {len(murders)}).")
             ids = plans + murders
             text += " " + ", ".join(ids[:8]) + (f" (+{len(ids) - 8} more)." if len(ids) > 8 else ".")
+            extra: list[str] = []
+            if plans:
+                # Preserve objective stop-condition checks and left-open cleanup nudges across batches.
+                # (what _after says of them, without its own opening: the plans are named above)
+                after = self._after(plans[:8], "")
+                tail = after.removeprefix(HEAD.format(plans="")).strip()
+                if tail:
+                    extra.append(tail)
+            else:
+                self._objective(extra)
+            if extra:
+                text += " " + " ".join(extra)
             return text, {"reason": "jobs_finished", "plans": plans, "murders": murders}
         if self._finished:
             plans = self._finished[:8]

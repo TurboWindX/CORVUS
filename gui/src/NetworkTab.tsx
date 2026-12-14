@@ -71,16 +71,20 @@ export function NetworkTab({
       .filter(Boolean);
     void act(async () => {
       await api("/pivots", {
-        method: "POST",
-        body: JSON.stringify({
-          agent_addr: agentAddr.trim(),
-          cidrs,
-          listen_port: Number(listenPort) || 443,
-          reconnect,
-          agent_path: agentPath.trim(),
-          via_pivot: viaPivot,
-          ...(isSsh ? { transport: "ssh", ssh_user: sshUser.trim(), ssh_port: Number(sshPort) || 22, credential_id: credentialId.trim() } : {}),
-        }),
+        agent_addr: agentAddr.trim(),
+        cidrs,
+        listen_port: Number(listenPort) || 443,
+        reconnect,
+        agent_path: agentPath.trim(),
+        via_pivot: viaPivot,
+        ...(isSsh
+          ? {
+              transport: "ssh",
+              ssh_user: sshUser.trim(),
+              ssh_port: Number(sshPort) || 22,
+              credential_id: credentialId.trim(),
+            }
+          : {}),
       });
       setAgentAddr("");
       setCidrsText("");
@@ -238,16 +242,14 @@ export function NetworkTab({
                         }
                         onClick={() =>
                           void act(async () => {
-                            await api(`/pivots/${p.id}/approve`, {
-                              method: "POST",
-                              body: JSON.stringify(
-                                p.kind === "ssh"
-                                  ? { host_key: confirmed[p.id] }
-                                  : p.via_pivot
-                                    ? { agent_fingerprint: agentPrints[p.id] }
-                                    : {},
-                              ),
-                            });
+                            await api(
+                              `/pivots/${p.id}/approve`,
+                              p.kind === "ssh"
+                                ? { host_key: confirmed[p.id] }
+                                : p.via_pivot
+                                  ? { agent_fingerprint: agentPrints[p.id] }
+                                  : {},
+                            );
                             await pivotsPoll.refresh();
                           })
                         }
@@ -258,7 +260,7 @@ export function NetworkTab({
                         type="button"
                         onClick={() =>
                           void act(async () => {
-                            await api(`/pivots/${p.id}/reject`, { method: "POST", body: JSON.stringify({}) });
+                            await api(`/pivots/${p.id}/reject`, {});
                             await pivotsPoll.refresh();
                           })
                         }
@@ -274,7 +276,7 @@ export function NetworkTab({
                       style={{ marginLeft: "auto" }}
                       onClick={() =>
                         void act(async () => {
-                          await api(`/pivots/${p.id}/stop`, { method: "POST" });
+                          await api(`/pivots/${p.id}/stop`, {});
                           await pivotsPoll.refresh();
                         })
                       }

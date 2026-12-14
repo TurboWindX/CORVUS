@@ -264,12 +264,27 @@ class EngagementManager:
         clean = dict(payload)
         if not clean.get("matrix"):
             clean.pop("matrix", None)
-        if "lockout" not in clean and not create:
-            # The scope form does not show the declared lockout limits. A save that does not
-            # mention them keeps the ones in the file: only a save that names them changes them.
+        if not create:
+            # Defensively preserve fields the Scope form does not edit (lockout, custom matrix,
+            # egress.dns, and restrictive tier CIDRs when omitted) so a GUI save cannot silently
+            # weaken scope fences.
             with contextlib.suppress(Exception):
-                kept = load_scope(self._dir_for(str(clean.get("engagement"))) / "scope.yaml").lockout
-                clean["lockout"] = kept.model_dump(mode="json", exclude_none=True)
+                scope_file = self._dir_for(str(clean.get("engagement"))) / "scope.yaml"
+                existing = load_scope(scope_file)
+                if "lockout" not in clean:
+                    clean["lockout"] = existing.lockout.model_dump(mode="json", exclude_none=True)
+                if "matrix" not in clean:
+                    raw_existing = yaml.safe_load(scope_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_existing, dict) and raw_existing.get("matrix"):
+                        clean["matrix"] = raw_existing["matrix"]
+                egress = clean.get("egress")
+                if isinstance(egress, dict) and "dns" not in egress and existing.egress.dns:
+                    clean["egress"] = {**egress, "dns": list(existing.egress.dns)}
+                for tier_key in ("auth_dependency", "third_party_infra"):
+                    tier_val = clean.get(tier_key)
+                    existing_cidrs = list(getattr(existing, tier_key).cidrs)
+                    if isinstance(tier_val, dict) and "cidrs" not in tier_val and existing_cidrs:
+                        clean[tier_key] = {**tier_val, "cidrs": existing_cidrs}
         try:
             cfg = ScopeConfig.model_validate(clean)
         except Exception as exc:
