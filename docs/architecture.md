@@ -1,0 +1,161 @@
+# Architecture, in detail
+
+Each component of CORVUS, with the code it lives in. The README's [Architecture](../README.md#architecture)
+section has the component table and the two diagrams; this file is the reference behind them.
+
+## The network path
+
+### Egress lock & VPN chain
+
+Code: `core/src/turboharness/egress.py`
+
+- `egress.adapter` or `egress.chain` in `scope.yaml` defines the sole exit path for tool traffic.
+- `gate` installs an `nftables` default-drop ruleset in the runner's namespace so only that adapter (or the configured OpenVPN / WireGuard hop chain) and replies to `core` can pass.
+- Missing/down adapter fails closed.
+- Before every job, `runner` verifies routing through the locked adapter and drops results if the adapter changes mid-run.
+
+### Multi-engagement & live VPN reload
+
+Code: `core/src/turboharness/engagements.py`
+
+Engagements live under the `th-engagements` volume (seeded from `./engagements/` on first run), editable from the **Scope** tab. Uploading or pasting a WireGuard/OpenVPN profile saves it with gate-readable permissions and triggers `gate` to reload the tunnel and firewall rules without restarting containers.
+
+### Governed pivots
+
+Code: `core/src/turboharness/pivot_gate.py`, `pivot_models.py`, `playbooks/pivot_session.py`
+
+- A segment that only a compromised host reaches is routed in as a kernel TUN (`pivot0`) that `gate` creates, with a route and an `nftables` line for the approved CIDRs only.
+- The tunnel server (ligolo-ng) runs inside `gate` under an unprivileged uid with no effective capability, listening on the egress address for one admitted agent source; every other tool then reaches those addresses natively (`nmap` switches to connect scans by itself).
+- A second transport, `ssh`, is for a jump host with SSH and a login the depot holds: the `pivot-ssh` container (an unprivileged uid, every capability dropped) opens the session with OpenSSH against a host key the operator confirmed, and answers the same kind of TUN with a small stack of this harness's own (`pivot_tun.py`); its SOCKS port is admitted for that uid alone and its own way out is the jump host alone.
+- The stack answers a connection only after the jump host did, so a scan through it sees closed ports as closed and a dead host as down (the usual tool for this, tun2socks, completes the handshake itself, and through it every port of every host reads "open": measured in the lab).
+- A pivot is operator-only: no autonomy level, mandate or worker can start one.
+- The CIDRs are cut to the scope and re-checked every few seconds; an exclusion removes the route and the rule together.
+- `core` renews a short lease, so a crashed core cannot leave a tunnel open; the kill switch ends the proxy.
+- `core` commands `gate` over a private Unix socket that `runner` does not mount.
+- Proven live by `lab/pivot/selftest.py`.
+
+**Chains.**
+
+- A pivot can ride another (`via_pivot`), up to four deep, and each has its own tunnel, route and rule; the jump host of a later one has to be an address the pivot it rides reaches.
+- On a later hop a `ligolo` agent listens instead of calling in (`agent -bind`), the proxy calls it through the pivots before it and takes it for the certificate fingerprint the operator pastes at approval and nothing else; a later `ssh` hop is another SSH session through them.
+- Stopping a pivot stops the ones riding it, farthest first, and a pivot that is lost does the same.
+- The graph shows the primary vantage as the **Nest** and each chained pivot hop as a **Perch** at its true depth.
+
+**Ports a firewall passes.**
+
+- A pivot's own traffic (an agent calling in, the proxy calling a later agent, the SSH session to its jump host) leaves on a port from a fixed list that crosses client firewalls: 21, 22, 53, 80, 443, 88, 135, 139, 389, 445, 464, 636, 3268, 3269, 3389, 5985, 5986, 8080 and 8443 (443 unless the operator names another).
+- The gate's rules pin each tunnel process to the one address, port and protocol (TCP) it was approved for, and drop both tunnel uids on every other interface, with a pivot up or without one, so a proxy can reach nothing from the engagement's own address and no tunnel process sends into a segment it was not approved for.
+- The ports reached *through* a pivot are not limited: that is the traffic of the tools, which the scope governs.
+
+## Policy and execution
+
+### Scope policy
+
+Code: `core/src/turboharness/policy/scope.py`
+
+`target tier × action class → allow / ask / deny` with the rule that fired. Exclusions, engagement time windows, and the kill switch override everything. Requested ranges are split so only allowed targets enter a plan.
+
+### Playbooks & typed tools
+
+Code: `core/src/turboharness/playbooks/defs/`, `tools/`
+
+Fixed, typed request schemas act as the allowlist—no shell execution and no invented flags. Supports both `execute` (runner executes) and `render` (operator runs externally and uploads output).
+
+### Autonomy levels & mandates
+
+Code: `core/src/turboharness/autonomy.py`
+
+L0–L3 ceilings. At L2/L3 an operator can sign time-, target-, playbook-, and budget-bounded mandates. The kill switch revokes all mandates immediately.
+
+### Account lockout governor
+
+Code: `core/src/turboharness/lockout.py`
+
+- Every job that logs in (33 runner routes, not only `spray`) is held to a count, per account, of the logins CORVUS has sent: `core/src/turboharness/lockout.py`, enforced in `runner` below approval, in the one function that starts a job.
+- A login is written to the runner's own ledger before it is sent and counts until the domain's observation window has passed with nothing new; it stops counting only on positive proof that it was accepted, and a success resets nothing.
+- An account with no attempt to spare is skipped and named; jobs on one domain take turns.
+- No limit readable from the domain and none declared, an account or domain that cannot be named, a ledger that cannot be read or is new and unseeded: nothing is sent.
+- No autonomy level, mandate or request field turns it off.
+
+## The assistant and its workers
+
+### MCP procedures & spend governors
+
+Code: `core/src/turboharness/procedures.py`, `autonomy.py`, `assistant.py`
+
+Cross-tool workflows (`coverage-review`, `advisory-triage`, `finding-reporting`) are served via `procedure(id)` and logged in `evidence.jsonl` (`assistant_tool` trace). Token, turn, and USD spend caps pause unattended nudges automatically once reached.
+
+### Parallel workers
+
+Code: `core/src/turboharness/workers.py`, `murder.py`
+
+The worker runner and its caps live in the assistant service; `core` mints and revokes per-worker bearer leases, filters each worker's tool list, refuses out-of-slice targets, and rolls finished worker spend into the engagement budget.
+
+## State, evidence and findings
+
+### Coverage & Mission
+
+Code: `core/src/turboharness/coverage.py`, `mission.py`
+
+Counts every completed check against scope and surfaces untested ranges, unscanned hosts, partially scanned ports, and unidentified services.
+
+### Vulnerability intelligence (Advisories)
+
+Code: `core/src/turboharness/intel.py`
+
+Local cache under `/data/intel/catalog.json` syncing **CISA KEV** and **FIRST EPSS** (plus offline JSON bundle import). Matches discovered banners/CPEs against advisories with `exact_version` vs. `product_only` confidence and stores per-engagement triage (`unreviewed`, `needs_verification`, `verified`, `patched`, `not_applicable`) in `intel_triage.json`. Never ingests or executes third-party PoC code.
+
+### Dual-graph state & SQLite WAL
+
+Code: `core/src/turboharness/store.py`, `exploration.py`
+
+Engagement state persists in SQLite WAL mode (`/data/<engagement>/corvus.db`) across indexed tables alongside the append-only `evidence.jsonl` hash chain. Every finished plan feeds the **Exploration & Dead-End ledger** (surfaced in the GUI's **Assets | Exploration** toggle, `resume_brief`, and `exploration_summary`) so fresh sessions never retry patched checks or repeated failures.
+
+### Evidence-bound findings
+
+Code: `core/src/turboharness/findings.py`
+
+Findings can only target discovered assets and must quote verbatim text verified against a completed step's raw output, validated against the embedded ATT&CK / OWASP WSTG / CWE taxonomy pack (`knowledge/`).
+
+### Directory data & escalation paths
+
+Code: `core/src/turboharness/directory.py`
+
+Ingests SharpHound zips (uploaded via the graph or collected via a governed collection plan), matches computer objects to scanned hosts, and computes read-only shortest paths on the **Paths** tab.
+
+### Tamper-evident audit log
+
+Code: `core/src/turboharness/evidence/log.py`
+
+Append-only, hash-chained JSONL verified on the **Evidence** tab, with raw tool artifacts stored beside it.
+
+## Loot
+
+### Encrypted loot depot
+
+Code: `core/src/turboharness/depot.py`
+
+AES-256-GCM encrypted at rest with a key wrapped by the operator passphrase; unlocks on operator sign-in and locks on restart. Secret values never appear in logs.
+
+### Files in the depot
+
+Code: `core/src/turboharness/lootfiles.py`, `depot.py`
+
+- A value is at most 64 KiB, and has to be, since every item lives in `loot.json`, sealed whole and written again on every change.
+- A file an engagement finds (a database backup, a directory dump, a disk image, a file kept because a share rule hit it) is loot too, and is kept apart: one sealed file per item on disk, with an ordinary depot item holding its name, size and digest.
+- There is no maximum size for one file.
+- What bounds it is the engagement's quota, which the operator sets on the **Depot** tab (20 GiB by default), and the disk, with 2 GiB kept in reserve; a file that cannot be taken in is refused with the number.
+- It is sealed in 4 MiB chunks under AES-GCM as it streams in from the runner, never whole in memory (512 MiB: 13 MiB of memory at the most), each chunk bound to its place and to whether it was the last, so a file cut short, a chunk moved or a file of another depot does not open.
+- A download is checked whole before its first byte, and only an operator can make one: the assistant sees a file's name, size and digest, never its content.
+
+## Maintenance
+
+### Moving the Antigravity CLI pin
+
+The fence around `agy` rests on behaviour the CLI does not document, so the version is held in three places that a test keeps together: the archive URL and digest in `core/Dockerfile`, the version check on the line below them, and `AGY_PROVEN_VERSION` in `core/src/turboharness/agy_cli.py` (the harness starts no other version). Before moving them, install the new version somewhere disposable, sign in (`agy login --no-browser`), and replay the proof:
+
+```sh
+python core/scripts/agy_fence_check.py --model <a model the account has quota for>
+```
+
+It runs the real CLI four times against a stand-in MCP server, on a request for a shell command, a file write, a file read, a fetch, a web search and a subagent, and exits 0 only if the fenced runs attempted nothing but the MCP tool and the unfenced ones were reported as denied. It uses a little of the account's quota and writes the raw streams it saw, which are where the samples in `core/tests/fixtures/agy/` come from. If it exits 1, do not move the pin.

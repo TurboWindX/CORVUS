@@ -1,0 +1,177 @@
+# Known gaps, in full
+
+What CORVUS has been proven to do, how, and what has not been proven or is not built. The README's
+[Known gaps](../README.md#known-gaps) table holds one line for each area below; this file holds the detail.
+
+When a change lands, update the row in the README and the section here in the same commit.
+
+## Account lockout
+
+**Proven:** The governor is tested with fakes and an injected clock.
+
+**Not proven or not built:** It has never run against a real domain controller. Which failed logins raise `badPwdCount` is unverified, so every login is counted alike; a password sent in a web form body is not counted.
+
+- The governor is tested with fakes and an injected clock, and has not yet run against a real domain controller.
+- Not verified there: which failed logins raise `badPwdCount` (NTLM, Kerberos pre-authentication, an LDAP bind, a logon forwarded by a member server, a ticket or a certificate), so every login is counted alike; the wording of the observation-window line in `nxc --pass-pol` (if it does not match, the window is taken to be the longest a domain can set); and the directory read of `badPwdCount`/`lockoutTime` (`lockout_read.py`), which is per domain controller and does not see fine-grained password policies.
+- The ledger counts what CORVUS sent: wrong passwords typed by an account's own user or sent by another tool are seen only when a spray is given a login that can read the directory.
+- A password sent in a web form body is not recognised as a login and is not counted (HTTP Basic is; Bearer, Cookie and header credentials are tokens and are left out).
+- Tools whose result is not proof of an accepted login keep counting every use, so a held account can run few jobs per window with them.
+- A domain given only by its short name, a local account with no declared limit, and a plugin handed a secret without its account are refused, not guessed.
+- A ledger that is lost is rebuilt from the active engagement's evidence log only.
+
+## VPN edge cases
+
+**Proven:** OpenVPN, including a two-hop chain, is proven against lab servers. A WireGuard hop is exercised in the gate's tests.
+
+**Not proven or not built:** Multi-hop WireGuard and in-tunnel DNS have not run against live servers. SAML/browser VPNs and vendor clients (AnyConnect, GlobalProtect, Check Point) are not built.
+
+- OpenVPN is proven against lab servers (`lab/vpn/`: a two-hop chain, `lab/vpn/selftest.sh`); WireGuard is implemented as an egress hop for a real Ludus profile (`lab/goad/`) and exercised in the gate's tests, with the live GOAD range still the P1-1 validation item.
+- Multi-hop WireGuard chains and in-tunnel DNS resolution are built: `egress.chain` orders OpenVPN and WireGuard hops, each later one dialled through the one before, and `egress.dns` (up to three addresses, or `profile` for the last WireGuard hop's `DNS =` line) is written into the namespace's resolver file and held by the egress rules.
+- Both are covered by the egress tests against the gate's simulated kernel (`core/tests/test_egress.py`); the multi-hop WireGuard path has not been run against live WireGuard servers, and in-tunnel DNS has not been run against a live resolver.
+- SAML/browser VPNs and vendor clients (AnyConnect / GlobalProtect / Check Point) are still not built.
+- `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM; its egress fence is not finished, so it is lab-only (see its README).
+
+## Raw sockets
+
+**Proven:** The limit was measured in a throwaway namespace on kernel 6.6.
+
+**Not proven or not built:** `runner` keeps `NET_RAW`, and hand-built frames do not pass the `nftables` lock. It matters on a directly connected segment and on pivots, against a process that means it.
+
+- `runner` keeps `NET_RAW` (nmap's raw scans and host discovery on a directly connected segment need it, and so does Responder).
+- Raw frames do not pass the `nftables` output hook, so the lock does not hold a root process in `runner` that builds its own frames: they can leave by the control network, by a device the lock closed, or into a pivot's TUN for addresses outside the CIDRs that were approved.
+- Against a tool run by mistake it is nothing, since the tools are bound to the locked adapter by their own flags (`nmap -e`, `Responder -I`); against a process that means it, it is a limit, measured in a throwaway namespace on kernel 6.6.
+- The `ssh` pivot's SOCKS port is not part of it: the client binds it on `127.0.0.1` alone and the kernel drops hand-built frames to that address.
+- A fence was built and set aside: for idle devices and pivot TUNs it worked and broke nothing, but `AF_XDP` sockets walk around any `nftables` fence (measured), so without a seccomp rule on that socket family it would be a partial answer with a kernel floor of its own.
+- Over a VPN tunnel there is no link layer, so this matters on a directly connected segment and on pivots.
+
+## Pivoting
+
+**Proven:** ligolo-ng and SSH pivots, several at once and chains of up to four; every pairing is lab-proven over two hops.
+
+**Not proven or not built:** The SSH transport is TCP only and untried beyond the lab's server. The far-side listener is covered by a stand-in only. The harness does not upload the agent. Responder's poisoning cannot work through a pivot.
+
+- Two ways through a jump host: a ligolo-ng agent the operator places and starts by hand (the approval card shows the exact command), or an SSH login the harness makes (password or private key from the depot, host key confirmed by the operator; TCP only, and not yet tried against a Windows or OpenSSH server other than the lab's).
+- Several pivots at once, and a chain of up to four, the two ways mixed as needed (lab-proven for every pairing over two hops).
+- Not built yet: the harness uploading the agent itself.
+- A listener on the far side of a pivot is built for the ligolo transport: a relay session names an active Perch, the gate runs `listener_add` on it (an address inside the pivot's approved CIDRs) and delivers the forwarded connection back through the tunnel to the relay; `relay_stop` and the kill switch run `listener_stop`, and a listener that cannot be removed is left open with its exact close command.
+- The pivot and relay tests cover it with a stand-in proxy; it has not yet been run against a real Perch, and ligolo-ng v0.9.3 answers `listener_stop` through an interactive select, which the gate drives by the listener's own address and verifies by its id.
+- The `ssh` transport has no equivalent unless the jump host's sshd allows gateway ports.
+- Responder's name-resolution poisoning cannot work through a pivot at all: LLMNR and NBT-NS are multicast and broadcast queries, which a routed tunnel does not carry, so it has to run on the victim's own segment.
+- Vendor VPN VMs are the other open case (`vantage/hyperv/`, under [VPN edge cases](#vpn-edge-cases)).
+
+## Plugins
+
+**Proven:** The plan, runner job and evidence path are tested with a stand-in runner; a plugin's files are checked against the approved digest.
+
+**Not proven or not built:** No plugin has run inside the real `runner` container. CORVUS does not review what a plugin does. Approving a digest has no page in the GUI.
+
+- An out-of-tree plugin (`plugins/README.md`) is the operator's own program, run in `runner` under the scope policy, the egress lock and a per-plan approval.
+- CORVUS verifies that its files are the ones whose manifest digest was approved; it does not review what the program does.
+- Approving a digest for a client engagement is an API call (`POST /api/plugins/<id>/approve`): there is no page for it in the GUI yet.
+- The plan, runner job and evidence path are covered by tests with a stand-in runner; a plugin has not yet been run inside the `runner` container against a real one.
+- A plugin that declares a cleanup stays in Left open until that cleanup runs cleanly.
+
+## Labs
+
+**Proven:** Against a live Ludus 2.3.11 server: every read, a one-VM deploy with its snapshot, a per-VM snapshot made and deleted.
+
+**Not proven or not built:** Everything else in the Lab tab ran against a stand-in only. The snapshot after a deploy is lost if `core` restarts. The VM console, users, groups and sharing are not built.
+
+- The Lab tab draws a range from its config before anything is deployed (router, VLANs, each machine with its template, size, address, domain and roles, the rules between VLANs), redraws it as the config is edited or a blueprint is loaded, and joins the drawing with the VMs Ludus has once the range is built.
+- It lists the Ludus ranges of the configured user, switches to one in a click (its own lab engagement `lab-<rangeID>`, the range's networks in scope, its WireGuard profile as the way out; optional power-on), and builds the selected range: edit its config or start from a blueprint on the server, save, deploy (all of it, or only chosen steps, roles or VMs), follow the log, read the logs of earlier deploys, snapshot when the deploy ends in SUCCESS, abort, destroy its VMs or one VM.
+- It also creates an empty range and deletes one that has no VMs, powers and snapshots chosen VMs (create with or without memory, revert, delete), sets what testing mode lets through, shows the range as `/etc/hosts` lines or an Ansible inventory, saves a range's config as a blueprint, builds templates and follows the build log, and installs or removes Ansible roles and collections by their Galaxy name.
+- Checked against a live Ludus 2.3.11 server: every read, a one-VM deploy with its follow-up snapshot, and a per-VM snapshot made and deleted.
+- Not run against the live server, only against a stand-in that answers as the Ludus client source says it does: the engagement switch, creating and deleting a range, destroying a VM, testing-mode access, saving a blueprint, building a template, installing a role.
+- The snapshot that follows a deploy is held in memory: after a restart of `core` during a deploy it is not taken.
+- The drawing is read-only: a range is changed by editing its config, not by dragging machines.
+- Not built, and still done in Ludus itself: the VM console, users, groups and sharing a range or blueprint, blueprint sources, adding a template or role from local files, and roles for every user of the server.
+- Composing a range from an engagement's assets is not built.
+
+## Model choice
+
+**Proven:** The model lists are tested against stand-ins; Ollama's was read from a real server.
+
+**Not proven or not built:** The other lists come from documentation. Fixed lists age; AWS Bedrock has none. The Assistant tab's select has not been seen in the running app.
+
+- The Assistant tab offers each provider's own models (asked from the provider, or a fixed list for the Claude and Codex subscriptions) and a model that is not on the list is refused on save, for Raven and for the crows.
+- The lists are read from documentation and tested against stand-ins: only Ollama's has been read from a real server.
+- Z.ai and custom gateways document no model list, so one is tried and a model there may have to be saved as unverified; AWS Bedrock has no list here (it needs a signed AWS request).
+- The fixed lists age: a model released after them is refused until the list in `assistant.py` is updated.
+- `mythos` is kept as a Claude Code alias though Anthropic's alias table does not name it.
+- The Assistant tab's select has not been seen in the running app.
+
+## Web application surface
+
+**Proven:** `web_probe`, `web_map` and `web_request` are proven against a loopback HTTP server and a mocked transport.
+
+**Not proven or not built:** Not yet run against a real internal application. No recording proxy, browser automation, JavaScript rendering or authenticated crawling.
+
+- `web_probe`, `web_map` and `web_request` (MCP `web_inspect`, `core/src/turboharness/tools/web.py`) inspect internal HTTP/API endpoints: read-only fingerprinting (status, title, TLS subject/SANs/expiry, headers, auth schemes, SSO redirect targets), bounded GETs of an allowlisted metadata path set, and one governed request with an optional Depot credential (Bearer, Cookie, Basic or a named header).
+- Redirects are not followed by the HTTP client: each hop is re-checked against the plan's networks and a metadata hard-deny, and an out-of-scope hop is reported as `redirect_blocked_out_of_scope` and never sent.
+- What is not built: a recording HTTP proxy, browser automation or JavaScript rendering, multi-step/authenticated crawling, and any write beyond the one request an operator approves.
+- Proven against a loopback HTTP server and a mocked transport (`core/tests/test_web.py`, `test_web_e2e.py`), not yet against a real internal application; TLS details are best effort, and response bodies are capped at 512 KiB.
+
+## Share classification
+
+**Proven:** `snaffle` has run against Samba lab servers, and its NFS walk against one lab server.
+
+**Not proven or not built:** Never against a Windows file server or a real domain. Kerberos login, target discovery from the directory and DFS referrals are unit-tested only.
+
+- `snaffle` runs CORVUS's own classifier with Snaffler's rule set, and it has only ever run against Samba lab servers (`lab/snaffle/`), never against a Windows file server or a real domain.
+- A host that will not list its shares is asked for the well-known names instead (SYSVOL, NETLOGON, ADMIN$, C$ to Z$) and the error file says which were read, which exist and were refused, and which gave no answer; every other share on such a host stays unseen unless the plan names shares.
+- Over a share it does what Snaffler.exe does.
+- It also walks NFS exports (NFSv3, AUTH_SYS, CORVUS's own client), which pySnaffler needed an unlicensed library for; that has run against one user-space server in the lab (`nfs-ganesha`) and no other.
+- It can keep the files a rule hits, 20 files a plan and no size limit per file (Snaffler.exe caps a kept file at 10 MB): the job streams them into its hold on the runner, the engine seals each into the depot as a file of its own, and the engagement's file quota bounds the whole.
+- Account names can be looked for in files' text (Snaffler's -u).
+- A dry run opens no file (every file is judged by its name, extension and path) and a listing names every share, folder and file the walk saw: neither is Snaffler.exe's.
+- A Kerberos login (an AES key or a ticket) is built and has not yet run against a real domain.
+- An operator can give a plan rule files of their own (laid over Snaffler's set, or replacing it): they are the operator's, not Snaffler's and not vetted by CORVUS, they are checked when the plan is made against what the classifier implements (a rule that would never act is refused, not accepted), and a pattern that backtracks badly stalls the run until the job's timeout.
+- The assistant cannot give them.
+- Target discovery is built: `hosts_from_directory` takes file-server candidates from the collected directory (SMB/file SPNs, a file-server-like name or description, or a server OS; deduplicated and scope-filtered, each with a resolved address), and `--dfs` resolves MS-DFSC referrals, walking a resolved target share only when its server is already one of the plan's hosts and reporting a domain/DC referral rather than following it.
+- Both are unit-tested — directory fixtures and synthetic referral packets — and neither has yet run against a Windows domain or a real DFS namespace; a candidate without a resolved address is skipped, and a referral to a server outside the plan's hosts is refused.
+
+## Antigravity CLI runtime
+
+**Proven:** The restriction to the CORVUS tools is proven live at CLI 1.5.30, with stand-in tools, on one model.
+
+**Not proven or not built:** **Not shown to work for engagement work:** with CORVUS's real tools offered, every response was blocked by Antigravity's content safety filters. No run on a Gemini model. The restriction rests on CLI behaviour Google does not document.
+
+- The raven and the crows can run on Google's Antigravity CLI (`agy`, pinned to 1.5.30).
+- **It is not shown to work for engagement work.** On the one model tried (Claude Sonnet through Antigravity), offering CORVUS's real tools — all 79, or only the first five — had every response blocked by Antigravity's own content safety filters, on a harmless request, before any tool was called; the same run with two harmless stand-in tools went through.
+- CORVUS reports such a turn as failed, in the CLI's words; it does not reword its tools to get past a provider's filter.
+- Each blocked turn is tried five times by the CLI and spends the input tokens of each try (about 35,000 a try with the whole catalog listed).
+- Whether a Gemini model, or another plan, is treated the same is not known.
+- The restriction to the CORVUS tools was observed on that version, not promised by Google: the CLI has no documented switch that removes its built-in tools.
+- CORVUS starts it with an agent defined with no tools (which was seen to leave it the listed CORVUS tools and three built-ins that cannot act without a shell: `list_resources`, `read_resource`, `manage_task`), deny rules for commands, files and URLs, a hook that refuses every other tool name, and a check of the CLI's own event stream that ends the run, as denied, at the first step that is not a CORVUS tool.
+- That check is closed: besides a response and a CORVUS tool it lets by only the step kinds known to do nothing, and a kind this version was never seen to write ends the run like a foreign tool would (so a new kind in a later version stops runs, it does not pass unseen).
+- The deny rules do not cover web search or subagents, and the hook lets a call through when the hook itself fails, so the agent definition and the stream check are what carry the guarantee; the stream check acts after the CLI has announced a step, not before it.
+- For that reason CORVUS refuses to start any other version of the CLI until the proof has been run again on it (see [Moving the Antigravity CLI pin](architecture.md#moving-the-antigravity-cli-pin)).
+- Everything live was run in a throwaway container against a stand-in MCP server, on that one model: no run on a Gemini model, none against `core` itself or inside the Compose stack, none against a real engagement.
+- A conversation resumed after its run directory had been removed and written again kept its memory and its tools.
+- `agy` never runs in auto mode or with `--dangerously-skip-permissions`; an action it refuses because headless mode cannot ask is reported as denied even though the CLI exits 0 with status `SUCCESS`.
+- The sign-in from the GUI was run against the real CLI as far as a rejected code; a completed sign-in was done from a terminal.
+- The CLI keeps its own sign-in in the `th-assistant` volume (a Google OAuth token whose scope includes `cloud-platform`); CORVUS checks that the file is there and never opens it.
+- The CLI sends usage telemetry to Google on its own (`play.googleapis.com`), signed in or not.
+- A subscription run has no price: its tokens are reported and its cost is shown as unknown.
+- The models an account may use depend on the account, so the signed-in CLI is asked for them (`agy models`, which asks Google on the CLI's own sign-in) and a model is checked against that list; while the CLI is not signed in or cannot answer, a model typed in is saved as unverified after the operator confirms.
+- The format of that list was read from one account at 1.5.30.
+- An MCP server added to the CLI's own configuration in the volume would be offered to it beside CORVUS's, so the runtime reports itself not ready while one is there.
+
+## Build reproducibility
+
+**Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest.
+
+**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there.
+
+- Every base and lab image is pinned by digest.
+- `core`'s own Python dependencies are installed from the tracked `core/uv.lock` with `uv sync --frozen` (uv itself pinned to 0.13.15), and the Claude Code CLI is pinned to 2.1.332 instead of the `stable` channel.
+- The other tool environments are pinned in `core/Dockerfile` (Impacket 0.13.1, certipy-ad 5.1.0, mitm6 0.3.0, the krbrelayx commit; Codex rust-v0.177.3 and the Antigravity CLI 1.5.30 by archive digest).
+- Still floating: `apt` packages follow the distribution, so a rebuild can differ there.
+
+## No independent audit
+
+**Proven:** The enforcement is tested in this repository.
+
+**Not proven or not built:** It has not been reviewed by a third party.
+
+The enforcement the README describes is tested in this repository but has not been reviewed by a third party.

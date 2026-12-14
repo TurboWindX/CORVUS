@@ -652,7 +652,7 @@ def test_the_clis_environment_has_no_key_and_no_token_of_the_harness(tmp_path, m
 def test_the_image_pins_the_version_the_fence_was_proven_at():
     """Moving the pin in the Dockerfile fails here until AGY_PROVEN_VERSION is moved with it, and
     that constant is moved only after the proof has been run again on the new version
-    (core/scripts/agy_fence_check.py, README: Development)."""
+    (core/scripts/agy_fence_check.py, docs/architecture.md: Moving the Antigravity CLI pin)."""
     dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text(encoding="utf-8")
     (pinned,) = set(re.findall(r"antigravity-cli/(\d+\.\d+\.\d+)-\d+/linux-x64/cli_linux_x64\.tar\.gz", dockerfile))
     assert pinned == AGY_PROVEN_VERSION
