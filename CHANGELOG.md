@@ -118,6 +118,13 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Added
 
+- The README screenshots are taken by a script: `npm run screenshots` in `gui/` opens the GUI in
+  headless Chromium (Playwright, a development dependency) and answers every `/api` request from
+  `gui/screenshots/fixtures.ts`, an invented lab engagement, so no core runs and nothing of a
+  real network is in a picture. The fixtures are typed against the GUI's API types and are part
+  of the type check: a changed endpoint fails `npm run build` until they follow. A request with
+  no fixture, an error on the page or a view that did not render fails the run, and no picture
+  is replaced. Two runs give the same files byte for byte. The three pictures were retaken.
 - Two settings of the local models are made in the **Assistant** tab, where each was an
   environment variable and a restart. *Models on this machine* opens and closes the ports of a
   model server on the operator's own machine (Ollama, LM Studio, vLLM) in the assistant's
