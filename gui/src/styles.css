@@ -1775,6 +1775,8 @@ main.work {
 }
 
 .react-flow__controls-button {
+  /* @xyflow/react 13 ships its CSS in a layer, so the padding of our own buttons wins there and leaves no room for the icon */
+  padding: 4px;
   background: rgba(18, 14, 17, 0.9) !important;
   border-bottom-color: var(--line) !important;
   color: var(--muted) !important;

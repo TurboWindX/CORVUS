@@ -16,6 +16,7 @@ import {
 const ROW = 52;
 const GAP = 22;
 const FRESH_MS = 12000; // how long a node that just appeared stays highlighted
+const FIT_PADDING = "10%"; // room left on each side when the graph is fitted, so the toolbar covers no node
 
 const DOING: Record<string, string> = {
   host_discovery: "looking for live hosts",
@@ -421,7 +422,8 @@ export function LiveGraph({
     setNodes(flow.nodes.map((node) => ({ ...node, position: moved.current.get(node.id) ?? node.position, selected: node.id === selected })));
   }, [flow, selected, setNodes]);
 
-  const FIT = { duration: 300, padding: 0.24, maxZoom: 1.0 } as const;
+  // @xyflow/react 13 reads a number as pixels (0.24 was no margin at all): a share of the canvas is a string.
+  const FIT = { duration: 300, padding: FIT_PADDING, maxZoom: 1.0 } as const;
   const hosts = data?.nodes.filter((node) => node.kind === "host").length ?? 0;
   const expandedKey = [...expandedHosts].sort().join(",");
   const layoutSig = `${flow.nodes.length}:${viewMode}:${expandedKey}`;
@@ -449,7 +451,7 @@ export function LiveGraph({
       const now = `${Math.round(width)}x${Math.round(height)}`;
       if (known && known !== now) {
         clearTimeout(timer);
-        timer = setTimeout(() => void flowRef.current?.fitView({ duration: 250, padding: 0.24, maxZoom: 1.0 }), 150);
+        timer = setTimeout(() => void flowRef.current?.fitView({ duration: 250, padding: FIT_PADDING, maxZoom: 1.0 }), 150);
       }
       known = now;
     });
@@ -564,7 +566,7 @@ export function LiveGraph({
                 flowRef.current = instance;
               }}
               fitView
-              fitViewOptions={{ padding: 0.24, maxZoom: 1.0 }}
+              fitViewOptions={{ padding: FIT_PADDING, maxZoom: 1.0 }}
               forceColorMode="dark"
               proOptions={{ hideAttribution: false }}
               onNodeClick={(_, clicked) => {

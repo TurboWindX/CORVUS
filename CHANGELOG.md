@@ -7,6 +7,11 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Fixed
 
+- The Workspace graph fitted itself to the very edge of its canvas, with the top host under
+  the toolbar, and the zoom buttons showed icons too small to read. Both came with
+  @xyflow/react 13: it reads a numeric `fitView` padding as pixels where 12 read a share (so
+  `0.24` became no margin), and it ships its CSS in a layer, which let the padding of our own
+  buttons through. The padding is now `10%` of the canvas and the buttons have theirs back.
 - A code review of the whole tree (2026-12-14) found these, now closed. A crow that left out
   its token was served by `/mcp` as the brain when `TH_MCP_TOKEN` was not set: core now makes a
   token of its own, hands it to the brain with each turn, and refuses a call with no token while
