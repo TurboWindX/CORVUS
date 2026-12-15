@@ -7,6 +7,12 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Fixed
 
+- The Evidence page wrote the line of a plan as if every plan were a network scan: a plan of
+  another playbook read "adcs_exploit on 10.42.10.10 (, , ports)", and a finished step of
+  another tool read "up, open ports, output from runner". A plan now names its transport,
+  profile and ports only when it recorded them, and a step that counted no hosts shows what
+  its tool recorded. Seen while taking the README pictures; checked in the picture of the
+  Evidence page, with records shaped as the core writes them, not against a running core.
 - The Workspace graph fitted itself to the very edge of its canvas, with the top host under
   the toolbar, and the zoom buttons showed icons too small to read. Both came with
   @xyflow/react 13: it reads a numeric `fitView` padding as pixels where 12 read a share (so

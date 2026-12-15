@@ -2,14 +2,24 @@ import { api, Evidence, EvidenceRecord, usePoll } from "./api";
 
 const text = (value: unknown) => (Array.isArray(value) ? value.join(", ") : String(value ?? ""));
 
+/** A record's fields as "key: value" pairs, for what has no sentence of its own. */
+const fields = (payload: EvidenceRecord["payload"], skip: string[] = []) =>
+  Object.entries(payload)
+    .filter(([key]) => !skip.includes(key))
+    .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`)
+    .join(" · ");
+
 /** One readable line per record. The full record stays one click away. */
 function summary({ kind, payload: p }: EvidenceRecord): string {
   const where = [p.plan, p.step].filter(Boolean).join(" / ");
   switch (kind) {
     case "core_started":
       return `version ${text(p.version)}, runner ${p.reachable ? "reachable" : "not reachable"}`;
-    case "plan_created":
-      return `${where}: ${text(p.playbook)} on ${text(p.requested)} (${text(p.transport)}, ${text(p.profile)}, ${text(p.ports)} ports) → ${text(p.status).replace("_", " ")}`;
+    case "plan_created": {
+      // Only a scan plan records a transport, a profile and ports.
+      const how = [text(p.transport), text(p.profile), p.ports ? `${text(p.ports)} ports` : ""].filter(Boolean).join(", ");
+      return `${where}: ${text(p.playbook)} on ${text(p.requested)}${how ? ` (${how})` : ""} → ${text(p.status).replace("_", " ")}`;
+    }
     case "plan_approved":
     case "plan_rejected":
       return where;
@@ -22,7 +32,10 @@ function summary({ kind, payload: p }: EvidenceRecord): string {
     case "step_part":
       return `${where}: sweep part ${text(p.part)} of ${text(p.of)}, ${text(p.hosts_up)} up`;
     case "step_finished":
-      return `${where}: ${text(p.hosts_up)} up, ${text(p.open_ports)} open ports, output from ${text(p.source)}`;
+      // A scan step counts hosts and ports; a step of any other tool records what that tool found.
+      return p.hosts_up === undefined
+        ? `${where}: ${fields(p, ["plan", "step"])}`
+        : `${where}: ${text(p.hosts_up)} up, ${text(p.open_ports)} open ports, output from ${text(p.source)}`;
     case "finding_proposed":
       return `${text(p.finding)}: ${text(p.title)} (${text(p.severity)}) on ${text(p.asset)}`;
     case "finding_decided":
@@ -61,9 +74,7 @@ function summary({ kind, payload: p }: EvidenceRecord): string {
     case "harness_issues_acknowledged":
       return `${text(p.count)} issue(s) acknowledged`;
     default:
-      return Object.entries(p)
-        .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`)
-        .join(" · ");
+      return fields(p);
   }
 }
 
