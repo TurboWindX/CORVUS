@@ -404,12 +404,16 @@ CORVUS builds on ideas, research, and open-source tooling from across the securi
 - **[Impacket](https://github.com/fortra/impacket)** (Fortra) — `ntlmrelayx.py`, Kerberos, delegation, DACL, and secrets extraction tooling.
 - **[Certipy](https://github.com/ly4k/Certipy)** ([@ly4k](https://github.com/ly4k)) — Active Directory Certificate Services enumeration and exploitation.
 - **[BloodHound CE](https://github.com/SpecterOps/BloodHound)** (SpecterOps) & **[bloodhound-ce-python](https://github.com/dirkjanm/BloodHound.py)** ([@dirkjanm](https://github.com/dirkjanm)) — Active Directory attack-path collection and graph model.
-- **[krbrelayx](https://github.com/dirkjanm/krbrelayx)** & **[adidnsdump](https://github.com/dirkjanm/adidnsdump)** ([@dirkjanm](https://github.com/dirkjanm)) — Kerberos relay and AD-integrated DNS tooling.
+- **[krbrelayx](https://github.com/dirkjanm/krbrelayx)**, **[adidnsdump](https://github.com/dirkjanm/adidnsdump)** & **[mitm6](https://github.com/dirkjanm/mitm6)** ([@dirkjanm](https://github.com/dirkjanm)) — Kerberos relay, AD-integrated DNS, and DHCPv6/WPAD poisoning tooling.
 - **[pyGPOAbuse](https://github.com/Hackndo/pyGPOAbuse)** ([@Hackndo](https://github.com/Hackndo)) — Group Policy Object abuse from Linux.
 - **[Responder](https://github.com/lgandx/Responder)** ([@lgandx](https://github.com/lgandx)) — LLMNR/NBT-NS/mDNS listener and capture tooling.
 - **[Ligolo-ng](https://github.com/nicocha30/ligolo-ng)** ([@nicocha30](https://github.com/nicocha30)) — userland TUN pivoting without proxychains.
 - **[Snaffler](https://github.com/SnaffCon/Snaffler)** (SnaffCon) — its default rule set is what classifies shares. It is GPL-3.0 data, vendored at commit `50ed783` with Snaffler's licence file and a NOTICE (`core/src/turboharness/rules/snaffler/`); the engine that applies it is CORVUS's own (`turboharness/shareclass.py`). pySnaffler, used for a time, is no longer in the runner image.
 - **[Hashcat](https://hashcat.net/hashcat/)** — offline password cracking.
-- **[GOAD](https://github.com/Orange-Cyberdefense/GOAD)** (Orange Cyberdefense) & **[Ludus](https://ludus.cloud/)** — Active Directory cyber-range environments used to test and validate CORVUS end-to-end.
+- **[Ludus](https://gitlab.com/badsectorlabs/ludus)** ([ludus.cloud](https://ludus.cloud/), Bad Sector Labs) & **[ludus-skills](https://gitlab.com/badsectorlabs/ludus-skills)** — Proxmox cyber-range automation integrated into the **Lab** tab and workspace skills.
+- **[GOAD](https://github.com/Orange-Cyberdefense/GOAD)** (Orange Cyberdefense) — Active Directory cyber-range environment used to test and validate CORVUS end-to-end.
+- **[The Hacker Recipes](https://thehacker.recipes/)** ([GitHub](https://github.com/The-Hacker-Recipes/The-Hacker-Recipes)) — internal/AD tradecraft reference shaping CORVUS's playbook surface and optional local mirror.
+- **[MITRE ATT&CK](https://attack.mitre.org/)**, **[MITRE CWE](https://cwe.mitre.org/)**, & **[OWASP WSTG](https://github.com/OWASP/wstg)** (CC-BY-SA-4.0) — structured taxonomy pack backing finding references (`core/src/turboharness/knowledge/data/NOTICE`).
 - **[CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)** & **[FIRST EPSS](https://www.first.org/epss/)** — vulnerability prioritization feeds powering the **Advisories** tab.
+- **[Ollama](https://github.com/ollama/ollama)** & **[React Flow](https://reactflow.dev/)** — bundled local model runtime and interactive topology/lab graph engine.
 
