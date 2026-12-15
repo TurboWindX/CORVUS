@@ -8,6 +8,7 @@
 gui/node_modules
 gui/dist
 data
+snaffler_downloads/
 .git
 **/.git
 BRAINSTORM.md
@@ -60,6 +61,7 @@ COVERAGE_GAPS.md
 DISCUSSION_*.md
 ARTEX_LESSONS.md
 HARNESS_AUDIT.md
+CODE_REVIEW.md
 TEST_LABS.md
 NEON_NOTES/
 TASKS_FOR_NEON*.md

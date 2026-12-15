@@ -299,10 +299,10 @@ async def approve_pivot(
         raise PlaybookError(f"unknown pivot: {pivot_id}")
     if session.status is not PivotStatus.pending_approval:
         raise PlaybookError(f"pivot {pivot_id} is {session.status.value}, not pending_approval")
-    if session.kind is PivotKind.ssh:
-        return await _approve_ssh(harness, session, operator, host_key)
     if harness.store.kill_switch:
         raise PlaybookError("kill switch is engaged; release it before starting a pivot")
+    if session.kind is PivotKind.ssh:
+        return await _approve_ssh(harness, session, operator, host_key)
     if session.hop and not (agent_fingerprint or "").strip():
         raise PlaybookError(
             "approve with agent_fingerprint: the certificate fingerprint the agent printed where it "
@@ -595,12 +595,20 @@ async def stop_pivot(harness, pivot_id: str, operator: str, reason: str = "stopp
 
 async def stop_all(harness, operator: str, reason: str = "kill switch") -> int:
     """Teardown all live pivots on gate and mark persisted sessions stopped."""
-    with contextlib.suppress(GateClientError):
-        await harness.pivot_ssh.stop_all()  # every SSH session on a jump host, before anything else
-    with contextlib.suppress(GateClientError):
-        await harness.gate.stop_all()
     live = harness.pivots.live()
+    ssh_failed = gate_failed = False
+    try:
+        await harness.pivot_ssh.stop_all()
+    except Exception:
+        ssh_failed = bool(harness.settings.pivot_ctl_sock or any(s.kind is PivotKind.ssh for s in live))
+    try:
+        await harness.gate.stop_all()
+    except Exception:
+        gate_failed = bool(harness.settings.gate_ctl_sock or live)
     for session in live:
+        if gate_failed or (session.kind is PivotKind.ssh and ssh_failed):
+            session.note = "Shutdown unconfirmed. Retry the kill switch."
+            continue
         session.status = PivotStatus.stopped
         session.stopped_at = _now()
         session.note = reason
@@ -611,6 +619,8 @@ async def stop_all(harness, operator: str, reason: str = "kill switch") -> int:
         )
     if live:
         harness.pivots.save()
+    if gate_failed or ssh_failed:
+        raise GateClientError("pivot shutdown unconfirmed")
     return len(live)
 
 
@@ -717,7 +727,7 @@ async def sync_and_renew(harness, *, renew: bool = True) -> list[PivotSession]:
         if live.get("agent_info") != session.agent_info:
             session.agent_info = dict(live.get("agent_info") or {})
             changed = True
-        if renew:
+        if renew and not harness.store.kill_switch:
             with contextlib.suppress(GateClientError):
                 await harness.gate.renew_pivot(session.id, lease_ttl_s=DEFAULT_LEASE_TTL_S)
     if changed:

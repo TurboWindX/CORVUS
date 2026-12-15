@@ -9,6 +9,12 @@ from turboharness.models import PlanStatus
 from turboharness.proposer import MAX_PER_HOUR, Proposer
 
 
+def test_nudge_token_rejects_untrusted_prose_and_multiline_input():
+    assert Proposer._safe_token(" Design_1 ") == "Design_1"
+    for value in ("one two", "first\nsecond", "x" * 121, None):
+        assert Proposer._safe_token(value, "safe") == "safe"
+
+
 class Fixture:
     def __init__(self, path, **options):
         self.now = 100.0
@@ -23,6 +29,7 @@ class Fixture:
         harness = SimpleNamespace(
             dir=path, store=self.store, evidence=SimpleNamespace(append=lambda *args: self.audit.append(args)),
             autonomy=SimpleNamespace(budget_status=lambda usage: {"exceeded": False}),
+            record_murder_views=lambda state: state,
         )
         self.scheduler = Proposer(harness, self.call, clock=lambda: self.now, **options)
         self.scheduler.operator_arrived()

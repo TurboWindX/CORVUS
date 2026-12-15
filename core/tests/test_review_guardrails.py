@@ -1,0 +1,235 @@
+"""Policy and isolation guarantees across service boundaries. No external services."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from test_api import client, sign_in
+from test_autonomy import req
+from turboharness.engagements import EngagementError, dump_scope_yaml, resolve_engagement_dir
+from turboharness.models import PlanStatus
+from turboharness.pivot_models import PivotKind, PivotStatus
+from turboharness.playbooks import pivot_session, relay_session
+from turboharness.playbooks.engine import PlaybookError
+from turboharness.policy.scope import ActionClass, ScopeConfig, Verdict, load_scope
+from turboharness.relay_models import RelayStatus
+from turboharness.service import Harness
+from turboharness.store import Store
+
+
+@pytest.fixture
+def multi(settings, tmp_path):
+    return settings.model_copy(update={"engagements_dir": tmp_path / "scopes"})
+
+
+def test_scope_round_trip_and_gui_edit(multi, runner):
+    h = Harness(multi, runner)
+    original = {
+        "engagement": "other",
+        "egress": {"dns": ["10.0.0.53"]},
+        "matrix": {"in_scope": {"passive": "deny"}, "unknown": {"active_safe": "deny"}},
+        "third_party_infra": {"cidrs": ["192.0.2.0/24"]},
+        "lockout": {"local_accounts": {"threshold": 3, "window_minutes": 10}},
+    }
+    cfg, directory = h.manager.import_yaml(yaml.safe_dump(original), activate=True)
+    assert yaml.safe_load(dump_scope_yaml(cfg))["matrix"] == original["matrix"]
+    assert load_scope(directory / "scope.yaml") == cfg
+    form = h.manager.read_detail()["config"]
+    del form["egress"]["dns"], form["third_party_infra"], form["lockout"]
+    h.manager.save_config(form)
+    assert h.config == cfg
+    assert h.config.matrix["in_scope"]["passive"] is Verdict.deny
+    assert "matrix" not in yaml.safe_load(dump_scope_yaml(ScopeConfig(engagement="defaults")))
+
+
+def test_malformed_existing_policy_is_never_overwritten(multi, runner):
+    h = Harness(multi, runner)
+    h.scope_path.write_text("matrix: [", encoding="utf-8")
+    with pytest.raises(EngagementError, match="refusing to overwrite"):
+        h.manager.save_config({"engagement": h.scope_path.parent.name})
+    assert h.scope_path.read_text(encoding="utf-8") == "matrix: ["
+
+
+def test_rejected_switch_preserves_files_and_binding(multi, runner):
+    c = client(multi, runner)
+    sign_in(c)
+    h = c.harness
+    original = h.scope_path
+    before = original.read_bytes()
+    h.manager.save_config({"engagement": "other"}, create=True)
+    h.store.plans["p"] = SimpleNamespace(id="p", status=PlanStatus.running)
+    for path, body in (
+        ("/other/select", {}),
+        ("", {"config": {"engagement": h.config.engagement}}),
+        ("/import", {"yaml": "engagement: new", "activate": True}),
+    ):
+        response = c.post("/api/engagements" + path, json=body, headers={"X-Operator-Token": c.token})
+        assert response.status_code == 400 and "running plans" in response.text
+        assert resolve_engagement_dir(multi) == original.parent == h.scope_path.parent
+        assert original.read_bytes() == before
+    assert not (multi.engagements_dir / "new").exists()
+
+
+@pytest.mark.parametrize("kind", ["pivots", "relays"])
+def test_live_sessions_block_switches(multi, runner, monkeypatch, kind):
+    h = Harness(multi, runner)
+    monkeypatch.setattr(getattr(h, kind), "live", lambda: [object()])
+    with pytest.raises(EngagementError, match="live"):
+        h.manager.save_config({"engagement": "other"}, activate=True)
+    assert resolve_engagement_dir(multi) == h.scope_path.parent
+
+
+def test_failure_loading_next_store_preserves_active_binding(multi, runner, monkeypatch):
+    h = Harness(multi, runner)
+    h.manager.save_config({"engagement": "other"})
+    original = h.scope_path, h.store, h.evidence
+
+    def fail(*args):
+        raise OSError("simulated disk failure")
+
+    monkeypatch.setattr("turboharness.service.Store", fail)
+    with pytest.raises(OSError):
+        h.manager.select_active("other")
+    assert original == (h.scope_path, h.store, h.evidence)
+    assert resolve_engagement_dir(multi) == h.scope_path.parent
+
+
+def test_switch_discards_pending_notifications_and_preserves_destination_pause(multi, runner):
+    c = client(multi.model_copy(update={"assistant_url": "http://assistant.invalid"}), runner)
+    sign_in(c)
+    h, proposer = c.harness, c.app.state.proposer
+    proposer.set_enabled(False)
+    old = proposer._file
+    saved = old.read_bytes()
+    proposer._finished.append("old")
+    proposer._crow_news.append(("old", {}))
+    h.manager.save_config({"engagement": "other"})
+    headers = {"X-Operator-Token": c.token}
+    assert c.post("/api/engagements/other/select", headers=headers).status_code == 200
+    assert proposer._file.parent == h.dir and proposer.enabled
+    assert not proposer._finished and not proposer._crow_news
+    proposer.set_enabled(True)
+    assert old.read_bytes() == saved
+    assert c.post(f"/api/engagements/{old.parent.name}/select", headers=headers).status_code == 200
+    assert not proposer.enabled
+
+
+@pytest.mark.parametrize("change", ["partial", "deny"])
+def test_mandate_requires_current_permission_for_every_piece(settings, runner, change):
+    h = Harness(settings, runner)
+    h.autonomy.set_level(2, "operator")
+    h.autonomy.create(req(), "operator")
+    action = SimpleNamespace(action_class=ActionClass.active_safe, playbook="network_scan",
+                             targets=["10.213.77.128/25"], decided_by=None)
+    action.decided_by, _ = h.autonomy.decide(action)
+    assert action.decided_by and h.autonomy.still_valid(action) is None
+    doc = yaml.safe_load(h.scope_path.read_text(encoding="utf-8"))
+    if change == "partial":
+        doc["in_scope"]["cidrs"] = ["10.213.77.128/26"]
+    else:
+        doc["matrix"] = {"in_scope": {"active_safe": "deny"}}
+    h.scope_path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    h._scope_mtime = -1  # force reload even on filesystems with coarse timestamps
+    assert h.autonomy.decide(action)[0] is None
+    assert "current scope" in h.autonomy.still_valid(action)
+
+
+def test_lab_mandate_cannot_follow_a_change_to_client_mode(multi, runner):
+    h = Harness(multi, runner)
+    h.manager.save_config({"engagement": "other", "kind": "lab", "in_scope": {"cidrs": ["10.213.77.0/24"]}},
+                          activate=True)
+    h.autonomy.set_level(3, "operator")
+    mandate = h.autonomy.create(req(), "operator")
+    action = SimpleNamespace(action_class=ActionClass.active_safe, playbook="network_scan",
+                             targets=["10.213.77.128/25"], decided_by=f"mandate:{mandate.id}")
+    assert h.autonomy.still_valid(action) is None
+    h.manager.save_config({**h.manager.read_detail()["config"], "kind": "client"})
+    assert h.autonomy.status()["level"] == 2
+    assert h.autonomy.decide(action)[0] is None
+    assert "kind changed" in h.autonomy.still_valid(action)
+
+
+def test_shutdown_blocks_before_first_await_and_continues_on_error(settings, runner, monkeypatch):
+    h = Harness(settings, runner)
+    seen = []
+
+    async def failed(*args, **kwargs):
+        seen.append((h.store.kill_switch, Store(h.dir / "state.json").kill_switch, h.stopping))
+        raise OSError("sensitive service detail")
+
+    async def cancelled():
+        seen.append("cancelled")
+
+    monkeypatch.setattr(pivot_session, "stop_all", failed)
+    monkeypatch.setattr(runner, "cancel_all", cancelled)
+    errors = asyncio.run(h.kill("operator"))
+    assert seen == [(True, True, True), "cancelled"]
+    assert errors == ["pivots"] and h.store.kill_switch and not h.stopping
+    records = h.evidence.read()
+    assert any(r["kind"] == "kill_switch_error" for r in records)
+    assert "sensitive service detail" not in str(records)
+
+
+def test_shutdown_blocks_pending_approvals(settings, runner, monkeypatch):
+    h = Harness(settings, runner)
+    h.store.kill_switch = True
+    pending = SimpleNamespace(status=PivotStatus.pending_approval, kind=PivotKind.ssh)
+    monkeypatch.setattr(h.pivots, "get", lambda _: pending)
+    with pytest.raises(PlaybookError, match="kill switch"):
+        asyncio.run(pivot_session.approve_pivot(h, "p", "operator"))
+    monkeypatch.setattr(h.relays, "get", lambda _: SimpleNamespace(status=RelayStatus.pending_approval))
+    with pytest.raises(PlaybookError, match="kill switch"):
+        asyncio.run(relay_session.approve_relay(h.playbooks, h.relays, "r", "operator"))
+
+
+def test_reports_and_spend_survive_restart_without_crossing_engagements(multi, runner):
+    h = Harness(multi, runner)
+    first = h.config.engagement
+    mid, ids, _, _ = h.crows.mint_murder(
+        [{"name": "audit", "brief": "review", "tools": ["scope_check"]}], {"scope_check"}
+    )
+    row = {"id": ids["audit"], "murder_id": mid, "status": "running"}
+    h.record_murder_views({"crows": [row]})
+    with pytest.raises(EngagementError, match="workers"):
+        h.manager.save_config({"engagement": "other"}, activate=True)
+    h = Harness(multi, runner)
+    done = dict(row, status="done", cost_usd=0.75, report="private")
+    response = {"murders": [mid], "ended": 1, "crows": [done]}
+    assert h.record_murder_views(response)["ended"] == 1
+    h.record_murder_views({"crows": [row]})  # late, stale poll
+    h = Harness(multi, runner)
+    h.record_murder_views(response)
+    assert h.store.usage["crow_cost_usd"] == 0.75 and h.store.usage["crow_runs"] == 1
+    assert sum(e["kind"] == "crow_finished" for e in h.evidence.read()) == 1
+
+    h.manager.save_config({"engagement": "other"}, activate=True)
+    assert h.record_murder_views(response) == {"murders": 0, "active": 0, "queued": 0, "ended": 0, "crows": []}
+    assert not h.store.murders and not h.store.usage["crow_runs"]
+    assert not any(e["kind"] == "crow_finished" for e in h.evidence.read())
+    h.manager.select_active(first)
+    h.record_murder_views(response)
+    assert h.store.usage["crow_runs"] == 1
+
+
+def test_failed_shutdown_remains_visible_and_retryable(settings, runner, monkeypatch):
+    c = client(settings, runner)
+    sign_in(c)
+    headers = {"X-Operator-Token": c.token}
+    calls = []
+
+    async def cancel():
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("simulated outage")
+
+    monkeypatch.setattr(runner, "cancel_all", cancel)
+    first = c.post("/api/killswitch", json={"engaged": True}, headers=headers)
+    assert first.json() == {"kill_switch": True, "shutdown_errors": ["jobs"]}
+    assert Store(c.harness.dir / "state.json").shutdown_errors == ["jobs"]
+    assert c.get("/api/engagement").json()["shutdown_errors"] == ["jobs"]
+    assert c.post("/api/killswitch", json={"engaged": False}, headers=headers).status_code == 409
+    second = c.post("/api/killswitch", json={"engaged": True}, headers=headers)
+    assert second.json() == {"kill_switch": True} and len(calls) == 2
+    assert not Store(c.harness.dir / "state.json").shutdown_errors

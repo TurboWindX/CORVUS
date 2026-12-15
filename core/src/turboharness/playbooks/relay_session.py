@@ -330,6 +330,8 @@ async def approve_relay(engine, relay_store, session_id: str, operator: str) -> 
         raise PlaybookError("unknown relay session")
     if session.status is not RelayStatus.pending_approval:
         raise PlaybookError(f"relay session is {session.status.value}, not pending approval")
+    if engine.store.kill_switch:
+        raise PlaybookError("kill switch is engaged")
     session.decided_by = operator
     await _bring_up(engine, relay_store, session, operator)
     return session
@@ -776,20 +778,31 @@ async def stop_all(engine, relay_store, runner) -> list[str]:
     a live backdoor on the target network, so this runs before any mandate bookkeeping and ingests
     each session's loot as it goes. Returns the session ids it stopped."""
     stopped: list[str] = []
+    failed = []
     for session in relay_store.live():
-        payload: dict = {}
-        if session.runner_sid:
+        try:
+            payload = await runner.relay_stop(session.runner_sid) if session.runner_sid else {}
+        except Exception:
+            session.note = "Shutdown unconfirmed. Retry the kill switch."
+            failed.append(session.id)
+            continue
+        finally:
             try:
-                payload = await runner.relay_stop(session.runner_sid)
-            except Exception:  # a dead/unreachable runner must not stop us tearing the rest down
-                payload = {}
-        await _remove_pivot_listener(engine, session, "kill-switch")
+                if not await _remove_pivot_listener(engine, session, "kill-switch"):
+                    failed.append(session.id)
+            except Exception:
+                failed.append(session.id)
         _close_mitm6(session)
-        _ingest(engine, session, payload)
+        try:
+            _ingest(engine, session, payload)
+        except Exception:
+            failed.append(session.id)
         session.status = RelayStatus.stopped
         session.note = (session.note + " | stopped by kill switch").strip(" |")
         stopped.append(session.id)
     relay_store.save()
     if stopped:
         engine.evidence.append("relay_kill_switch", {"stopped": stopped}, operator="kill-switch")
+    if failed:
+        raise RuntimeError("relay shutdown incomplete")
     return stopped

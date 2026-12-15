@@ -7,7 +7,7 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
-from .policy.scope import ActionClass, Partition
+from .policy.scope import ActionClass, EngagementKind, Partition
 from .tools.netexec import ReconSpec
 from .tools.nmap import NmapMode, NmapRequest, PortRange, Profile
 from .tools.sharphound import CollectionSpec
@@ -90,6 +90,7 @@ class Mandate(BaseModel):
     """Approval given in advance by the operator, with hard bounds."""
 
     id: str
+    engagement_kind: EngagementKind | None = None  # older records predate kind tracking
     name: str
     targets: list[str]
     playbooks: list[str]

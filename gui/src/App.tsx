@@ -290,6 +290,8 @@ export function App() {
   };
 
   const killed = engagement.data?.kill_switch ?? false;
+  const stopping = engagement.data?.stopping ?? false;
+  const shutdownErrors = engagement.data?.shutdown_errors ?? [];
   const signedIn = auth.data?.authenticated ?? false;
   const refreshAuth = () => void auth.refresh();
   const planList = plans.data ?? [];
@@ -430,22 +432,27 @@ export function App() {
           <button
             type="button"
             className={killed ? "kill engaged" : "kill"}
-            disabled={!signedIn}
+            disabled={!signedIn || stopping}
             title={signedIn ? "" : "Log in to use the kill switch"}
             onClick={() =>
               act(async () => {
-                await api("/killswitch", { engaged: !killed });
+                await api("/killswitch", {
+                  engaged: !killed || shutdownErrors.length > 0,
+                });
                 await engagement.refresh();
               })
             }
           >
-            {killed ? "Kill switch ON · release" : "Kill switch"}
+            {stopping ? "Stopping…" : killed && shutdownErrors.length ? "Retry shutdown" : killed ? "Kill switch ON · release" : "Kill switch"}
           </button>
         </div>
       </header>
 
       {engagement.error && <div className="banner error">Core unreachable: {engagement.error}</div>}
-      {killed && <div className="banner error">Kill switch engaged. Every action is denied.</div>}
+      {killed && <div className="banner error">Kill switch engaged. New actions are blocked.</div>}
+      {killed && !stopping && shutdownErrors.length > 0 && (
+        <div className="banner error" role="alert">Shutdown incomplete for {shutdownErrors.join(", ")}.</div>
+      )}
       {egress?.problem && (
         <div className="banner error">Egress lock: nothing can be sent. {egress.problem}</div>
       )}

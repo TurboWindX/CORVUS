@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 from .evidence.log import EvidenceLog
 from .models import Mandate
 from .murder import current_crow
-from .policy.scope import ActionClass, EngagementKind, ScopeEngine, Tier
+from .policy.scope import ActionClass, EngagementKind, ScopeEngine, Tier, Verdict
 from .store import Store
 from .tools.nmap import Profile
 
@@ -94,11 +94,7 @@ LEVELS: dict[int, tuple[str, ActionClass | None, str]] = {
 DEFAULT_LEVEL = 1
 MAX_HOURS = {EngagementKind.client: 24, EngagementKind.lab: 168, EngagementKind.ctf: 168}
 
-_L3_CLIENT_LOCK = (
-    "L3 is locked on client engagements for now: the assistant does not yet run in its "
-    "own isolated container and the runner has no network-level egress filter. "
-    "It is available on lab and ctf engagements."
-)
+_L3_CLIENT_LOCK = "L3 is locked on client engagements. It is available on lab and CTF engagements."
 
 
 class AutonomyError(ValueError):
@@ -135,7 +131,10 @@ class AutonomyService:
 
     @property
     def level(self) -> int:
-        return self.store.autonomy_level
+        level = self.store.autonomy_level
+        while level > 0 and self.lock(level):
+            level -= 1
+        return level
 
     @property
     def kind(self) -> EngagementKind:
@@ -177,14 +176,8 @@ class AutonomyService:
             "plans_left": None if mandate.unlimited else max(0, mandate.max_plans - mandate.plans_used),
         }
 
-    def _effective_level(self) -> int:
-        level = self.level
-        while level > 0 and self.lock(level):
-            level -= 1
-        return level
-
     def create(self, request: MandateRequest, operator: str) -> Mandate:
-        eff = self._effective_level()
+        eff = self.level
         ceiling = LEVELS[eff][1]
         if eff < 2 or ceiling is None:
             raise AutonomyError(
@@ -242,6 +235,7 @@ class AutonomyService:
         now = self.clock()
         mandate = Mandate(
             id=f"m-{uuid.uuid4().hex[:8]}",
+            engagement_kind=kind,
             name=request.name.strip(),
             targets=targets,
             playbooks=list(dict.fromkeys(request.playbooks)),
@@ -282,7 +276,7 @@ class AutonomyService:
         or revoking this one. The scope policy is not relaxed: the mandate only ever covers in-scope
         targets, and each plan still contains only what scope allows. Destructive actions are never
         covered, at any level."""
-        eff = self._effective_level()
+        eff = self.level
         ceiling = LEVELS[eff][1]
         if eff < 2 or ceiling is None:
             raise AutonomyError(
@@ -312,6 +306,7 @@ class AutonomyService:
         now = self.clock()
         mandate = Mandate(
             id=f"m-{uuid.uuid4().hex[:8]}",
+            engagement_kind=self.kind,
             name=f"Unattended run (L{self.level})",
             targets=targets,
             playbooks=playbooks,
@@ -365,6 +360,25 @@ class AutonomyService:
 
     # -- decisions -----------------------------------------------------------
 
+    def _live_scope_error(self, mandate: Mandate, action_class: ActionClass, targets: list[str]) -> str | None:
+        """A signed range cannot confer permission outside the current scope."""
+        scope = self._scope()
+        kind = scope.config.kind
+        if mandate.engagement_kind is not None and mandate.engagement_kind is not kind:
+            return "engagement kind changed since this mandate was signed"
+        if kind is EngagementKind.client and len(mandate.roe_reference.strip()) < 3:
+            return "client mandate requires a rules-of-engagement reference"
+        if not targets:
+            return "no targets to authorize"
+        for target in targets:
+            try:
+                pieces = scope.partition(target, action_class).pieces
+            except ValueError:
+                return "invalid mandate target"
+            if not pieces or any(p.tier is not Tier.in_scope or p.verdict is Verdict.deny for p in pieces):
+                return f"{target} is not permitted by the current scope"
+        return None
+
     def _mismatch(self, mandate: Mandate, action_class, playbook, targets, profile) -> str | None:
         """Why an action with these fields is not covered by this mandate, or None when it is."""
         state = self.state(mandate)
@@ -379,6 +393,8 @@ class AutonomyService:
         allowed = list(ipaddress.collapse_addresses(ipaddress.ip_network(t) for t in mandate.targets if ":" not in t)) + list(
             ipaddress.collapse_addresses(ipaddress.ip_network(t) for t in mandate.targets if ":" in t)
         )
+        if error := self._live_scope_error(mandate, action_class, targets):
+            return error
         for target in targets:
             net = ipaddress.ip_network(target)
             if not any(a.version == net.version and net.subnet_of(a) for a in allowed):
@@ -411,7 +427,7 @@ class AutonomyService:
             return None, waiting + "kill switch is engaged."
         if _is_operator_only(playbook):
             return None, waiting + f"{playbook} always requires direct operator approval (never covered by a mandate)."
-        eff = self._effective_level()
+        eff = self.level
         name, ceiling, _ = LEVELS[eff]
         if ceiling is None or RANK[action_class] > RANK[ceiling]:
             return None, (
@@ -459,7 +475,12 @@ class AutonomyService:
             return f"{action.decided_by} was revoked; plan stopped"
         if mandate.expires is not None and self.clock() >= mandate.expires:
             return f"{action.decided_by} expired; plan stopped"
-        return None
+        if self.store.kill_switch:
+            return "kill switch is engaged"
+        ceiling = LEVELS[self.level][1]
+        if ceiling is None or RANK[action.action_class] > RANK[ceiling]:
+            return "current autonomy level no longer permits this action"
+        return self._live_scope_error(mandate, action.action_class, action.targets)
 
     # -- engagement spend / turn budgets -------------------------------------
 
@@ -508,34 +529,33 @@ class AutonomyService:
         self.evidence.append("budget_updated", dict(self.store.budget), operator=operator)
         return self.budget_status()
 
-    def record_crow_usage(self, *, cost_usd: float = 0.0, usage: dict | None = None) -> dict:
-        """Add one finished crow's actual API spend/usage into engagement totals (separate from brain)."""
+    @staticmethod
+    def add_crow_usage(totals: dict, *, cost_usd: float, usage: dict | None) -> None:
+        """Accumulate usage for the caller to commit with its terminal worker records."""
         u = usage if isinstance(usage, dict) else {}
-        self.store.usage["crow_runs"] = int(self.store.usage.get("crow_runs") or 0) + 1
-        self.store.usage["crow_cost_usd"] = round(
-            float(self.store.usage.get("crow_cost_usd") or 0.0) + max(0.0, float(cost_usd or 0.0)),
+        totals["crow_runs"] = int(totals.get("crow_runs") or 0) + 1
+        totals["crow_cost_usd"] = round(
+            float(totals.get("crow_cost_usd") or 0.0) + max(0.0, float(cost_usd or 0.0)),
             6,
         )
-        self.store.usage["crow_input_tokens"] = int(self.store.usage.get("crow_input_tokens") or 0) + max(
+        totals["crow_input_tokens"] = int(totals.get("crow_input_tokens") or 0) + max(
             0, int(u.get("input_tokens") or 0)
         )
-        self.store.usage["crow_output_tokens"] = int(self.store.usage.get("crow_output_tokens") or 0) + max(
+        totals["crow_output_tokens"] = int(totals.get("crow_output_tokens") or 0) + max(
             0, int(u.get("output_tokens") or 0)
         )
         cache_read = u.get("cache_read_input_tokens")
         if cache_read is None:
             cache_read = u.get("cache_read_tokens")
-        self.store.usage["crow_cache_read_tokens"] = int(self.store.usage.get("crow_cache_read_tokens") or 0) + max(
+        totals["crow_cache_read_tokens"] = int(totals.get("crow_cache_read_tokens") or 0) + max(
             0, int(cache_read or 0)
         )
         cache_create = u.get("cache_creation_input_tokens")
         if cache_create is None:
             cache_create = u.get("cache_creation_tokens")
-        self.store.usage["crow_cache_creation_tokens"] = int(
-            self.store.usage.get("crow_cache_creation_tokens") or 0
+        totals["crow_cache_creation_tokens"] = int(
+            totals.get("crow_cache_creation_tokens") or 0
         ) + max(0, int(cache_create or 0))
-        self.store.save()
-        return self.budget_status()
 
     def reset_usage(self, operator: str) -> dict:
         self.store.usage = {

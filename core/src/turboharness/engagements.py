@@ -18,13 +18,14 @@ import os
 import re
 import shutil
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .policy.scope import EngagementKind, ScopeConfig, load_scope
+from .policy.scope import DEFAULT_MATRIX, EngagementKind, ScopeConfig, load_scope
 from .settings import Settings
 
 ACTIVE_FILE = "active"
@@ -104,6 +105,17 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> 
     os.replace(tmp, path)
 
 
+def _matrix_overrides(cfg: ScopeConfig) -> dict[str, dict[str, str]]:
+    # ScopeConfig expands defaults on load. In particular the excluded row must
+    # never be supplied as input, even when all of its entries are deny.
+    overrides = {}
+    for tier, row in cfg.matrix.items():
+        changes = {a.value: v.value for a, v in row.items() if v != DEFAULT_MATRIX[tier][a]}
+        if changes:
+            overrides[tier.value] = changes
+    return overrides
+
+
 def dump_scope_yaml(cfg: ScopeConfig) -> str:
     """Serialize a validated ScopeConfig into clean, human-readable YAML."""
     data = cfg.model_dump(mode="json", exclude_defaults=False)
@@ -125,6 +137,8 @@ def dump_scope_yaml(cfg: ScopeConfig) -> str:
         ]
     elif data.get("egress", {}).get("adapter"):
         egress["adapter"] = data["egress"]["adapter"]
+    if data["egress"]["dns"]:
+        egress["dns"] = data["egress"]["dns"]
     if egress:
         clean["egress"] = egress
     for tier in ("in_scope", "excluded", "auth_dependency", "third_party_infra"):
@@ -141,6 +155,8 @@ def dump_scope_yaml(cfg: ScopeConfig) -> str:
     lockout = {k: v for k, v in lockout.items() if v}
     if lockout:
         clean["lockout"] = lockout
+    if overrides := _matrix_overrides(cfg):
+        clean["matrix"] = overrides
     return yaml.safe_dump(clean, sort_keys=False, allow_unicode=True)
 
 
@@ -166,8 +182,23 @@ def list_vpn_files(eng_dir: Path) -> list[dict[str, Any]]:
 class EngagementManager:
     """Create, inspect, edit, switch, and archive/reset engagements."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, guard: Callable[[], None] | None = None,
+                 bind: Callable[..., ScopeConfig] | None = None) -> None:
         self.settings = settings
+        self._guard = guard
+        self._bind = bind
+
+    def publish_active(self, name: str) -> None:
+        if self.settings.engagements_dir is not None:
+            _atomic_write(self.settings.engagements_dir / ACTIVE_FILE, name + "\n")
+
+    def _activate(self, directory: Path, cfg: ScopeConfig, *, publish: bool) -> None:
+        if self.multi and directory.name != cfg.engagement:
+            raise EngagementError("engagement name does not match its directory")
+        if self._bind:
+            self._bind(directory, publish=publish)
+        elif publish:
+            self.publish_active(cfg.engagement)
 
     @property
     def multi(self) -> bool:
@@ -268,20 +299,23 @@ class EngagementManager:
             # Defensively preserve fields the Scope form does not edit (lockout, custom matrix,
             # egress.dns, and restrictive tier CIDRs when omitted) so a GUI save cannot silently
             # weaken scope fences.
-            with contextlib.suppress(Exception):
+            try:
                 scope_file = self._dir_for(str(clean.get("engagement"))) / "scope.yaml"
                 existing = load_scope(scope_file)
+            except FileNotFoundError:
+                pass  # importing a new engagement
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                raise EngagementError("cannot read existing scope safely; refusing to overwrite it") from exc
+            else:
                 if "lockout" not in clean:
                     clean["lockout"] = existing.lockout.model_dump(mode="json", exclude_none=True)
                 if "matrix" not in clean:
-                    raw_existing = yaml.safe_load(scope_file.read_text(encoding="utf-8"))
-                    if isinstance(raw_existing, dict) and raw_existing.get("matrix"):
-                        clean["matrix"] = raw_existing["matrix"]
-                egress = clean.get("egress")
+                    clean["matrix"] = _matrix_overrides(existing)
+                egress = clean.setdefault("egress", existing.egress.model_dump(mode="json"))
                 if isinstance(egress, dict) and "dns" not in egress and existing.egress.dns:
                     clean["egress"] = {**egress, "dns": list(existing.egress.dns)}
                 for tier_key in ("auth_dependency", "third_party_infra"):
-                    tier_val = clean.get(tier_key)
+                    tier_val = clean.setdefault(tier_key, getattr(existing, tier_key).model_dump(mode="json"))
                     existing_cidrs = list(getattr(existing, tier_key).cidrs)
                     if isinstance(tier_val, dict) and "cidrs" not in tier_val and existing_cidrs:
                         clean[tier_key] = {**tier_val, "cidrs": existing_cidrs}
@@ -293,10 +327,13 @@ class EngagementManager:
         eng_dir = self._dir_for(cfg.engagement)
         if create and (eng_dir / "scope.yaml").is_file():
             raise EngagementError(f"engagement {cfg.engagement!r} already exists")
+        rebind = activate or eng_dir.resolve() == self.active_dir().resolve()
+        if rebind and self._guard:
+            self._guard()
         eng_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write(eng_dir / "scope.yaml", dump_scope_yaml(cfg))
-        if activate and self.settings.engagements_dir is not None:
-            _atomic_write(self.settings.engagements_dir / ACTIVE_FILE, cfg.engagement + "\n")
+        if rebind:
+            self._activate(eng_dir, cfg, publish=activate)
         return cfg, eng_dir
 
     def import_yaml(self, raw_yaml: str, *, activate: bool = False) -> tuple[ScopeConfig, Path]:
@@ -318,7 +355,7 @@ class EngagementManager:
         if not scope_file.is_file():
             raise EngagementError(f"engagement {name!r} not found")
         cfg = load_scope(scope_file)
-        _atomic_write(self.settings.engagements_dir / ACTIVE_FILE, cfg.engagement + "\n")
+        self._activate(eng_dir, cfg, publish=True)
         return cfg, eng_dir
 
     def upload_vpn_file(self, name: str, filename: str, content: bytes) -> dict[str, Any]:
@@ -409,7 +446,7 @@ class EngagementManager:
         switched_to: str | None = None
         if was_active:
             next_cfg = load_scope(others[0] / "scope.yaml")
-            _atomic_write(self.settings.engagements_dir / ACTIVE_FILE, next_cfg.engagement + "\n")
+            self._activate(others[0], next_cfg, publish=True)
             switched_to = next_cfg.engagement
 
         shutil.rmtree(eng_dir)

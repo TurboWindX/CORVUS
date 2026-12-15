@@ -21,11 +21,12 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
 from collections import deque
 from enum import Enum
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from .models import PlanStatus
 from .tools import mssql
@@ -201,9 +202,9 @@ TICKET = (
     "secretsdump by ticket_id, giving the DC's address and the target host's name. It is for one service on one "
     "host: the spn it was asked for says which. "
 )
-_MACHINE_NAME = __import__("re").compile(r"^[A-Z0-9_-]{1,20}\$$")
-_PLAIN_NAME = __import__("re").compile(r"^[A-Za-z0-9._-]{1,64}\$?$")
-_ADDRESS = __import__("re").compile(r"^[0-9a-fA-F:.]{2,45}$")  # an IPv4 or IPv6 address, nothing else
+_MACHINE_NAME = re.compile(r"^[A-Z0-9_-]{1,20}\$$")
+_PLAIN_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}\$?$")
+_ADDRESS = re.compile(r"^[0-9a-fA-F:.]{2,45}$")  # an IPv4 or IPv6 address, nothing else
 EMPTY = (
     "It came back with no {sought}. That is either nothing there to find, or a login the tool did not "
     "say was refused: read the plan with plan_status and its step's evidence with evidence_search "
@@ -261,23 +262,30 @@ class Proposer:
         self.call = call  # call(method, path, **kwargs) -> dict, raises on failure
         self.interval = interval
         self.debounce, self._clock, self._sleep = debounce, clock, sleep
-        self._file = Path(harness.dir) / "assistant.json"
+        self._generation = 0
+        self._in_round = False
+        self._posting: asyncio.Task | None = None
+        self._operator_here = False
+        self._sent: deque[float] = deque(maxlen=MAX_PER_HOUR)
+        self.rebind()
+
+    def rebind(self) -> None:
+        """Invalidate pending work and load only the current engagement's state."""
+        self._generation += 1
+        if self._posting is not None:
+            self._posting.cancel()
+        self._file = Path(self.harness.dir) / "assistant.json"
         self.enabled, self.kicked_off = True, False
         self._announced: list[str] = []  # the domains already announced as taken (objective reached)
         self._responder_said = False    # the passive-listener hint: once per engagement
         self._host_facts_said: set = set()  # (address, signing, is a DC) already said for a host
         self._phase = SchedulerState.READY
         self._load()
-        self._generation = 0
-        self._in_round = False
-        self._posting: asyncio.Task | None = None
         self._batch_ready = False
         self._baseline_crows = False
         # plans that were already over when the core started are old news
-        self._seen = {plan.id: plan.status for plan in harness.store.plans.values()}
+        self._seen = {plan.id: plan.status for plan in self.harness.store.plans.values()}
         self._finished: list[str] = []
-        self._operator_here = False  # nothing is sent before an operator has logged in to this core
-        self._sent: deque[float] = deque(maxlen=MAX_PER_HOUR)
         self.last = HOLD_NOTES.get(self._phase, "")
         # the crows: what was seen of each (id -> status), the murders seen, those with a crow
         # still open, what was already said, and what waits to be said (one message each)
@@ -396,15 +404,16 @@ class Proposer:
         if not live and not self._murders_open:
             self._baseline_crows = False
             return
+        generation = self._generation
         try:
             state = await self.call("GET", "/murder", timeout=10.0)
         except Exception as exc:
-            self.last = f"the assistant's crows are unreachable: {str(exc)[:120]}"
+            if generation == self._generation:
+                self.last = f"the assistant's crows are unreachable: {str(exc)[:120]}"
             return
-        try:
-            self.harness.record_murder_views(state)
-        except Exception:  # noqa: BLE001 -- the state is still worth reading
-            pass
+        if generation != self._generation:
+            return
+        state = self.harness.record_murder_views(state)
         crows = [c for c in (state.get("crows") or []) if isinstance(c, dict)]
         self._murders_seen.update(str(c.get("murder_id") or "") for c in crows)
         self._murders_open = {str(c.get("murder_id") or "") for c in crows if c.get("status") in CROW_OPEN}

@@ -2077,6 +2077,7 @@ def build_mcp(
             return {"error": "murder dispatch requires the assistant service"}
         if harness.store.kill_switch:
             return {"error": "kill switch engaged: release it before dispatching crows"}
+        registry = harness.crows
         live_usage = None
         try:
             st = await assistant_call("GET", "/state", timeout=5.0)
@@ -2084,6 +2085,8 @@ def build_mcp(
                 live_usage = st["usage"]
         except Exception:
             live_usage = None
+        if registry is not harness.crows or harness.store.kill_switch:
+            return {"error": "engagement changed or stopped"}
         budget = harness.autonomy.budget_status(live_usage)
         if budget["exceeded"]:
             return {"error": f"engagement budget exceeded ({', '.join(budget['reasons'])})"}
@@ -2122,8 +2125,10 @@ def build_mcp(
                     )
                 }
 
+        if registry is not harness.crows or harness.store.kill_switch:
+            return {"error": "engagement changed or stopped"}
         try:
-            mid, crow_ids, tokens, leases = harness.crows.mint_murder(
+            mid, crow_ids, tokens, leases = registry.mint_murder(
                 tasks, registered_tools, murder_id=murder_id, local_verified=local_verified, never=CROW_NEVER,
                 limits=crow_limits,
             )
@@ -2173,9 +2178,11 @@ def build_mcp(
                 timeout=30.0,
             )
         except Exception as exc:
-            harness.crows.revoke_murder(mid)
+            registry.revoke_murder(mid)
             return {"error": str(getattr(exc, "detail", exc))}
 
+        if registry is not harness.crows:
+            return {"error": "engagement changed during dispatch"}
         harness.evidence.append(
             "crow_dispatched",
             {
@@ -2192,7 +2199,7 @@ def build_mcp(
             },
             operator="brain",
         )
-        harness.record_murder_views(res)
+        res = harness.record_murder_views(res)
         out = {
             "murder_id": res.get("murder_id") or mid,
             "crows": res.get("crows") or [],
@@ -2223,7 +2230,7 @@ def build_mcp(
         except Exception as exc:
             return {"error": str(getattr(exc, "detail", exc))}
 
-        harness.record_murder_views(res)
+        res = harness.record_murder_views(res)
         frame = _framer()
         framed_crows = []
         for view in res.get("crows") or []:

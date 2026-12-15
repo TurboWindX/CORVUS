@@ -417,6 +417,8 @@ export interface Engagement {
   playbooks: { id: string; title: string; description: string; action_class: string }[];
   window: { not_before: string | null; not_after: string | null };
   kill_switch: boolean;
+  shutdown_errors?: string[];
+  stopping?: boolean;
   scope: Record<string, { cidrs: string[]; domains: string[] }>;
 }
 

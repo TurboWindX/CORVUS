@@ -154,6 +154,7 @@ class Store:
         self.db_path = path.with_name("corvus.db")
         self._lock = threading.RLock()
         self.kill_switch = False
+        self.shutdown_errors: list[str] = []
         self.plans: dict[str, Plan] = {}
         self.hosts: dict[str, dict] = {}
         self.coverage: list[CoverageEntry] = []
@@ -229,6 +230,7 @@ class Store:
         if not isinstance(data, dict):
             raise StoreError(f"{json_path}: engagement state must be a JSON object")
         self.kill_switch = bool(data.get("kill_switch", False))
+        self.shutdown_errors = list(data.get("shutdown_errors") or [])
         self.plans = {k: Plan.model_validate(v) for k, v in data.get("plans", {}).items()}
         self.hosts = data.get("hosts", {})
         self.coverage = [CoverageEntry.model_validate(c) for c in data.get("coverage", [])]
@@ -251,6 +253,8 @@ class Store:
             meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
             if "kill_switch" in meta:
                 self.kill_switch = bool(json.loads(meta["kill_switch"]))
+            if "shutdown_errors" in meta:
+                self.shutdown_errors = json.loads(meta["shutdown_errors"])
             if "autonomy_level" in meta:
                 self.autonomy_level = int(json.loads(meta["autonomy_level"]))
             if "budget" in meta:
@@ -298,6 +302,7 @@ class Store:
                 "INSERT INTO meta(key, value) VALUES (?, ?)",
                 [
                     ("kill_switch", json.dumps(self.kill_switch)),
+                    ("shutdown_errors", json.dumps(self.shutdown_errors)),
                     ("autonomy_level", json.dumps(self.autonomy_level)),
                     ("budget", json.dumps(self.budget)),
                     ("usage", json.dumps(self.usage)),
@@ -386,6 +391,7 @@ class Store:
             self._save_to_db()
             data = {
                 "kill_switch": self.kill_switch,
+                "shutdown_errors": self.shutdown_errors,
                 "plans": {k: p.model_dump(mode="json") for k, p in self.plans.items()},
                 "hosts": self.hosts,
                 "coverage": [c.model_dump(mode="json") for c in self.coverage],

@@ -189,7 +189,7 @@ def test_murder_dispatch_results_rollup_persistence_and_gates(tmp_path: Path) ->
             return {"murder_id": body["murder_id"], "crows": crows}
         if method == "GET" and path == "/murder":
             return {
-                "murders": 1,
+                "murders": sorted({v["murder_id"] for v in finished_views}),
                 "active": 0,
                 "queued": 0,
                 "ended": len(finished_views),
@@ -271,6 +271,7 @@ def test_murder_dispatch_results_rollup_persistence_and_gates(tmp_path: Path) ->
     res1 = _unpack(asyncio.run(mcp.call_tool("murder_results", {"murder_id": mid})))
     res2 = _unpack(asyncio.run(mcp.call_tool("murder_results", {"murder_id": mid})))
     assert h.crows.lookup(tok) is None  # lease revoked on terminal status
+    assert res1["murders"] == res2["murders"] == 1
     assert "<<data:" in res1["crows"][0]["report"]  # untrusted output framed
     assert "<<data:" in res1["crows"][0]["text"]
 

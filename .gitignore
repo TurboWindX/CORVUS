@@ -5,6 +5,7 @@ __pycache__/
 node_modules/
 gui/dist/
 /data/
+/snaffler_downloads/
 .env
 *.ovpn
 *.token

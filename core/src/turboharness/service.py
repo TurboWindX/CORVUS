@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import logging
 import re
+from collections.abc import Callable
 
 from . import plugins as plugin_sdk
 from .auth import ClientToken, OperatorAuth
@@ -22,7 +24,7 @@ from .gate_client import (AssistantGateClient, GateClient, PivotSshClient, UnixA
 from .intel import IntelCache, IntelService
 from .knowledge import default_pack
 from .models import FindingStatus, StepStatus
-from .murder import CrowTokenRegistry
+from .murder import TERMINAL_CROW_STATUSES, CrowTokenRegistry
 from .pivot_models import PivotStatus
 from .pivot_store import PivotStore
 from .playbooks.engine import PlaybookEngine
@@ -78,7 +80,9 @@ class Harness:
                  pivot_ssh: PivotSshClient | None = None,
                  assistant_gate: AssistantGateClient | None = None) -> None:
         self.settings = settings
-        self.manager = EngagementManager(settings)
+        self.manager = EngagementManager(settings, guard=self.ensure_idle, bind=self.rebind)
+        self._stopping = False
+        self.on_rebind: Callable[[], None] | None = None
         self.auth = OperatorAuth(settings.data_dir / "operator.auth")
         # the token of an MCP client of the operator's own, made in the GUI (auth.ClientToken)
         self.mcp_client = ClientToken(settings.data_dir / "mcp-client.token")
@@ -94,58 +98,78 @@ class Harness:
         active_dir = seed_engagements_dir(settings)
         self._bind(active_dir)
 
-    def _bind(self, engagement_dir) -> None:
-        self.scope_path = engagement_dir / "scope.yaml"
-        self._scope_mtime = 0.0
-        self._engine: ScopeEngine | None = None
-        config = load_scope(self.scope_path)
+    def _bind(self, engagement_dir, *, publish: bool = False) -> ScopeConfig:
+        scope_path = engagement_dir / "scope.yaml"
+        config = load_scope(scope_path)
+        if self.manager.multi and publish and config.engagement != engagement_dir.name:
+            raise EngagementError("engagement name does not match its directory")
 
-        self.dir = self.settings.data_dir / config.engagement
-        self.store = Store(self.dir / "state.json")
-        self.evidence = EvidenceLog(self.dir / "evidence.jsonl", config.engagement)
-        self.playbooks = PlaybookEngine(
+        data_dir = self.settings.data_dir / config.engagement
+        store = Store(data_dir / "state.json")
+        evidence = EvidenceLog(data_dir / "evidence.jsonl", config.engagement)
+        playbooks = PlaybookEngine(
             scope=self.scope,
-            store=self.store,
-            evidence=self.evidence,
+            store=store,
+            evidence=evidence,
             runner=self.runner,
-            raw_dir=self.dir / "raw",
+            raw_dir=data_dir / "raw",
             max_addresses=self.settings.max_plan_addresses,
         )
-        self.playbooks.recover()
-        self.autonomy = AutonomyService(self.store, self.evidence, self.scope, self.playbooks.playbooks)
-        self.playbooks.autonomy = self.autonomy
-        self.findings = FindingService(self.store, self.evidence, self.dir / "raw", self.knowledge)
-        self.loot = Depot(self.dir, self.evidence, raw_text=self.findings.raw_text)
-        self.directory = Directory(self.dir, self.evidence)
+        playbooks.recover()
+        autonomy = AutonomyService(store, evidence, self.scope, playbooks.playbooks)
+        playbooks.autonomy = autonomy
+        findings = FindingService(store, evidence, data_dir / "raw", self.knowledge)
+        loot = Depot(data_dir, evidence, raw_text=findings.raw_text)
+        directory = Directory(data_dir, evidence)
         # A collection plan reveals its credential from the depot and ingests into the directory.
-        self.playbooks.depot = self.loot
-        self.playbooks.directory = self.directory
+        playbooks.depot = loot
+        playbooks.directory = directory
         # Relay sessions (persistent listeners) live in their own store, injected like the depot.
-        self.relays = RelayStore(self.dir / "relays.json")
+        relays = RelayStore(data_dir / "relays.json")
         # Governed pivot sessions live in their own store, reconciled with gate on start/sync.
-        self.pivots = PivotStore(self.dir / "pivots.json")
+        pivots = PivotStore(data_dir / "pivots.json")
         # acting plans that reach the gate (a relay's Perch forwarder) use these, like runner/depot
-        self.playbooks.gate = self.gate
-        self.playbooks.pivots = self.pivots
-        self.playbooks.plugins_dir = self.settings.plugins_dir
+        playbooks.gate = self.gate
+        playbooks.pivots = pivots
+        playbooks.plugins_dir = self.settings.plugins_dir
         # beside scope.yaml, where the runner reads it too: it applies the same trust rule itself
-        self.playbooks.approved_plugins_path = self.scope_path.parent / plugin_sdk.APPROVED_NAME
-        self.intel = IntelService(self.intel_cache, self.dir)
-        # Per-engagement crow token registry (switching engagements revokes any stale leases).
+        playbooks.approved_plugins_path = scope_path.parent / plugin_sdk.APPROVED_NAME
+        intel = IntelService(self.intel_cache, data_dir)
+        # No await between preflight and publication. Prepare every fallible
+        # dependency before changing either the shared pointer or the live binding.
+        if publish:
+            self.manager.publish_active(config.engagement)
         if hasattr(self, "crows"):
             self.crows.revoke_all()
         self.crows = CrowTokenRegistry()
+        self.scope_path, self._scope_mtime, self._engine = scope_path, 0.0, None
+        self.dir, self.store, self.evidence = data_dir, store, evidence
+        self.playbooks, self.autonomy, self.findings = playbooks, autonomy, findings
+        self.loot, self.directory, self.intel = loot, directory, intel
+        self.relays, self.pivots = relays, pivots
+        return config
 
-    def rebind(self, engagement_dir=None) -> ScopeConfig:
-        """Switch or reload the active engagement cleanly. Refuses while plans are running."""
+    def ensure_idle(self) -> None:
+        """Reject a change before touching scope, credentials, or the active pointer."""
+        if self._stopping:
+            raise EngagementError("wait for emergency shutdown to finish")
         running = [p.id for p in self.store.plans.values() if p.status.value in ("running", "approved")]
         if running:
             raise EngagementError(
                 f"stop running plans before switching or resetting the engagement ({', '.join(running)})"
             )
+        if self.relays.live() or self.pivots.live():
+            raise EngagementError("stop live relays and pivots before changing the engagement")
+        if self.crows.active_leases():
+            raise EngagementError("stop active workers before changing the engagement")
+
+    def rebind(self, engagement_dir=None, *, publish: bool = False) -> ScopeConfig:
+        self.ensure_idle()
         target_dir = engagement_dir if engagement_dir is not None else self.manager.active_dir()
-        self._bind(target_dir)
-        return self.config
+        config = self._bind(target_dir, publish=publish)
+        if self.on_rebind:
+            self.on_rebind()
+        return config
 
     def scope(self) -> ScopeEngine:
         """Current policy engine; reloads when the scope file changes."""
@@ -164,39 +188,110 @@ class Harness:
     def config(self) -> ScopeConfig:
         return self.scope().config
 
-    async def kill(self, operator: str) -> None:
-        """Stop everything, and withdraw every standing permission to act alone.
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
 
-        Tear down live relay listeners FIRST: an idle listener left up is the active threat on the
-        wire (it catches and relays auth with no further coercion from us), and it must die before
-        the mandate bookkeeping, so that even if revoke_all raises, the listeners are already down."""
-        with contextlib.suppress(Exception):
-            await pivot_session.stop_all(self, operator, reason="kill switch")
-        with contextlib.suppress(Exception):
-            await relay_session.stop_all(self.playbooks, self.relays, self.runner)
-        self.crows.revoke_all()
-        self.autonomy.revoke_all(operator, "kill switch")
-        await self.playbooks.kill(operator)
+    async def kill(self, operator: str, *, assistant_call=None) -> list[str]:
+        """Deny immediately. Failure of any one shutdown step must not skip the others."""
+        if self._stopping:
+            return ["shutdown already in progress"]
+        self._stopping = True
+        errors = []
+
+        @contextlib.contextmanager
+        def attempt(component: str):
+            try:
+                yield
+            except Exception as exc:
+                errors.append(component)
+                # Exceptions from services may contain secrets.
+                logging.getLogger(__name__).error("Kill switch failed for %s (%s)", component, type(exc).__name__)
+                with contextlib.suppress(Exception):
+                    self.evidence.append("kill_switch_error", {"component": component}, operator=operator)
+
+        try:
+            # A crash during teardown must leave a visible warning on restart.
+            self.store.shutdown_errors = ["interrupted shutdown"]
+            with attempt("persistence"):
+                self.playbooks.engage_kill_switch(operator)
+            with attempt("worker leases"):
+                self.crows.revoke_all()
+            with attempt("pivots"):
+                await pivot_session.stop_all(self, operator, reason="kill switch")
+            with attempt("relays"):
+                await relay_session.stop_all(self.playbooks, self.relays, self.runner)
+            with attempt("mandates"):
+                self.autonomy.revoke_all(operator, "kill switch")
+            with attempt("jobs"):
+                await self.playbooks.cancel_running()
+            if assistant_call:
+                with attempt("assistant"):
+                    await assistant_call("POST", "/stop")
+                with attempt("assistant workers"):
+                    await assistant_call("POST", "/murder/stop", json={})
+            self.store.shutdown_errors = errors
+            with attempt("shutdown status"):
+                self.store.save()
+            return errors
+        finally:
+            self._stopping = False
 
     def record_murder_views(self, payload: dict | None) -> dict:
         """Reconcile finished crow views: revoke leases, roll spend into budget once, persist to DB."""
         if not isinstance(payload, dict):
             return {}
-        views = [v for v in (payload.get("crows") or []) if isinstance(v, dict)]
-        if not views:
-            return payload
+        # The assistant retains history across switches. A group name is reusable,
+        # so require both identifiers to match a local lease or a persisted row.
+        with self.store._lock:
+            return self._reconcile_workers(payload)
 
-        newly_finished = self.crows.reconcile_views(views)
-        for view in newly_finished:
+    def _reconcile_workers(self, payload: dict) -> dict:
+        previous = {
+            (mid, c["id"]): c for mid, group in self.store.murders.items()
+            for c in group.get("crows", []) if isinstance(c, dict) and c.get("id")
+        }
+        owned = set(previous) | {(c.murder_id, c.crow_id) for c in self.crows.active_leases()}
+        selected = {}
+        for view in payload.get("crows") or []:
+            if not isinstance(view, dict):
+                continue
+            key = (str(view.get("murder_id") or ""), str(view.get("id") or ""))
+            if key not in owned:
+                continue
+            # A slow poll may return a running snapshot after a terminal one.
+            old = previous.get(key) or {}
+            if old.get("status") in TERMINAL_CROW_STATUSES and view.get("status") not in TERMINAL_CROW_STATUSES:
+                continue
+            selected[key] = view
+        views = list(selected.values())
+        result = {
+            "murders": len({mid for mid, _ in selected}),
+            "active": sum(c.get("status") == "running" for c in views),
+            "queued": sum(c.get("status") == "queued" for c in views),
+            "ended": sum(c.get("status") in TERMINAL_CROW_STATUSES for c in views),
+            "crows": views,
+        }
+        if not views:
+            return result
+
+        self.crows.reconcile_views(views)
+        totals = dict(self.store.usage)
+        events = []
+        for key, view in selected.items():
+            if view.get("status") not in TERMINAL_CROW_STATUSES:
+                continue
+            if previous.get(key, {}).get("status") in TERMINAL_CROW_STATUSES:
+                continue
             cost_known = bool(view.get("cost_known", True))
             raw_cost = view.get("cost_usd")
             known_cost = round(float(raw_cost), 6) if (cost_known and raw_cost is not None) else None
-            self.autonomy.record_crow_usage(
+            self.autonomy.add_crow_usage(
+                totals,
                 cost_usd=known_cost or 0.0,
                 usage=view.get("usage") if isinstance(view.get("usage"), dict) else None,
             )
-            self.evidence.append(
-                "crow_finished",
+            events.append(
                 {
                     "murder": view.get("murder_id"),
                     "crow": view.get("id"),
@@ -209,8 +304,7 @@ class Harness:
                     "cost_usd": known_cost,
                     "cost_known": cost_known,
                     "usage_estimated": bool(view.get("usage_estimated", False)),
-                },
-                operator="brain",
+                }
             )
 
         grouped: dict[str, list[dict]] = {}
@@ -242,20 +336,26 @@ class Harness:
                     "report": str(v.get("report") or "")[:4000],
                 }
             )
-        changed = False
+        changes = {}
         for mid, crow_list in grouped.items():
-            existing = self.store.murders.get(mid) or {"id": mid, "created_at": crow_list[0].get("started") or ""}
+            existing = self.store.murders.get(mid) or {}
+            by_id = {c["id"]: c for c in existing.get("crows", []) if isinstance(c, dict) and c.get("id")}
+            by_id.update({c["id"]: c for c in crow_list})
             updated = {
                 "id": mid,
                 "created_at": existing.get("created_at") or crow_list[0].get("started") or "",
-                "crows": crow_list,
+                "crows": list(by_id.values()),
             }
-            if updated != self.store.murders.get(mid):
-                self.store.murders[mid] = updated
-                changed = True
-        if changed:
+            if updated != existing:
+                changes[mid] = updated
+        if changes:
+            # Commit the terminal markers and updated totals in one SQLite transaction.
+            self.store.murders.update(changes)
+            self.store.usage = totals
             self.store.save()
-        return payload
+            for event in events:
+                self.evidence.append("crow_finished", event, operator="brain")
+        return result
 
     # -- views ---------------------------------------------------------------
 

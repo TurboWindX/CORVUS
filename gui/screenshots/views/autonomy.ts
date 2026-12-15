@@ -19,6 +19,7 @@ const status: AutonomyStatus = {
   mandates: [
     {
       id: "m-5d0c7e12",
+      engagement_kind: "lab",
       name: "Enumeration sweep of the server VLAN",
       targets: [CIDR],
       playbooks: ["network_scan", "resolve", "web_probe", "ldap_enum", "adcs_find"],
@@ -40,6 +41,7 @@ const status: AutonomyStatus = {
     },
     {
       id: "m-2a9f4b06",
+      engagement_kind: "lab",
       name: "Host discovery before the kickoff call",
       targets: [CIDR],
       playbooks: ["network_scan"],

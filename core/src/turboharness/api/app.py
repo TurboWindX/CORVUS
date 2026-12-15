@@ -1192,6 +1192,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             "autonomy_level": harness.autonomy.level,
             "window": config.window.model_dump(mode="json"),
             "kill_switch": harness.store.kill_switch,
+            "shutdown_errors": harness.store.shutdown_errors,
+            "stopping": harness.stopping,
             "scope": {
                 tier: getattr(config, tier).model_dump()
                 for tier in ("in_scope", "auth_dependency", "third_party_infra", "excluded")
@@ -1225,13 +1227,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/engagements")
     async def save_engagement(body: EngagementSaveBody, who: str = Depends(operator)) -> dict:
-        was_active = harness.config.engagement
         try:
-            cfg, eng_dir = harness.manager.save_config(body.config, create=body.create, activate=body.activate)
-            if body.activate or cfg.engagement == was_active:
-                harness.rebind(eng_dir)
-                if proposer and cfg.engagement != was_active:
-                    proposer.conversation_reset()
+            cfg, _ = harness.manager.save_config(body.config, create=body.create, activate=body.activate)
             harness.evidence.append(
                 "engagement_saved",
                 {
@@ -1252,13 +1249,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/engagements/import")
     async def import_engagement(body: EngagementImportBody, who: str = Depends(operator)) -> dict:
-        was_active = harness.config.engagement
         try:
-            cfg, eng_dir = harness.manager.import_yaml(body.yaml, activate=body.activate)
-            if body.activate or cfg.engagement == was_active:
-                harness.rebind(eng_dir)
-                if proposer and cfg.engagement != was_active:
-                    proposer.conversation_reset()
+            cfg, _ = harness.manager.import_yaml(body.yaml, activate=body.activate)
             harness.evidence.append(
                 "engagement_imported",
                 {"engagement": cfg.engagement, "kind": cfg.kind.value, "activated": bool(body.activate)},
@@ -1272,10 +1264,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     @app.post("/api/engagements/{name}/select")
     async def select_engagement(name: str, who: str = Depends(operator)) -> dict:
         try:
-            cfg, eng_dir = harness.manager.select_active(name)
-            harness.rebind(eng_dir)
-            if proposer:
-                proposer.conversation_reset()
+            cfg, _ = harness.manager.select_active(name)
             harness.evidence.append("engagement_selected", {"engagement": cfg.engagement}, operator=who)
         except EngagementError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -1321,14 +1310,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         try:
             # Ensure no plan is running before archiving the active engagement's directory
             if name == harness.config.engagement:
-                running = [p.id for p in harness.store.plans.values() if p.status.value in ("running", "approved")]
-                if running:
-                    raise EngagementError(f"stop running plans before resetting ({', '.join(running)})")
+                harness.ensure_idle()
             res = harness.manager.archive_reset(name)
             if name == harness.config.engagement:
                 harness.rebind()
-                if proposer:
-                    proposer.conversation_reset()
                 harness.evidence.append(
                     "engagement_reset",
                     {"engagement": name, "archived_as": res["archived_as"]},
@@ -1341,15 +1326,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     @app.post("/api/engagements/{name}/delete")
     async def delete_engagement(name: str, body: EngagementDeleteBody, who: str = Depends(operator)) -> dict:
         try:
-            if name == harness.config.engagement:
-                running = [p.id for p in harness.store.plans.values() if p.status.value in ("running", "approved")]
-                if running:
-                    raise EngagementError(f"stop running plans before deleting ({', '.join(running)})")
             res = harness.manager.delete_engagement(name, delete_data=body.delete_data)
-            if res["was_active"]:
-                harness.rebind()
-                if proposer:
-                    proposer.conversation_reset()
             harness.evidence.append(
                 "engagement_deleted",
                 {
@@ -2441,10 +2418,13 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     # -- chat panel: the operator talks to the assistant (Claude Code in its own container) --
 
     proposer = Proposer(harness, assistant_call) if settings.assistant_url else None
+    if proposer:
+        harness.on_rebind = proposer.rebind
     app.state.proposer = proposer
 
     @app.get("/api/budget")
     async def get_budget() -> dict:
+        original = harness.store
         live_usage = None
         if settings.assistant_url:
             with contextlib.suppress(HTTPException):
@@ -2453,7 +2433,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             with contextlib.suppress(HTTPException):
                 murder_state = await assistant_call("GET", "/murder")
                 harness.record_murder_views(murder_state)
-        return harness.autonomy.budget_status(live_usage)
+        return harness.autonomy.budget_status(live_usage if harness.store is original else None)
 
     @app.post("/api/budget")
     def set_budget(body: BudgetBody, who: str = Depends(operator)) -> dict:
@@ -2785,8 +2765,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             return {"configured": False, "murders": 0, "active": 0, "queued": 0, "ended": 0, "crows": []}
         params = {"murder_id": murder_id} if murder_id else None
         res = await assistant_call("GET", "/murder", params=params)
-        harness.record_murder_views(res)
-        return res
+        return harness.record_murder_views(res)
 
     @app.post("/api/murder/stop")
     async def murder_stop(body: MurderStopBody | None = None, who: str = Depends(operator)) -> dict:
@@ -3049,17 +3028,19 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.post("/api/killswitch")
     async def killswitch(body: KillBody, who: str = Depends(operator)) -> dict:
+        if harness.stopping:
+            raise HTTPException(409, "Emergency shutdown is still in progress.")
+        errors = []
         if body.engaged:
             if proposer:
                 proposer.pause_on_stop()
-            await harness.kill(who)
-            if settings.assistant_url:  # a turn or murder in progress ends too
-                with contextlib.suppress(HTTPException):
-                    await assistant_call("POST", "/stop")
-                with contextlib.suppress(HTTPException):
-                    await assistant_call("POST", "/murder/stop", json={})
+            errors = await harness.kill(who, assistant_call=assistant_call if settings.assistant_url else None)
         else:
+            if harness.store.shutdown_errors:
+                raise HTTPException(409, "Retry the incomplete shutdown before releasing the kill switch.")
             harness.playbooks.release(who)
+        if errors:
+            return {"kill_switch": True, "shutdown_errors": errors}
         return {"kill_switch": harness.store.kill_switch}
 
     @app.get("/api/evidence")
@@ -3090,6 +3071,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             raise LabError("Sync requires an active lab engagement.", 409)
         name = harness.config.engagement
         try:
+            harness.ensure_idle()
             info = harness.manager.upload_vpn_file(name, "ludus-wg0.conf", wg_config.encode("utf-8"))
             detail = harness.manager.read_detail(name)
             cfg_dict = dict(detail["config"])
@@ -3109,8 +3091,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             egress["chain"] = chain
             egress["adapter"] = "wg0"
             cfg_dict["egress"] = egress
-            cfg, eng_dir = harness.manager.save_config(cfg_dict, create=False, activate=True)
-            harness.rebind(eng_dir)
+            cfg, _ = harness.manager.save_config(cfg_dict, create=False, activate=True)
             harness.evidence.append(
                 "engagement_synced_from_lab",
                 {"engagement": cfg.engagement, "cidrs": merged_cidrs, "vpn_file": info["path"]},
@@ -3128,6 +3109,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         name = lab_engagement_name(range_id)
         was_active = harness.config.engagement
         try:
+            harness.ensure_idle()
             try:
                 cfg_dict = dict(harness.manager.read_detail(name)["config"])
                 created = False
@@ -3160,10 +3142,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             egress["chain"] = chain
             egress["adapter"] = "wg0"
             cfg_dict["egress"] = egress
-            cfg, eng_dir = harness.manager.save_config(cfg_dict, create=False, activate=True)
-            harness.rebind(eng_dir)
-            if proposer and cfg.engagement != was_active:
-                proposer.conversation_reset()
+            cfg, _ = harness.manager.save_config(cfg_dict, create=False, activate=True)
             harness.evidence.append(
                 "lab_switched",
                 {"engagement": cfg.engagement, "range_id": range_id, "created": created, "from": was_active,

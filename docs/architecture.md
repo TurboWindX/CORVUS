@@ -56,6 +56,8 @@ Code: `core/src/turboharness/policy/scope.py`
 
 `target tier × action class → allow / ask / deny` with the rule that fired. Exclusions, engagement time windows, and the kill switch override everything. Requested ranges are split so only allowed targets enter a plan.
 
+Saving scope preserves custom matrix rules and DNS resolvers omitted by the editor. If an existing scope file cannot be parsed, the save fails. A switch waits for the operator to stop running or approved plans, live relays and pivots, and active worker leases. Core prepares the new engagement's stores before publishing the shared active pointer.
+
 ### Playbooks & typed tools
 
 Code: `core/src/turboharness/playbooks/defs/`, `tools/`
@@ -66,7 +68,13 @@ Fixed, typed request schemas act as the allowlist—no shell execution and no in
 
 Code: `core/src/turboharness/autonomy.py`
 
-L0–L3 ceilings. At L2/L3 an operator can sign time-, target-, playbook-, and budget-bounded mandates. The kill switch revokes all mandates immediately.
+At L2 and L3, operators can sign mandates for specific targets and playbooks. Core checks every part of the target range against current scope at approval and during plan execution. New mandates record the engagement kind and cannot authorize work under another kind. Older records lack that field. Client mandates still require a rules-of-engagement reference.
+
+### Emergency shutdown
+
+The kill switch blocks new approvals before contacting other services. Core revokes worker leases, requests teardown of live sessions, withdraws mandates, cancels jobs, and asks the assistant to stop. A failure in one step does not skip the remaining steps.
+
+If shutdown is incomplete, the GUI lists the affected components. Keep the switch engaged and use **Retry shutdown** after the services recover. The warning survives a page refresh or core restart. Release is available after a successful retry.
 
 ### Account lockout governor
 
@@ -97,6 +105,8 @@ The worker runner and its caps live in the assistant service; `core` mints and r
 - A call to `/mcp` with a worker's token is that worker's; a call with no token used to be the brain's. `core` now makes a token of its own when `TH_MCP_TOKEN` is not set and sends it to the assistant service with each turn, so the brain always brings one, and while any worker lease is live a call with no token is refused. An MCP client of the operator's own that brings no token is refused during that time too.
 - Such a client (an editor, a second assistant) is given a token in the **Assistant** tab, section **MCP Access**, under *Your own MCP client*: **Make a token** shows it once, with the entry to paste into the client's `.mcp.json`. `core` keeps its SHA-256 only (`mcp-client.token` in its data directory), so it cannot be shown again; **Replace token** ends the one in use at once, **Revoke** ends it with no successor, and both are written to the evidence log without the token. A client that brings it is served as the brain is, with or without workers running, and also where the deployment sets `TH_MCP_TOKEN`. There is one such token at a time.
 - A lease ends when its worker ends, or is revoked. One that nobody ends (the assistant service restarted) runs out by itself: a worker that has reached `core` has its run's seconds and ten minutes from its first request; one still waiting for its turn is kept for as long as the assistant service lists it, and for two hours after.
+
+Core accepts a worker report only when both the group ID and worker ID match a lease or stored record for the active engagement. It commits the terminal status and spend together in SQLite. Repeated polls and restarts therefore do not count that completion twice. The evidence log is a separate write.
 
 ### Local models
 

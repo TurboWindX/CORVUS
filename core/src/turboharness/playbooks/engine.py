@@ -1009,9 +1009,15 @@ class PlaybookEngine:
         return plan
 
     async def kill(self, operator: str) -> None:
+        self.engage_kill_switch(operator)
+        await self.cancel_running()
+
+    def engage_kill_switch(self, operator: str) -> None:
         self.store.kill_switch = True
         self.store.save()
         self.evidence.append("kill_switch", {"engaged": True}, operator=operator)
+
+    async def cancel_running(self) -> None:
         for task in list(self._tasks.values()):
             task.cancel()
         await self.runner.cancel_all()

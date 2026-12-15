@@ -28,6 +28,8 @@ export interface CollectionSpec {
   output_prefix: string | null;
 }
 
+export type EngagementKind = "client" | "lab" | "ctf";
+
 export interface FileRef {
   name: string;
   size: number;
@@ -171,6 +173,7 @@ export interface Plan {
 
 export interface Mandate {
   id: string;
+  engagement_kind: EngagementKind | null;
   name: string;
   targets: string[];
   playbooks: string[];

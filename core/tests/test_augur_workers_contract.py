@@ -303,6 +303,8 @@ def test_cost_known_false_usage_estimated_and_denied_cidrs_propagate_to_core_evi
         engagement_dir=Path(__file__).resolve().parents[2] / "engagements" / "demo",
     )
     harness = Harness(settings)
+    # Only a worker already associated with this engagement may contribute spend.
+    harness.store.murders["m-remote"] = {"crows": [{"id": view["id"], "status": "running"}]}
     harness.record_murder_views({"crows": [view]})
 
     fin = [r for r in harness.evidence.read(limit=50) if r["kind"] == "crow_finished"]
