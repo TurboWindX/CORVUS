@@ -183,6 +183,7 @@ class Store:
         }
         self.exploration_notes: dict[str, dict[str, Any]] = {}
         self.murders: dict[str, dict[str, Any]] = {}
+        self.pending_worker_events: list[dict[str, Any]] = []
 
         path.parent.mkdir(parents=True, exist_ok=True)
         _drop_stale_tmp(path)
@@ -231,6 +232,7 @@ class Store:
             raise StoreError(f"{json_path}: engagement state must be a JSON object")
         self.kill_switch = bool(data.get("kill_switch", False))
         self.shutdown_errors = list(data.get("shutdown_errors") or [])
+        self.pending_worker_events = list(data.get("pending_worker_events") or [])
         self.plans = {k: Plan.model_validate(v) for k, v in data.get("plans", {}).items()}
         self.hosts = data.get("hosts", {})
         self.coverage = [CoverageEntry.model_validate(c) for c in data.get("coverage", [])]
@@ -255,6 +257,8 @@ class Store:
                 self.kill_switch = bool(json.loads(meta["kill_switch"]))
             if "shutdown_errors" in meta:
                 self.shutdown_errors = json.loads(meta["shutdown_errors"])
+            if "pending_worker_events" in meta:
+                self.pending_worker_events = json.loads(meta["pending_worker_events"])
             if "autonomy_level" in meta:
                 self.autonomy_level = int(json.loads(meta["autonomy_level"]))
             if "budget" in meta:
@@ -303,6 +307,7 @@ class Store:
                 [
                     ("kill_switch", json.dumps(self.kill_switch)),
                     ("shutdown_errors", json.dumps(self.shutdown_errors)),
+                    ("pending_worker_events", json.dumps(self.pending_worker_events)),
                     ("autonomy_level", json.dumps(self.autonomy_level)),
                     ("budget", json.dumps(self.budget)),
                     ("usage", json.dumps(self.usage)),
@@ -392,6 +397,7 @@ class Store:
             data = {
                 "kill_switch": self.kill_switch,
                 "shutdown_errors": self.shutdown_errors,
+                "pending_worker_events": self.pending_worker_events,
                 "plans": {k: p.model_dump(mode="json") for k, p in self.plans.items()},
                 "hosts": self.hosts,
                 "coverage": [c.model_dump(mode="json") for c in self.coverage],

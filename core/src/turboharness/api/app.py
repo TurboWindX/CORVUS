@@ -8,10 +8,11 @@ import re
 import secrets
 import contextlib
 import hmac
+from typing import Annotated
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Path as PathParam, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.staticfiles import StaticFiles
@@ -983,13 +984,15 @@ class McpOriginCheck:
         await self.app(scope, receive, send)
 
 
+ThreadId = Annotated[str, PathParam(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+
+
 def create_app(settings: Settings | None = None, runner: Runner | None = None, gate=None,
                assistant_gate=None) -> FastAPI:
     settings = settings or Settings.from_env()
     harness = Harness(settings, runner=runner, gate=gate, assistant_gate=assistant_gate)
 
-    expected_mcp = settings.mcp_token
-    brain_mcp_token = expected_mcp or secrets.token_urlsafe(32)
+    brain_mcp_token = settings.mcp_token or secrets.token_urlsafe(32)
 
     async def assistant_call(method: str, path: str, *, timeout: float = 20.0, **kwargs) -> dict:
         if not settings.assistant_url:
@@ -1041,20 +1044,32 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     app = FastAPI(title="CORVUS", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.harness = harness
-    # Added first, so it runs after the host check below: a request it sees has a trusted Host.
-    app.add_middleware(McpOriginCheck, allowed_hosts=settings.allowed_hosts)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+
+    def mcp_unauthorized() -> Response:
+        return Response(
+            '{"detail":"MCP bearer token required"}',
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+            media_type="application/json",
+        )
 
     @app.middleware("http")
     async def mcp_context_and_guard(request: Request, call_next):
-        if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
+        # Fail closed for future read routes, including those which reconcile state.
+        path = request.scope["path"]
+        if request.method in ("GET", "HEAD") and path.startswith("/api/") and path not in ("/api/auth", "/api/health"):
+            if not harness.auth.check(request.headers.get("x-operator-token", "")):
+                return Response('{"detail":"operator login required"}', status_code=401, media_type="application/json")
+        if path == MCP_PATH or path.startswith(MCP_PATH + "/"):
             auth = request.headers.get("authorization", "")
             supplied = (
                 auth[7:].strip()
                 if auth.lower().startswith("bearer ")
                 else request.headers.get("x-mcp-token", "").strip()
             )
-            lease = harness.crows.lookup(supplied) if supplied else None
+            if not supplied or not supplied.isascii():
+                return mcp_unauthorized()
+            lease = harness.crows.lookup(supplied)
             if lease is not None:
                 harness.crows.seen(lease.crow_id)   # its seconds are counted from its first request
                 tok = bind_crow(lease)
@@ -1062,32 +1077,14 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                     return await call_next(request)
                 finally:
                     unbind_crow(tok)
-            if supplied and harness.mcp_client.matches(supplied):
-                # an MCP client of the operator's own, with the token they made for it in the GUI
-                return await call_next(request)
-            if expected_mcp:
-                if not supplied or not hmac.compare_digest(supplied, expected_mcp):
-                    return Response(
-                        '{"detail":"MCP bearer token required"}',
-                        status_code=401,
-                        media_type="application/json",
-                    )
-            elif supplied:
-                if not hmac.compare_digest(supplied, brain_mcp_token):
-                    return Response(
-                        '{"detail":"invalid or revoked crow MCP token"}',
-                        status_code=401,
-                        media_type="application/json",
-                    )
-            elif harness.crows.active_leases():
-                # While any crow lease is active, never allow an unauthenticated /mcp fallback
-                # to escalate a crow out of its lease into Brain privileges.
-                return Response(
-                    '{"detail":"MCP bearer token required while crows are active"}',
-                    status_code=401,
-                    media_type="application/json",
-                )
+            if not harness.mcp_client.matches(supplied) and not hmac.compare_digest(supplied, brain_mcp_token):
+                return mcp_unauthorized()
         return await call_next(request)
+
+    # Starlette wraps the middleware in reverse registration order. Reject foreign
+    # hosts and origins before inspecting credentials or updating worker activity.
+    app.add_middleware(McpOriginCheck, allowed_hosts=settings.allowed_hosts)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
 
     # Added last, so it is the outermost middleware: even a response the guards above refuse
     # (an MCP 401, a rejected Host) leaves with the headers.
@@ -1095,6 +1092,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers.update(SECURITY_HEADERS)
+        if request.scope["path"].startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     def operator(x_operator_token: str = Header(default="")) -> str:
@@ -1151,11 +1150,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     # The token of an MCP client of the operator's own (an editor, a second assistant). The brain
     # and the crows have theirs from core; this one is made here, by the operator, for a client
-    # core does not start. `required`: whether a call with no token is refused at this moment.
+    # core does not start. Revoking this token never turns off authentication.
 
     def mcp_token_view() -> dict:
-        return {**harness.mcp_client.status(),
-                "required": bool(expected_mcp) or bool(harness.crows.active_leases())}
+        return {**harness.mcp_client.status(), "required": True}
 
     @app.get("/api/mcp-token")
     async def mcp_token_state(who: str = Depends(operator)) -> dict:
@@ -2554,23 +2552,23 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         return res
 
     @app.get("/api/assistant/threads/{thread_id}/events")
-    async def assistant_thread_events(thread_id: str) -> dict:
+    async def assistant_thread_events(thread_id: ThreadId) -> dict:
         return await assistant_call("GET", f"/threads/{thread_id}/events")
 
     @app.post("/api/assistant/threads/{thread_id}/select")
-    async def assistant_thread_select(thread_id: str, who: str = Depends(operator)) -> dict:
+    async def assistant_thread_select(thread_id: ThreadId, who: str = Depends(operator)) -> dict:
         res = await assistant_call("POST", f"/threads/{thread_id}/select")
         harness.evidence.append("assistant_thread_selected", {"active": res.get("active")}, operator=who)
         return res
 
     @app.post("/api/assistant/threads/{thread_id}")
     async def assistant_thread_update(
-        thread_id: str, body: AssistantThreadUpdateBody, who: str = Depends(operator)
+        thread_id: ThreadId, body: AssistantThreadUpdateBody, who: str = Depends(operator)
     ) -> dict:
         return await assistant_call("POST", f"/threads/{thread_id}", json=body.model_dump())
 
     @app.post("/api/assistant/threads/{thread_id}/delete")
-    async def assistant_thread_delete(thread_id: str, who: str = Depends(operator)) -> dict:
+    async def assistant_thread_delete(thread_id: ThreadId, who: str = Depends(operator)) -> dict:
         res = await assistant_call("POST", f"/threads/{thread_id}/delete")
         harness.evidence.append("assistant_thread_deleted", {"deleted": thread_id, "active": res.get("active")}, operator=who)
         return res
@@ -3045,14 +3043,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     @app.get("/api/evidence")
     async def evidence(limit: int = 200) -> dict:
-        intact, bad = harness.evidence.verify()
-        records = harness.evidence.read(limit=max(1, min(limit, 2000)))
-        return {
-            "intact": intact,
-            "first_bad_seq": bad,
-            "records": records[::-1],
-            "open_harness_issues": harness.evidence.open_harness_issues(),
-        }
+        return await asyncio.to_thread(harness.evidence.verified_tail, max(1, min(limit, 2000)))
 
     @app.post("/api/evidence/issues/ack")
     async def ack_harness_issues(who: str = Depends(operator)) -> dict:

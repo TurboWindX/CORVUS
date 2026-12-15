@@ -175,6 +175,7 @@ def test_authorization_is_context_for_the_record_not_a_permission(settings, runn
     plain = file.read_text(encoding="utf-8")
 
     c = client(settings, runner)  # a client engagement that records none: said, not hidden
+    sign_in(c)
     setup = c.get("/api/mission").json()["setup"]
     assert setup["ready"] is True and setup["ok"] is False
     assert [x["ok"] for x in setup["checks"] if x["label"].startswith("Authorization")] == [False]
@@ -186,14 +187,13 @@ authorization:
   authorized_by: J. Doe, CISO, Example Corp
   reference: RoE 2026-014
 """, encoding="utf-8")
-    c = client(settings, runner)
+    c.harness.rebind()
     setup = c.get("/api/mission").json()["setup"]
     assert setup["ok"] is True
     brief = c.harness.resume_brief()["engagement"]
     assert brief["kind"] == "client" and brief["authorization"]["reference"] == "RoE 2026-014" and "allows nothing" in brief["note"]
     assert c.get("/api/engagement").json()["authorization"]["authorized_by"] == "J. Doe, CISO, Example Corp"
     # it changes no verdict: an excluded address stays denied, an unknown one stays unknown
-    sign_in(c)
     plan = c.post("/api/plans", json={"targets": ["10.213.77.1", "192.0.2.7"]}, headers={"X-Operator-Token": c.token}).json()
     assert plan["status"] == "blocked"
 

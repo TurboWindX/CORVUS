@@ -216,6 +216,40 @@ function LoginForm({ act, done }: { act: Act; done: () => void }) {
 }
 
 export function App() {
+  const auth = usePoll<AuthState>("/auth", 5000);
+  const [notice, setNotice] = useState("");
+  const refreshAuth = () => void auth.refresh();
+  const act: Act = async (fn) => {
+    try {
+      await fn();
+      setNotice("");
+    } catch (err) {
+      setNotice((err as Error).message);
+      refreshAuth();
+    }
+  };
+  if (auth.data?.authenticated) {
+    return <OperatorApp refreshAuth={refreshAuth} />;
+  }
+  return (
+    <main>
+      {auth.data?.setup_required ? (
+        <SetupForm act={act} done={refreshAuth} />
+      ) : (
+        <section className="card auth">
+          <div className="auth-hero">
+            <img src="/corvus-logo.png" alt="CORVUS" className="corvus-hero-logo" />
+          </div>
+          <h3>Operator login</h3>
+          {auth.data && <LoginForm act={act} done={refreshAuth} />}
+        </section>
+      )}
+      {(notice || auth.error) && <div className="banner error" role="alert">{notice || auth.error}</div>}
+    </main>
+  );
+}
+
+function OperatorApp({ refreshAuth }: { refreshAuth: () => void }) {
   const [tab, setTab] = useState<Tab>("Workspace");
   const [railCollapsed, setRailCollapsed] = useState<boolean>(loadCollapsed);
   const mission = usePoll<Mission>("/mission", 3000);
@@ -227,7 +261,6 @@ export function App() {
   const [engMenuOpen, setEngMenuOpen] = useState(false);
   const engagement = usePoll<Engagement>("/engagement", 3000);
   const engagements = usePoll<EngagementsPayload>("/engagements", 8000);
-  const auth = usePoll<AuthState>("/auth", 5000);
   const network = usePoll<NetworkInfo>("/network", 5000);
   const intel = usePoll<IntelStatus>("/intel/status", 15000);
   const [advisoryHostFilter, setAdvisoryHostFilter] = useState("");
@@ -285,15 +318,13 @@ export function App() {
       setNotice(null);
     } catch (err) {
       setNotice((err as Error).message);
-      void auth.refresh();
+      refreshAuth();
     }
   };
 
   const killed = engagement.data?.kill_switch ?? false;
   const stopping = engagement.data?.stopping ?? false;
   const shutdownErrors = engagement.data?.shutdown_errors ?? [];
-  const signedIn = auth.data?.authenticated ?? false;
-  const refreshAuth = () => void auth.refresh();
   const planList = plans.data ?? [];
   const relayList = relays.data?.sessions ?? [];
   const pivotList = pivots.data?.pivots ?? [];
@@ -340,7 +371,7 @@ export function App() {
                     key={item.name}
                     type="button"
                     className={`eng-drop-item${item.active ? " active" : ""}`}
-                    disabled={item.active || !signedIn || !engagements.data?.writable}
+                    disabled={item.active || !engagements.data?.writable}
                     onClick={() => {
                       setEngMenuOpen(false);
                       void act(async () => {
@@ -406,34 +437,30 @@ export function App() {
         </div>
         <span className="spacer" />
         <div className="controls">
-          {signedIn ? (
-            <>
-              <span className="session-pill" title="Operator session active in this browser tab">
-                <span className="chip-dot allow" aria-hidden="true" />
-                operator
-              </span>
-              <button
-                type="button"
-                className="ghost-btn"
-                onClick={() =>
-                  act(async () => {
-                    await api("/logout", {});
-                    setToken("");
-                    refreshAuth();
-                  })
+          <span className="session-pill" title="Operator session active in this browser tab">
+            <span className="chip-dot allow" aria-hidden="true" />
+            operator
+          </span>
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={() =>
+              act(async () => {
+                try {
+                  await api("/logout", {});
+                } finally {
+                  setToken("");
+                  window.location.reload();
                 }
-              >
-                Log out
-              </button>
-            </>
-          ) : (
-            auth.data && !auth.data.setup_required && <LoginForm act={act} done={refreshAuth} />
-          )}
+              })
+            }
+          >
+            Log out
+          </button>
           <button
             type="button"
             className={killed ? "kill engaged" : "kill"}
-            disabled={!signedIn || stopping}
-            title={signedIn ? "" : "Log in to use the kill switch"}
+            disabled={stopping}
             onClick={() =>
               act(async () => {
                 await api("/killswitch", {
@@ -524,86 +551,80 @@ export function App() {
             </button>
           </div>
         </nav>
-        <main className={(tab === "Workspace" || tab === "Chat") && !auth.data?.setup_required ? "work" : ""}>
-          {auth.data?.setup_required ? (
-            <SetupForm act={act} done={refreshAuth} />
-          ) : (
-            <>
-              <div className="work-keep" style={{ display: tab === "Workspace" ? "flex" : "none" }}>
-                <TabBoundary>
-                  <Workspace
-                    act={act}
-                    signedIn={signedIn}
-                    mission={mission.data}
-                    plans={planList}
-                    refreshPlans={() => void plans.refresh()}
-                    leftOpenCount={leftOpenCount}
-                    refreshMission={() => void mission.refresh()}
-                    openView={openView}
-                    openAdvisories={openAdvisories}
-                    visible={tab === "Workspace"}
-                  />
-                </TabBoundary>
+        <main className={tab === "Workspace" || tab === "Chat" ? "work" : ""}>
+          <div className="work-keep" style={{ display: tab === "Workspace" ? "flex" : "none" }}>
+            <TabBoundary>
+              <Workspace
+                act={act}
+                signedIn
+                mission={mission.data}
+                plans={planList}
+                refreshPlans={() => void plans.refresh()}
+                leftOpenCount={leftOpenCount}
+                refreshMission={() => void mission.refresh()}
+                openView={openView}
+                openAdvisories={openAdvisories}
+                visible={tab === "Workspace"}
+              />
+            </TabBoundary>
+          </div>
+          {tab === "Chat" && (
+            <div className="work-keep" style={{ display: "flex" }}>
+              <TabBoundary key="Chat">
+                <ChatTab
+                  act={act}
+                  signedIn
+                  plans={planList}
+                  refreshPlans={() => {
+                    void plans.refresh();
+                    void mission.refresh();
+                  }}
+                  openView={openView}
+                />
+              </TabBoundary>
+            </div>
+          )}
+          {tab !== "Workspace" && tab !== "Chat" && (
+            <div className="page-shell">
+              <div className="page-header">
+                <span className="page-header-icon" aria-hidden="true">
+                  <NavIcon name={tab} />
+                </span>
+                <div className="page-header-text">
+                  <h2>{tab}</h2>
+                  {PAGE_SUBTITLE[tab] && <p className="muted">{PAGE_SUBTITLE[tab]}</p>}
+                </div>
               </div>
-              {tab === "Chat" && (
-                <div className="work-keep" style={{ display: "flex" }}>
-                  <TabBoundary key="Chat">
-                    <ChatTab
-                      act={act}
-                      signedIn={signedIn}
-                      plans={planList}
-                      refreshPlans={() => {
-                        void plans.refresh();
-                        void mission.refresh();
-                      }}
-                      openView={openView}
-                    />
-                  </TabBoundary>
-                </div>
-              )}
-              {tab !== "Workspace" && tab !== "Chat" && (
-                <div className="page-shell">
-                  <div className="page-header">
-                    <span className="page-header-icon" aria-hidden="true">
-                      <NavIcon name={tab} />
-                    </span>
-                    <div className="page-header-text">
-                      <h2>{tab}</h2>
-                      {PAGE_SUBTITLE[tab] && <p className="muted">{PAGE_SUBTITLE[tab]}</p>}
-                    </div>
-                  </div>
-                  <TabBoundary key={tab}>
-                    {tab === "Plans" && <PlansTab act={act} signedIn={signedIn} />}
-                    {tab === "Relay" && <RelayTab act={act} signedIn={signedIn} />}
-                    {tab === "Left open" && <LeftOpenTab act={act} signedIn={signedIn} />}
-                    {tab === "Coverage" && <CoverageTab />}
-                    {tab === "Advisories" && (
-                      <AdvisoriesTab
-                        signedIn={signedIn}
-                        hostFilter={advisoryHostFilter}
-                        onClearHostFilter={() => setAdvisoryHostFilter("")}
-                        onIntelChanged={() => void intel.refresh()}
-                      />
-                    )}
-                    {tab === "Findings" && <FindingsTab act={act} signedIn={signedIn} />}
-                    {tab === "Depot" && <DepotTab act={act} signedIn={signedIn} />}
-                    {tab === "Cracking" && <CrackingTab act={act} signedIn={signedIn} />}
-                    {tab === "Paths" && <PathsTab />}
-                    {tab === "Scope" && (
-                      <EngagementTab act={act} signedIn={signedIn} onChanged={refreshAllAfterEngagementChange} />
-                    )}
-                    {tab === "Assistant" && (
-                      <AssistantTab act={act} signedIn={signedIn} openView={(view) => setTab(view as Tab)} />
-                    )}
-                    {tab === "Network" && <NetworkTab scope={engagement.data?.scope} act={act} signedIn={signedIn} />}
-                    {tab === "Lab" && <LabTab signedIn={signedIn} engagementKind={engagement.data?.kind}
-                      engagementName={engagement.data?.name} onChanged={refreshAllAfterEngagementChange} />}
-                    {tab === "Autonomy" && <AutonomyTab act={act} signedIn={signedIn} engagement={engagement.data} />}
-                    {tab === "Evidence" && <EvidenceTab act={act} signedIn={signedIn} />}
-                  </TabBoundary>
-                </div>
-              )}
-            </>
+              <TabBoundary key={tab}>
+                {tab === "Plans" && <PlansTab act={act} signedIn />}
+                {tab === "Relay" && <RelayTab act={act} signedIn />}
+                {tab === "Left open" && <LeftOpenTab act={act} signedIn />}
+                {tab === "Coverage" && <CoverageTab />}
+                {tab === "Advisories" && (
+                  <AdvisoriesTab
+                    signedIn
+                    hostFilter={advisoryHostFilter}
+                    onClearHostFilter={() => setAdvisoryHostFilter("")}
+                    onIntelChanged={() => void intel.refresh()}
+                  />
+                )}
+                {tab === "Findings" && <FindingsTab act={act} signedIn />}
+                {tab === "Depot" && <DepotTab act={act} signedIn />}
+                {tab === "Cracking" && <CrackingTab act={act} signedIn />}
+                {tab === "Paths" && <PathsTab />}
+                {tab === "Scope" && (
+                  <EngagementTab act={act} signedIn onChanged={refreshAllAfterEngagementChange} />
+                )}
+                {tab === "Assistant" && (
+                  <AssistantTab act={act} signedIn openView={(view) => setTab(view as Tab)} />
+                )}
+                {tab === "Network" && <NetworkTab scope={engagement.data?.scope} act={act} signedIn />}
+                {tab === "Lab" && <LabTab signedIn engagementKind={engagement.data?.kind}
+                  engagementName={engagement.data?.name} onChanged={refreshAllAfterEngagementChange} />}
+                {tab === "Autonomy" && <AutonomyTab act={act} signedIn engagement={engagement.data} />}
+                {tab === "Evidence" && <EvidenceTab act={act} signedIn />}
+              </TabBoundary>
+            </div>
           )}
         </main>
       </div>

@@ -43,7 +43,7 @@ class Settings(BaseModel):
     assistant_url: str | None = None
     assistant_bind: str = "127.0.0.1"
     assistant_port: int = 8792
-    # Optional bearer token required on /mcp requests when set (TH_MCP_TOKEN).
+    # Optional fixed assistant token (TH_MCP_TOKEN). Core generates one if unset.
     mcp_token: str | None = None
 
     max_plan_addresses: int = 65536

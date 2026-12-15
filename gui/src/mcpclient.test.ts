@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { McpClientView } from "./McpClientCard";
 import { mcpConfig, McpTokenState, mcpUrl, requiredLine, tokenLine } from "./mcpClient";
 
-const none: McpTokenState = { set: false, created_at: null, ends_with: null, required: false };
+const none: McpTokenState = { set: false, created_at: null, ends_with: null, required: true };
 const held: McpTokenState = { set: true, created_at: "2026-12-14T15:02:11+00:00", ends_with: "x9Qk", required: true };
 const nothing = () => {};
 
@@ -42,9 +42,10 @@ describe("the operator's MCP client token", () => {
     expect(tokenLine({ ...held, created_at: null })).toBe("A token ending in x9Qk.");
   });
 
-  it("says what a client with no token meets", () => {
-    expect(requiredLine(held)).toBe("A call with no token is refused right now.");
-    expect(requiredLine(none)).toContain("refused whenever workers are running");
+  it("shows the authentication requirement even before issuing a client token", () => {
+    expect(requiredLine(held)).toBe("Every MCP request requires a valid token.");
+    expect(draw(none, null)).toContain(requiredLine(held));
+    expect(requiredLine({ ...none, required: false })).toContain("allows anonymous MCP requests");
   });
 
   it("offers to make a token when there is none, and to replace or revoke the one there is", () => {

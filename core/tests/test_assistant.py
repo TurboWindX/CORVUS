@@ -244,7 +244,7 @@ def test_a_message_queued_during_a_turn_is_sent_when_it_ends(tmp_path):
 
 def test_only_the_operator_talks_to_the_assistant(settings, runner):
     c = client(settings, runner)
-    assert c.get("/api/assistant").json() == {"configured": False}  # no assistant container in this set-up
+    assert c.get("/api/assistant").status_code == 401
     assert c.post("/api/assistant/turn", json={"text": "scan"}).status_code == 401
     assert c.post("/api/assistant/stop").status_code == 401
     assert c.post("/api/assistant/reset").status_code == 401

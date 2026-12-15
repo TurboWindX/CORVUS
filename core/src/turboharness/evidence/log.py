@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,16 +40,20 @@ class EvidenceLog:
         self._prev = GENESIS
         self._good_end = 0
         self._open_issues: list[dict[str, Any]] = []
+        self._worker_completions: set[tuple[str, str]] = set()
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
-            for record in self._iter():
+            for record in self._iter(loading=True):
                 self._seq, self._prev = record["seq"], record["hash"]
-                self._track_issue(record)
+                self._track_record(record)
             self._heal()
 
-    def _track_issue(self, record: dict[str, Any]) -> None:
+    def _track_record(self, record: dict[str, Any]) -> None:
         kind = record.get("kind")
-        if kind == "harness_issue":
+        if kind == "crow_finished":
+            payload = record["payload"]
+            self._worker_completions.add((str(payload.get("murder")), str(payload.get("crow"))))
+        elif kind == "harness_issue":
             self._open_issues.append(record)
         elif kind == "harness_issues_acknowledged":
             self._open_issues.clear()
@@ -57,7 +63,11 @@ class EvidenceLog:
         with self._lock:
             return list(reversed(self._open_issues))
 
-    def _iter(self):
+    def has_worker_completion(self, event: dict) -> bool:
+        with self._lock:
+            return (str(event["murder"]), str(event["crow"])) in self._worker_completions
+
+    def _iter(self, *, loading: bool = False):
         """Yield each record, by byte, so a crash fragment can be told from tampering.
 
         An unclean shutdown can leave the last block never flushed: the filesystem reads it back
@@ -69,7 +79,6 @@ class EvidenceLog:
         A record edited in place stays valid JSON and loads here as before -- verify() still catches
         that by the hash chain; this guard is only about lines that do not parse at all.
         """
-        self._good_end = 0
         corrupt_at: int | None = None  # a NUL fragment seen but not yet known to be trailing
         with open(self.path, "rb") as handle:
             offset = 0
@@ -89,7 +98,8 @@ class EvidenceLog:
                     record = json.loads(raw.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError) as exc:
                     raise EvidenceError(f"{self.path}: line {lineno} is not valid JSON: {exc}") from exc
-                self._good_end = end
+                if loading:
+                    self._good_end = end
                 yield record
 
     def _heal(self) -> None:
@@ -117,28 +127,53 @@ class EvidenceLog:
                 "prev": self._prev,
             }
             record["hash"] = _digest(record)
-            with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
-                handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+            line = (json.dumps(record, ensure_ascii=True) + "\n").encode("utf-8")
+            # Unbuffered writes keep close() from replaying a short write after rollback.
+            with open(self.path, "ab", buffering=0) as handle:
+                start = handle.seek(0, os.SEEK_END)
+                if start != self._good_end:
+                    raise EvidenceError("evidence length changed outside this writer")
+                try:
+                    if handle.write(line) != len(line):
+                        raise OSError("short evidence write")
+                    os.fsync(handle.fileno())
+                except OSError:
+                    handle.truncate(start)
+                    os.fsync(handle.fileno())
+                    raise
+            self._good_end = start + len(line)
             self._seq, self._prev = record["seq"], record["hash"]
-            self._track_issue(record)
+            self._track_record(record)
             return record
 
     def read(self, limit: int | None = None) -> list[dict[str, Any]]:
         with self._lock:
             if not self.path.exists():
                 return []
-            records = list(self._iter())
-            return records[-limit:] if limit else records
+            if limit and limit > 0:
+                return list(deque(self._iter(), maxlen=limit))
+            return list(self._iter())
 
     def verify(self) -> tuple[bool, int | None]:
         """Return (intact, seq of first bad record)."""
-        prev, expected = GENESIS, 1
-        for record in self.read():
-            if (
-                record.get("seq") != expected
-                or record.get("prev") != prev
-                or record.get("hash") != _digest(record)
-            ):
-                return False, record.get("seq", expected)
-            prev, expected = record["hash"], expected + 1
-        return True, None
+        snapshot = self.verified_tail(0)
+        return snapshot["intact"], snapshot["first_bad_seq"]
+
+    def verified_tail(self, limit: int) -> dict:
+        """Verify all history and collect a bounded tail from the same read."""
+        with self._lock:
+            tail: deque[dict] = deque(maxlen=limit)
+            prev, expected, bad = GENESIS, 1, None
+            if self.path.exists():
+                for record in self._iter():
+                    if bad is None and (
+                        record.get("seq") != expected or record.get("prev") != prev
+                        or record.get("hash") != _digest(record)
+                    ):
+                        bad = expected
+                    prev, expected = record.get("hash", ""), expected + 1
+                    tail.append(record)
+            if bad is None and (expected - 1 != self._seq or prev != self._prev):
+                bad = min(expected, self._seq + 1)
+            return {"intact": bad is None, "first_bad_seq": bad, "records": list(reversed(tail)),
+                    "open_harness_issues": list(reversed(self._open_issues))}

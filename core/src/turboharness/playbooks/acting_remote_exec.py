@@ -78,7 +78,7 @@ acting.register(Acting(
     masked_command=lambda request: remote_exec.render_command(request),
     started_extra=lambda spec, request: {
         "argv": remote_exec.build_argv(request, mask=True),  # login masked
-        "credential_id": spec.credential_id, "ticket_id": spec.ticket_id, "ticket_id": spec.ticket_id,
+        "credential_id": spec.credential_id, "ticket_id": spec.ticket_id,
         "method": spec.method.value,
         "host": spec.host,
     },

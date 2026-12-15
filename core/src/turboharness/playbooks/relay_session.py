@@ -116,7 +116,7 @@ async def _bring_up(engine, relay_store, session: RelaySession, approver: str) -
         try:
             request = KrbRelayStartRequest(spec=spec, **secrets)
         except ValueError as exc:
-            raise PlaybookError(str(exc)) from exc
+            raise PlaybookError(engine._failure_text(exc, secrets)) from None
         info = await engine.runner.relay_start_krbrelayx(request)
     else:
         info = await engine.runner.relay_start(spec)
@@ -315,7 +315,8 @@ async def start_relay(
         approver, _reason = engine.autonomy.decide(session)
         if approver:
             session.decided_by = approver
-            await _bring_up(engine, relay_store, session, approver)
+            with engine.starting_session():
+                await _bring_up(engine, relay_store, session, approver)
             engine.autonomy.used(approver, session)
     relay_store.save()
     return session
@@ -333,7 +334,8 @@ async def approve_relay(engine, relay_store, session_id: str, operator: str) -> 
     if engine.store.kill_switch:
         raise PlaybookError("kill switch is engaged")
     session.decided_by = operator
-    await _bring_up(engine, relay_store, session, operator)
+    with engine.starting_session():
+        await _bring_up(engine, relay_store, session, operator)
     return session
 
 
@@ -400,10 +402,14 @@ async def coerce(
 
     revealed = engine.depot.reveal([credential_id], requested_by)[0]
     listener_ip, listener_port = session.coerce_address()
-    req = CoerceRequest(
-        victim=record.victim, listener_ip=listener_ip, listener_port=listener_port, method=meth,
-        domain=domain, username=username, **_secret_kwargs(revealed),
-    )
+    secrets = _secret_kwargs(revealed)
+    try:
+        req = CoerceRequest(
+            victim=record.victim, listener_ip=listener_ip, listener_port=listener_port, method=meth,
+            domain=domain, username=username, **secrets,
+        )
+    except ValueError as exc:
+        raise PlaybookError(engine._failure_text(exc, secrets)) from None
     record.decided_by = approver
     result = await engine.runner.relay_coerce(session.runner_sid, req)
     record.status = CoerceStatus.fired

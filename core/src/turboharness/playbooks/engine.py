@@ -191,11 +191,25 @@ class PlaybookEngine:
         self.directory = None  # set by the harness; a finished collection is ingested into it
         self._dns_resolver: Callable[[str], list[str]] | None = None  # injectable for tests
         self._tasks: dict[str, asyncio.Task] = {}
+        self.session_starts: set[asyncio.Event] = set()
         # The plan queue has one door: a plan a crow proposes outside its slice is refused there.
         crowfence.install(store, evidence)
         # What is being sent right now, per plan: for the operator's eyes, never stored.
         # Port numbers and addresses in it are provisional until the step's result is read.
         self.activity: dict[str, dict] = {}
+
+    @contextlib.contextmanager
+    def starting_session(self):
+        """Make approvals visible to shutdown before the first remote await."""
+        if self.store.kill_switch:
+            raise PlaybookError("kill switch is engaged")
+        finished = asyncio.Event()
+        self.session_starts.add(finished)
+        try:
+            yield
+        finally:
+            self.session_starts.remove(finished)
+            finished.set()
 
     # -- planning ------------------------------------------------------------
 

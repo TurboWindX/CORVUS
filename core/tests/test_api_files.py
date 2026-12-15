@@ -65,8 +65,7 @@ def test_the_file_quota_is_read_and_set_by_an_operator(client):
 
 
 def test_the_quota_routes_need_the_operator(client):
-    # reading it is like reading the listing (numbers, no content); setting it is the operator's
-    assert client.get("/api/loot/files/quota").status_code == 200 and client.get("/api/loot/files/quota").json()["quota_gb"] == 20
+    assert client.get("/api/loot/files/quota").status_code == 401
     assert client.post("/api/loot/files/quota", json={"gb": 5}).status_code == 401
 
 

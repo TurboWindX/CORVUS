@@ -233,3 +233,68 @@ def test_failed_shutdown_remains_visible_and_retryable(settings, runner, monkeyp
     second = c.post("/api/killswitch", json={"engaged": True}, headers=headers)
     assert second.json() == {"kill_switch": True} and len(calls) == 2
     assert not Store(c.harness.dir / "state.json").shutdown_errors
+
+
+def test_interrupted_shutdown_survives_restart_until_retry(settings, runner, monkeypatch):
+    h = Harness(settings, runner)
+
+    async def interrupted():
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "cancel_all", interrupted)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(h.kill("operator"))
+    assert not h.stopping
+    recovered = Harness(settings, runner)
+    assert recovered.store.kill_switch
+    assert recovered.store.shutdown_errors == ["interrupted shutdown"]
+    assert asyncio.run(recovered.kill("operator")) == []
+    saved = Store(recovered.dir / "state.json")
+    assert saved.kill_switch and not saved.shutdown_errors
+
+
+def test_shutdown_sweeps_again_after_inflight_approval(settings, runner, monkeypatch):
+    h = Harness(settings, runner)
+    sweeps = []
+
+    async def stop(*args, **kwargs):
+        sweeps.append(bool(h.playbooks.session_starts))
+
+    async def scenario():
+        with h.playbooks.starting_session():
+            with pytest.raises(EngagementError):
+                h.ensure_idle()
+            shutdown = asyncio.create_task(h.kill("operator"))
+            await asyncio.sleep(0)
+            assert h.stopping and h.store.kill_switch
+            with pytest.raises(PlaybookError):
+                with h.playbooks.starting_session():
+                    pytest.fail("second approval accepted")
+        assert await shutdown == []
+
+    monkeypatch.setattr(pivot_session, "stop_all", stop)
+    asyncio.run(scenario())
+    assert sweeps == [True, False]
+
+
+@pytest.mark.parametrize("after_append", [False, True])
+def test_worker_audit_replay_is_idempotent(settings, runner, monkeypatch, after_append):
+    h = Harness(settings, runner)
+    mid, ids, _, _ = h.crows.mint_murder(
+        [{"name": "audit", "brief": "review", "tools": ["scope_check"]}], {"scope_check"}
+    )
+    original = h.evidence.append
+
+    def crash(*args, **kwargs):
+        if after_append:
+            original(*args, **kwargs)
+        raise OSError("simulated crash")
+
+    monkeypatch.setattr(h.evidence, "append", crash)
+    with pytest.raises(OSError, match="simulated crash"):
+        h.record_murder_views({"crows": [{"id": ids["audit"], "murder_id": mid, "status": "done"}]})
+    recovered = Harness(settings, runner)
+    assert recovered.store.usage["crow_runs"] == 1
+    assert sum(e["kind"] == "crow_finished" for e in recovered.evidence.read()) == 1
+    assert recovered.evidence.verify() == (True, None)

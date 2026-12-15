@@ -30,12 +30,27 @@ def sign_in(c: TestClient) -> None:
     auth = c.get("/api/auth", headers={"X-Operator-Token": c.token}).json()
     assert auth == {"setup_required": False, "authenticated": True}
 
+    # Mirror GUI reads after login. An explicit header (including an empty one)
+    # overrides this. Mutations still require an explicit token in each test.
+    def signed_read(request):
+        if request.method == "GET" and request.url.path.startswith("/api/"):
+            request.headers.setdefault("X-Operator-Token", c.token)
+
+    c.event_hooks["request"].append(signed_read)
+
+
+def _mcp_headers(c: TestClient) -> dict[str, str]:
+    """Use a real test client credential only for requests that expect MCP access."""
+    if not hasattr(c, "mcp_token"):
+        c.mcp_token = c.harness.mcp_client.issue()
+    return {"Authorization": f"Bearer {c.mcp_token}"}
+
 
 def rpc(c: TestClient, method: str, params: dict | None = None, session: str | None = None, id_: int | None = 1):
     body = {"jsonrpc": "2.0", "method": method, "params": params or {}}
     if id_ is not None:
         body["id"] = id_
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    headers = {**_mcp_headers(c), "Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
     if session:
         headers["mcp-session-id"] = session
     response = c.post("/mcp", json=body, headers=headers)
@@ -171,6 +186,40 @@ def test_foreign_host_header_rejected(settings, runner):
         assert c.get("/api/engagement").status_code == 400
 
 
+def test_private_reads_require_login_before_any_reconciliation(settings, runner, monkeypatch):
+    c = client(settings, runner)
+    assert c.get("/api/health").status_code == c.get("/api/auth").status_code == 200
+    monkeypatch.setattr(c.harness, "record_murder_views", lambda *_: pytest.fail("unexpected reconciliation"))
+    for path in ("engagements", "plans", "loot", "evidence", "budget", "assistant", "assistant/threads",
+                 "murder", "directory", "findings", "pivots", "relay/foo", "lab/config"):
+        response = c.get("/api/" + path)
+        assert response.status_code == 401, path
+        assert response.headers["cache-control"] == "no-store"
+    sign_in(c)
+    assert c.get("/api/engagements").status_code == 200
+    assert c.get("/api/engagements", headers={"X-Operator-Token": ""}).status_code == 401
+
+
+def test_thread_id_is_one_validated_path_segment(settings, runner):
+    c = client(settings, runner)
+    sign_in(c)
+    headers = {"X-Operator-Token": c.token}
+    for bad in ("unknown%3Fquery", "not.valid", "x" * 65):
+        base = f"/api/assistant/threads/{bad}"
+        assert c.get(base + "/events").status_code == 422
+        for suffix in ("", "/select", "/delete"):
+            assert c.post(base + suffix, headers=headers, json={}).status_code == 422
+    assert c.get("/api/assistant/threads/one%2Ftwo/events").status_code == 404
+
+
+def test_mcp_origin_and_host_rejected_before_token_lookup(settings, runner, monkeypatch):
+    c = client(settings, runner)
+    monkeypatch.setattr(c.harness.crows, "lookup", lambda *_: pytest.fail("credentials inspected"))
+    for key, value, code in (("Host", "foreign.invalid", 400), ("Origin", "https://foreign.invalid", 403)):
+        response = c.post("/mcp", headers={key: value, "Authorization": "Bearer synthetic"})
+        assert response.status_code == code
+
+
 def test_no_secret_reaches_disk_or_log(settings, runner, capsys):
     with client(settings, runner) as c:
         sign_in(c)
@@ -180,7 +229,8 @@ def test_no_secret_reaches_disk_or_log(settings, runner, capsys):
             p.read_text(encoding="utf-8", errors="ignore") for p in settings.data_dir.rglob("*") if p.is_file()
         )
         assert PASSPHRASE not in everything and c.token not in everything
-        kinds = [r["kind"] for r in c.get("/api/evidence").json()["records"]]
+        assert c.get("/api/evidence").status_code == 401
+        kinds = [r["kind"] for r in c.harness.evidence.read()]
         assert "operator_setup" in kinds and "operator_login" in kinds and "auth_failed" in kinds
 
 
@@ -200,19 +250,14 @@ def test_the_mcp_endpoint_trusts_the_hosts_the_whole_app_trusts(settings, runner
     assert told.allowed_origins[-1] == "http://10.213.251.2:*"
 
     settings.allowed_hosts = [*settings.allowed_hosts, "10.213.251.2"]
-    init = {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}
-
-    def ask(c: TestClient, host: str):
-        return c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": init},
-                      headers={"Host": host})
 
     with client(settings, runner) as c:
         sign_in(c)
         for stranger in ("10.9.9.9:8787", "localhost.example:8787", "evil.test"):
-            refused = ask(c, stranger)
+            refused = _mcp(c, stranger)
             assert refused.status_code == 400 and refused.text == "Invalid host header", stranger
         for trusted in ("10.213.251.2:8787", "127.0.0.1:8787", "localhost:8787", "10.213.251.2:99999"):
-            let_by = ask(c, trusted)
+            let_by = _mcp(c, trusted)
             assert let_by.status_code == 200, (trusted, let_by.status_code, let_by.text[:200])
 
 
@@ -222,7 +267,7 @@ INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
 
 
 def _mcp(c: TestClient, host: str, origin: str | None = None):
-    headers = {"Host": host}
+    headers = {**_mcp_headers(c), "Host": host}
     if origin is not None:
         headers["Origin"] = origin
     return c.post("/mcp", json=INIT, headers=headers)

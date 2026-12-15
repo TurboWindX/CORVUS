@@ -1,8 +1,44 @@
 import json
+import os
 
 import pytest
 
 from turboharness.evidence.log import EvidenceError, EvidenceLog
+
+
+def test_failed_sync_rolls_back_entire_append(tmp_path, monkeypatch):
+    log = EvidenceLog(tmp_path / "e.jsonl", "eng")
+    log.append("first", {})
+    before = log.path.read_bytes()
+    sync = os.fsync
+    attempts = []
+
+    def fail_once(fd):
+        attempts.append(fd)
+        if len(attempts) == 1:
+            raise OSError("sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_once)
+    with pytest.raises(OSError, match="sync failed"):
+        log.append("harness_issue", {})
+    assert log.path.read_bytes() == before and not log.open_harness_issues()
+    assert log.append("next", {})["seq"] == 2
+    assert log.verify() == (True, None)
+
+
+def test_verified_tail_rechecks_old_records_and_detects_truncation(tmp_path):
+    log = EvidenceLog(tmp_path / "e.jsonl", "eng")
+    for i in range(4):
+        log.append("note", {"i": i})
+    original = log.path.read_bytes()
+    assert [r["seq"] for r in log.verified_tail(2)["records"]] == [4, 3]
+    log.path.write_bytes(original.replace(b'"i": 0', b'"i": 9'))
+    assert log.verified_tail(1)["first_bad_seq"] == 1
+    log.path.write_bytes(b"".join(original.splitlines(keepends=True)[:-1]))
+    assert log.verify() == (False, 4)
+    with pytest.raises(EvidenceError):
+        log.append("later", {})
 
 
 def test_chain_and_tamper_detection(tmp_path):

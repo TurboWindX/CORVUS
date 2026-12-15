@@ -50,6 +50,12 @@ Code: `core/src/turboharness/pivot_gate.py`, `pivot_models.py`, `playbooks/pivot
 
 ## Policy and execution
 
+### Operator access
+
+Core requires an operator token for GET and HEAD requests under `/api/` except for `/api/health` and `/api/auth`. The GUI waits for an authenticated session before mounting the workspace or polling private data. Assistant thread IDs are single path segments of 1 to 64 ASCII letters, digits, underscores or hyphens. Tests confirm that an encoded slash fails route matching (404) and invalid characters in a matched segment fail validation (422).
+
+Assistant CLI processes inherit a small set of runtime variables. Each provider adds its own settings and credentials explicitly. Version probes and login helpers omit ambient provider secrets. Proxy variables are also excluded from the inherited environment.
+
 ### Scope policy
 
 Code: `core/src/turboharness/policy/scope.py`
@@ -102,11 +108,11 @@ Code: `core/src/turboharness/workers.py`, `murder.py`
 The worker runner and its caps live in the assistant service; `core` mints and revokes per-worker bearer leases, filters each worker's tool list, refuses out-of-slice targets, and rolls finished worker spend into the engagement budget.
 
 - A worker is never given a relay tool (`relay_start`, `relay_coerce`, `relay_stop`), a pivot tool or a murder of its own. The address a coercion is pointed at (`listener_ip`, `victim`) is held to the worker's slice like any target.
-- A call to `/mcp` with a worker's token is that worker's; a call with no token used to be the brain's. `core` now makes a token of its own when `TH_MCP_TOKEN` is not set and sends it to the assistant service with each turn, so the brain always brings one, and while any worker lease is live a call with no token is refused. An MCP client of the operator's own that brings no token is refused during that time too.
+- Every request to `/mcp` requires a valid token, including on first launch and after revocation. Core checks the host and origin before checking credentials. Worker tokens identify individual workers. Core sends the assistant a token on each turn, generating one at startup when `TH_MCP_TOKEN` is unset. An operator's GUI session cannot authenticate an MCP request.
 - Such a client (an editor, a second assistant) is given a token in the **Assistant** tab, section **MCP Access**, under *Your own MCP client*: **Make a token** shows it once, with the entry to paste into the client's `.mcp.json`. `core` keeps its SHA-256 only (`mcp-client.token` in its data directory), so it cannot be shown again; **Replace token** ends the one in use at once, **Revoke** ends it with no successor, and both are written to the evidence log without the token. A client that brings it is served as the brain is, with or without workers running, and also where the deployment sets `TH_MCP_TOKEN`. There is one such token at a time.
 - A lease ends when its worker ends, or is revoked. One that nobody ends (the assistant service restarted) runs out by itself: a worker that has reached `core` has its run's seconds and ten minutes from its first request; one still waiting for its turn is kept for as long as the assistant service lists it, and for two hours after.
 
-Core accepts a worker report only when both the group ID and worker ID match a lease or stored record for the active engagement. It commits the terminal status and spend together in SQLite. Repeated polls and restarts therefore do not count that completion twice. The evidence log is a separate write.
+Core accepts a worker report only when both the group ID and worker ID match a lease or stored record for the active engagement. Core commits terminal status, spend and a pending audit event together in SQLite, then appends the event to the evidence log. When opening the engagement or reconciling another report, Core replays pending events and skips completions already logged for the same group and worker.
 
 ### Local models
 
@@ -156,7 +162,7 @@ Ingests SharpHound zips (uploaded via the graph or collected via a governed coll
 
 Code: `core/src/turboharness/evidence/log.py`
 
-Append-only, hash-chained JSONL verified on the **Evidence** tab, with raw tool artifacts stored beside it.
+Core syncs each hash-chained JSONL record to disk before acknowledging it. If a write or sync fails, Core attempts to truncate the file to its previous length and reports the error. The **Evidence** tab verifies the full chain and collects recent records in the same pass. Raw tool artifacts live beside the log.
 
 ## Loot
 

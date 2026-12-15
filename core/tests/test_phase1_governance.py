@@ -124,7 +124,7 @@ def test_proposer_advisories_nudge_and_mcp_bearer_guard(tmp_path: Path) -> None:
         mcp_token="secret-mcp-token-123",
     )
     app = create_app(settings)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost:8787")
 
     # Unauthenticated /mcp rejected when TH_MCP_TOKEN is configured
     unauth = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})

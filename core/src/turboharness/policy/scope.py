@@ -25,6 +25,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
+
+def _subnet_of(child: IPNetwork, parent: IPNetwork) -> bool:
+    if isinstance(child, ipaddress.IPv4Network):
+        return isinstance(parent, ipaddress.IPv4Network) and child.subnet_of(parent)
+    return isinstance(parent, ipaddress.IPv6Network) and child.subnet_of(parent)
+
 _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?"
     r"(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$"
@@ -472,7 +478,7 @@ class ScopeEngine:
     def _classify_net(self, net: IPNetwork) -> tuple[Tier, str]:
         """Tier of a network that no scope entry splits."""
         covering = [
-            (n, t) for n, t in self._nets if n.version == net.version and net.subnet_of(n)
+            (n, t) for n, t in self._nets if _subnet_of(net, n)
         ]
         for n, tier in covering:
             if tier is Tier.excluded:
@@ -490,7 +496,7 @@ class ScopeEngine:
     def _split(self, net: IPNetwork) -> list[tuple[IPNetwork, Tier, str]]:
         """Cut a network along scope-entry boundaries."""
         splits = any(
-            n.version == net.version and n.prefixlen > net.prefixlen and n.subnet_of(net)
+            n.prefixlen > net.prefixlen and _subnet_of(n, net)
             for n, _ in self._nets
         )
         if not splits:
@@ -537,7 +543,8 @@ class ScopeEngine:
             grouped.setdefault((tier, rule), []).append(piece)
         pieces: list[tuple[IPNetwork, Piece]] = []
         for (tier, rule), nets in grouped.items():
-            for merged in ipaddress.collapse_addresses(nets):
+            # All pieces descend from the single input network, hence one family.
+            for merged in ipaddress.collapse_addresses(nets):  # type: ignore[type-var]
                 if gate:
                     verdict, why = Verdict.deny, gate[0]
                 else:

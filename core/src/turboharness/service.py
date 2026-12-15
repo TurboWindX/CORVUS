@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ipaddress
 import logging
@@ -107,6 +108,7 @@ class Harness:
         data_dir = self.settings.data_dir / config.engagement
         store = Store(data_dir / "state.json")
         evidence = EvidenceLog(data_dir / "evidence.jsonl", config.engagement)
+        self._flush_worker_events(store, evidence)
         playbooks = PlaybookEngine(
             scope=self.scope,
             store=store,
@@ -158,7 +160,7 @@ class Harness:
             raise EngagementError(
                 f"stop running plans before switching or resetting the engagement ({', '.join(running)})"
             )
-        if self.relays.live() or self.pivots.live():
+        if self.playbooks.session_starts or self.relays.live() or self.pivots.live():
             raise EngagementError("stop live relays and pivots before changing the engagement")
         if self.crows.active_leases():
             raise EngagementError("stop active workers before changing the engagement")
@@ -210,6 +212,12 @@ class Harness:
                 with contextlib.suppress(Exception):
                     self.evidence.append("kill_switch_error", {"component": component}, operator=operator)
 
+        async def stop_sessions():
+            with attempt("pivots"):
+                await pivot_session.stop_all(self, operator, reason="kill switch")
+            with attempt("relays"):
+                await relay_session.stop_all(self.playbooks, self.relays, self.runner)
+
         try:
             # A crash during teardown must leave a visible warning on restart.
             self.store.shutdown_errors = ["interrupted shutdown"]
@@ -217,10 +225,8 @@ class Harness:
                 self.playbooks.engage_kill_switch(operator)
             with attempt("worker leases"):
                 self.crows.revoke_all()
-            with attempt("pivots"):
-                await pivot_session.stop_all(self, operator, reason="kill switch")
-            with attempt("relays"):
-                await relay_session.stop_all(self.playbooks, self.relays, self.runner)
+            starting = tuple(self.playbooks.session_starts)
+            await stop_sessions()
             with attempt("mandates"):
                 self.autonomy.revoke_all(operator, "kill switch")
             with attempt("jobs"):
@@ -230,12 +236,28 @@ class Harness:
                     await assistant_call("POST", "/stop")
                 with attempt("assistant workers"):
                     await assistant_call("POST", "/murder/stop", json={})
+            if starting:
+                # A remote approval already in flight could finish after the first sweep.
+                with attempt("pending approvals"):
+                    async with asyncio.timeout(15):
+                        for finished in starting:
+                            await finished.wait()
+                await stop_sessions()
             self.store.shutdown_errors = errors
             with attempt("shutdown status"):
                 self.store.save()
             return errors
         finally:
             self._stopping = False
+
+    @staticmethod
+    def _flush_worker_events(store: Store, evidence: EvidenceLog) -> None:
+        """Replay committed events after a crash on either side of the log append."""
+        for event in store.pending_worker_events:
+            if not evidence.has_worker_completion(event):
+                evidence.append("crow_finished", event, operator="brain")
+        # The next save clears the persisted batch. Until then replay is idempotent.
+        store.pending_worker_events.clear()
 
     def record_murder_views(self, payload: dict | None) -> dict:
         """Reconcile finished crow views: revoke leases, roll spend into budget once, persist to DB."""
@@ -244,6 +266,9 @@ class Harness:
         # The assistant retains history across switches. A group name is reusable,
         # so require both identifiers to match a local lease or a persisted row.
         with self.store._lock:
+            if self.store.pending_worker_events:
+                self.store.save()
+                self._flush_worker_events(self.store, self.evidence)
             return self._reconcile_workers(payload)
 
     def _reconcile_workers(self, payload: dict) -> dict:
@@ -352,9 +377,9 @@ class Harness:
             # Commit the terminal markers and updated totals in one SQLite transaction.
             self.store.murders.update(changes)
             self.store.usage = totals
+            self.store.pending_worker_events.extend(events)
             self.store.save()
-            for event in events:
-                self.evidence.append("crow_finished", event, operator="brain")
+            self._flush_worker_events(self.store, self.evidence)
         return result
 
     # -- views ---------------------------------------------------------------

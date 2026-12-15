@@ -29,7 +29,6 @@ from .tools.adaccount import AccountRequest
 from .tools.esc5 import Esc5Request
 from .tools.dnsrecords import DnsRecordsRequest
 from .tools.gpoabuse import GpoAbuseRequest
-from .tools.relay import CoerceRequest
 from .tools.mssql import MssqlRequest
 from .tools.certlogin import CertLoginRequest
 from .tools.gettgt import GetTgtRequest

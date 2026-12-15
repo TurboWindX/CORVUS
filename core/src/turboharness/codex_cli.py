@@ -34,6 +34,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .cli_env import cli_env, inherit
+
 # Built-in Codex CLI features disabled on every invocation so only CORVUS MCP tools exist.
 CODEX_DISABLED_FEATURES: tuple[str, ...] = (
     "shell_tool",
@@ -565,11 +567,8 @@ class CodexLoginFlow:
         }
 
     def _login_env(self) -> dict[str, str]:
-        drop = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
-        env = {k: v for k, v in os.environ.items() if k not in drop}
-        env["BROWSER"] = "false"
-        env["NO_COLOR"] = "1"
-        env["TERM"] = "dumb"
+        env = cli_env(login=True)
+        inherit(env, "CODEX_HOME")
         return env
 
     def _close_sync(self) -> None:

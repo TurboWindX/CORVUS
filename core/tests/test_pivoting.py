@@ -511,10 +511,10 @@ def test_full_pivot_lifecycle_api_graph_kill_and_restart(tmp_path: Path):
     fake_gate.live[pid]["agent_info"] = {"agent_id": "abc123", "remote": "10.213.77.20:44444"}
     app.state.harness.store.hosts["10.213.77.20"] = {"address": "10.213.77.20", "state": "up", "ports": {}}
     app.state.harness.store.hosts["10.220.2.10"] = {"address": "10.220.2.10", "state": "up", "ports": {}}
-    listed = client.get("/api/pivots").json()["pivots"]
+    listed = client.get("/api/pivots", headers=headers).json()["pivots"]
     assert listed[0]["status"] == "active"
 
-    graph = client.get("/api/graph").json()
+    graph = client.get("/api/graph", headers=headers).json()
     vantage_node = next(n for n in graph["nodes"] if n["id"] == "vantage:runner")
     assert vantage_node["label"] == "Nest"
     pivot_nodes = [n for n in graph["nodes"] if n["kind"] == "pivot"]
@@ -526,7 +526,7 @@ def test_full_pivot_lifecycle_api_graph_kill_and_restart(tmp_path: Path):
 
     # Simulate gate restart (live pivot vanishes from gate) -> reconciles as `lost`
     fake_gate.live.clear()
-    listed_after_restart = client.get("/api/pivots").json()["pivots"]
+    listed_after_restart = client.get("/api/pivots", headers=headers).json()["pivots"]
     assert listed_after_restart[0]["status"] == "lost"
 
     # Mark binary removed closes Left open entry
@@ -874,7 +874,7 @@ def test_an_ssh_pivot_needs_the_operator_to_confirm_a_host_key_and_keeps_the_log
 
     # the tunnel ends on the jump host: the next sync takes the pivot down on the gate and says why
     service.tunnels[pid] = {**service.tunnels[pid], "state": "lost", "problem": "the ssh connection ended: Permission denied"}
-    listed = client.get("/api/pivots").json()["pivots"]
+    listed = client.get("/api/pivots", headers=headers).json()["pivots"]
     this = next(p for p in listed if p["id"] == pid)
     assert this["status"] == "lost" and "Permission denied" in this["note"] and pid not in gate.live
 

@@ -50,6 +50,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from . import model_list
+from .cli_env import cli_env, inherit
 from .agy_cli import (
     AgyEvents,
     AgyLoginFlow,
@@ -154,19 +155,9 @@ class ClaudeOAuthFlow:
         return self.status()
 
     def _login_env(self) -> dict[str, str]:
-        drop = (
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_MODEL",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "AWS_BEARER_TOKEN_BEDROCK",
-        )
-        env = {k: v for k, v in os.environ.items() if k not in drop}
-        env["BROWSER"] = "false"
-        env["NO_COLOR"] = "1"
-        env["TERM"] = "dumb"
-        env.setdefault("DISABLE_AUTOUPDATER", "1")
+        env = cli_env(login=True)
+        inherit(env, "CLAUDE_CONFIG_DIR")
+        env["DISABLE_AUTOUPDATER"] = "1"
         return env
 
     async def start(self) -> dict:
@@ -1802,7 +1793,8 @@ class Brain:
             return
         try:
             proc = await asyncio.create_subprocess_exec(
-                self.claude, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=self._env()
+                self.claude, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                env={**cli_env(), "DISABLE_AUTOUPDATER": "1"},
             )
             out, _ = await asyncio.wait_for(proc.communicate(), 30)
             self.version = out.decode("utf-8", "replace").strip().splitlines()[0] if out.strip() else None
@@ -1812,7 +1804,8 @@ class Brain:
         if shutil.which(self.codex) is not None or Path(self.codex).is_file():
             with contextlib.suppress(OSError, asyncio.TimeoutError, IndexError):
                 cproc = await asyncio.create_subprocess_exec(
-                    self.codex, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                    self.codex, "--version", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    env=cli_env(),
                 )
                 cout, _ = await asyncio.wait_for(cproc.communicate(), 15)
                 if cout.strip():
@@ -1825,35 +1818,12 @@ class Brain:
         return (self._brain_mcp_token or "").strip() or os.environ.get("TH_MCP_TOKEN", "").strip()
 
     def _env(self, provider_name: str | None = None) -> dict[str, str]:
-        # Strip ambient provider keys and the Brain's MCP token so each child turn sees only
-        # the chosen provider's credential (never cross-provider secrets or TH_MCP_TOKEN).
-        drop = {
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_MODEL",
-            "CLAUDE_CODE_USE_BEDROCK",
-            "AWS_BEARER_TOKEN_BEDROCK",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_GEMINI_BASE_URL",
-            "AGY_ADC_AUTH",
-            "TH_MCP_TOKEN",
-            CODEX_BEARER_ENV,
-        }
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in drop and not k.startswith("TH_ASSISTANT_")
-        }
-        env.setdefault("DISABLE_AUTOUPDATER", "1")
-        provider = PROVIDERS.get(provider_name or self.provider, PROVIDERS["anthropic"])
+        env = cli_env()
+        inherit(env, "CLAUDE_CONFIG_DIR")
+        env["DISABLE_AUTOUPDATER"] = "1"
+        provider = PROVIDERS[provider_name or self.provider]
         if provider.name == "anthropic":
+            inherit(env, "CLAUDE_CODE_OAUTH_TOKEN")
             return env
         if provider.third_party and not self.allow_third_party:
             return env
@@ -1865,15 +1835,19 @@ class Brain:
         if provider.use_bedrock:
             env["CLAUDE_CODE_USE_BEDROCK"] = "1"
             saved = self._creds.get("bedrock") or {}
+            inherit(env, "AWS_REGION", "AWS_DEFAULT_REGION")
             if saved.get("aws_region"):
                 env["AWS_REGION"] = saved["aws_region"]
             if saved.get("token"):
                 env["AWS_BEARER_TOKEN_BEDROCK"] = saved["token"]
-            elif os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
-                env["AWS_BEARER_TOKEN_BEDROCK"] = os.environ["AWS_BEARER_TOKEN_BEDROCK"]
-            if saved.get("aws_access_key_id") and saved.get("aws_secret_access_key"):
+            elif saved.get("aws_access_key_id") and saved.get("aws_secret_access_key"):
                 env["AWS_ACCESS_KEY_ID"] = saved["aws_access_key_id"]
                 env["AWS_SECRET_ACCESS_KEY"] = saved["aws_secret_access_key"]
+            elif os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+                inherit(env, "AWS_BEARER_TOKEN_BEDROCK")
+            else:
+                inherit(env, "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                        "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE")
             return env
         base, _ = self._resolved_base_url(provider)
         if base:
@@ -2148,29 +2122,8 @@ class Brain:
 
     def codex_env(self, *, bearer_token: str | None = None) -> dict[str, str]:
         """Clean subprocess environment for OpenAI Codex CLI (drops conflicting API keys and TH_MCP_TOKEN)."""
-        drop = {
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_GEMINI_BASE_URL",
-            "AGY_ADC_AUTH",
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_BEARER_TOKEN_BEDROCK",
-            "TH_MCP_TOKEN",
-        }
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in drop and not k.startswith("TH_ASSISTANT_")
-        }
-        env["NO_COLOR"] = "1"
-        env["TERM"] = "dumb"
+        env = cli_env()
+        inherit(env, "CODEX_HOME", "CODEX_API_KEY")
         tok = bearer_token if bearer_token is not None else self._brain_bearer()
         if tok:
             env[CODEX_BEARER_ENV] = tok
@@ -2203,11 +2156,8 @@ class Brain:
         """Clean subprocess environment for the Antigravity CLI: no key that would point it at
         another backend or another way of signing in, no update of its own binary, and no token
         of the harness (its MCP token goes in the run's own configuration file)."""
-        drop = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-                "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "TH_MCP_TOKEN",
-                CODEX_BEARER_ENV)
-        env = {k: v for k, v in os.environ.items() if k not in drop}
-        env.update({"NO_COLOR": "1", "TERM": "dumb", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+        env = cli_env()
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         return env
 
     def agy_dir(self, name: str) -> Path:

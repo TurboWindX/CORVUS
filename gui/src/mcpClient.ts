@@ -8,7 +8,7 @@ export interface McpTokenState {
   created_at: string | null;
   /** The token's last four characters, to tell it by. */
   ends_with: string | null;
-  /** Whether a call with no token is refused at this moment. */
+  /** Always true on current servers. Older versions could allow anonymous requests. */
   required: boolean;
   /** The token itself: only in the answer that made it. */
   token?: string;
@@ -35,9 +35,9 @@ export function tokenLine(state: McpTokenState): string {
   return `A token ending in ${state.ends_with ?? "????"}${made}.`;
 }
 
-/** What a client with no token meets right now. */
+/** Warn if an older server still accepts anonymous calls. */
 export function requiredLine(state: McpTokenState): string {
   return state.required
-    ? "A call with no token is refused right now."
-    : "A call with no token is answered right now, and refused whenever workers are running.";
+    ? "Every MCP request requires a valid token."
+    : "This server currently allows anonymous MCP requests.";
 }

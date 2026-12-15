@@ -80,6 +80,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .cli_env import cli_env
 from .codex_cli import strip_ansi
 
 AGY_MCP_SERVER = "turboharness"
@@ -592,9 +593,8 @@ class AgyLoginFlow:
         }
 
     def _login_env(self) -> dict[str, str]:
-        drop = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "AGY_ADC_AUTH", "TH_MCP_TOKEN")
-        env = {k: v for k, v in os.environ.items() if k not in drop}
-        env.update({"BROWSER": "false", "NO_COLOR": "1", "TERM": "dumb", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+        env = cli_env(login=True)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
         return env
 
     def _close_sync(self) -> None:

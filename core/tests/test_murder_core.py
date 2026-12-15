@@ -317,7 +317,7 @@ def test_mcp_middleware_crow_auth_and_killswitch_revocation(tmp_path: Path) -> N
     )
     tok = tokens["worker-1"]
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://localhost:8787") as client:
         # Bogus/revoked bearer token on /mcp is rejected with 401 even when TH_MCP_TOKEN is unset
         r_bad = client.post("/mcp", headers={"Authorization": "Bearer bogus-token"}, json={})
         assert r_bad.status_code == 401

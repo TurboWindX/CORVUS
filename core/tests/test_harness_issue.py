@@ -113,12 +113,12 @@ def test_harness_issue_api_mission_badge_and_operator_ack(settings, runner):
         h: Harness = app.state.harness
         mcp = build_mcp(h)
 
-        assert client.get("/api/mission").json()["harness_issues"] == 0
-        assert client.get("/api/evidence").json()["open_harness_issues"] == []
+        assert client.get("/api/mission", headers=headers).json()["harness_issues"] == 0
+        assert client.get("/api/evidence", headers=headers).json()["open_harness_issues"] == []
 
         _call(mcp, "harness_issue", kind="tool_error", detail="certipy crashed parsing CA banner", tool_name="adcs_find")
-        assert client.get("/api/mission").json()["harness_issues"] == 1
-        ev = client.get("/api/evidence").json()
+        assert client.get("/api/mission", headers=headers).json()["harness_issues"] == 1
+        ev = client.get("/api/evidence", headers=headers).json()
         assert len(ev["open_harness_issues"]) == 1
         assert ev["open_harness_issues"][0]["payload"]["kind"] == "tool_error"
 
@@ -128,8 +128,8 @@ def test_harness_issue_api_mission_badge_and_operator_ack(settings, runner):
         assert ack.status_code == 200
         assert ack.json() == {"acknowledged": 1}
 
-        assert client.get("/api/mission").json()["harness_issues"] == 0
-        assert client.get("/api/evidence").json()["open_harness_issues"] == []
+        assert client.get("/api/mission", headers=headers).json()["harness_issues"] == 0
+        assert client.get("/api/evidence", headers=headers).json()["open_harness_issues"] == []
 
         # Reloading after ack keeps open issues empty and hash chain intact
         reloaded = EvidenceLog(h.evidence.path, h.evidence.engagement)

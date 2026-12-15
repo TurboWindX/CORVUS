@@ -20,9 +20,9 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   buttons through. The padding is now `10%` of the canvas and the buttons have theirs back.
 - A code review of the whole tree (2026-12-14) found these, now closed. A crow that left out
   its token was served by `/mcp` as the brain when `TH_MCP_TOKEN` was not set: core now makes a
-  token of its own, hands it to the brain with each turn, and refuses a call with no token while
-  any crow lease is live (an MCP client of the operator's own then brings the token made for
-  it in the Assistant tab, below). A crow is never given a relay tool, the address a coercion
+  token of its own and hands it to the brain with each turn. Every MCP request requires a valid
+  token, even when no workers are running. External clients that previously connected anonymously
+  need a token from **Assistant → MCP Access**. A crow is never given a relay tool, the address a coercion
   is pointed at is held to its slice, and a lease nobody ends runs out by itself. An OpenVPN
   profile is read against a list of the
   directives a client needs, not a list of the ones to refuse, which `setenv opt <directive>`

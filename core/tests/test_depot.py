@@ -329,7 +329,8 @@ def test_api_and_assistant_surface(settings, runner):
             ("/api/loot/x/update", {}), ("/api/loot/x/delete", {}),
         ):
             assert c.post(path, json=payload).status_code == 401, path
-        assert c.get("/api/loot").json()["summary"]["locked"]
+        assert c.get("/api/loot").status_code == 401
+        assert c.harness.loot.summary()["locked"]
 
         sign_in(c)  # signing in is what unlocks the depot
         op = {"X-Operator-Token": c.token}

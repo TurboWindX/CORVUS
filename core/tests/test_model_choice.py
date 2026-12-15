@@ -560,7 +560,7 @@ def test_the_core_passes_the_list_and_the_override_through_and_records_what_was_
     sign_in(c)
     headers = {"X-Operator-Token": c.token}
 
-    assert c.get("/api/assistant/models", params={"provider": "openai"}).status_code == 401   # the operator's
+    assert c.get("/api/assistant/models", params={"provider": "openai"}, headers={"X-Operator-Token": ""}).status_code == 401
     listed = c.get("/api/assistant/models", params={"provider": "openai"}, headers=headers).json()
     assert listed["source"] == "live" and KEY not in json.dumps(listed)
 

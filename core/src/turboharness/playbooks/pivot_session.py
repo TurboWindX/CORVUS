@@ -301,6 +301,14 @@ async def approve_pivot(
         raise PlaybookError(f"pivot {pivot_id} is {session.status.value}, not pending_approval")
     if harness.store.kill_switch:
         raise PlaybookError("kill switch is engaged; release it before starting a pivot")
+    with harness.playbooks.starting_session():
+        return await _start_approved(harness, session, operator, agent_path, host_key, agent_fingerprint)
+
+
+async def _start_approved(harness, session, operator, agent_path, host_key, agent_fingerprint):
+    from .engine import PlaybookError
+
+    pivot_id = session.id
     if session.kind is PivotKind.ssh:
         return await _approve_ssh(harness, session, operator, host_key)
     if session.hop and not (agent_fingerprint or "").strip():
@@ -473,6 +481,8 @@ async def _approve_ssh(harness, session: PivotSession, operator: str, host_key: 
             listen_port=session.ssh_port, lease_ttl_s=DEFAULT_LEASE_TTL_S, transport="ssh",  # what its ssh dials
             via_pivot=session.via_pivot,
         )
+        if harness.store.kill_switch:
+            raise GateClientError("kill switch is engaged")
         await harness.pivot_ssh.start(
             pivot_id=session.id, interface=str(live.get("interface") or ""), socks_port=int(live.get("socks_port") or 0),
             host=session.agent_addr, port=session.ssh_port, user=session.ssh_user,

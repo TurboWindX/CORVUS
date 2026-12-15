@@ -22,6 +22,14 @@ jobs:
           python-version: "3.13"
       - name: Install dependencies
         run: uv sync --frozen --extra dev
+      - name: Check undefined names, duplicate keys and redefinitions
+        run: uvx ruff@0.14.1 check --select F821,F601,F811 src
+      - name: Type check policy, authentication, and evidence
+        run: >-
+          uvx --with types-PyYAML --from mypy==1.18.2 mypy
+          --follow-imports=skip --ignore-missing-imports --check-untyped-defs
+          src/turboharness/cli_env.py src/turboharness/auth.py src/turboharness/evidence/log.py
+          src/turboharness/policy/scope.py src/turboharness/engagements.py
       - name: Run pytest
         run: .venv/bin/python -m pytest -q -p no:cacheprovider -n auto --maxprocesses=8 --dist=worksteal
 
