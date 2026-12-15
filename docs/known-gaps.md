@@ -30,7 +30,7 @@ When a change lands, update the row in the README and the section here in the sa
 - Multi-hop WireGuard chains and in-tunnel DNS resolution are built: `egress.chain` orders OpenVPN and WireGuard hops, each later one dialled through the one before, and `egress.dns` (up to three addresses, or `profile` for the last WireGuard hop's `DNS =` line) is written into the namespace's resolver file and held by the egress rules.
 - Both are covered by the egress tests against the gate's simulated kernel (`core/tests/test_egress.py`); the multi-hop WireGuard path has not been run against live WireGuard servers, and in-tunnel DNS has not been run against a live resolver.
 - SAML/browser VPNs and vendor clients (AnyConnect / GlobalProtect / Check Point) are still not built.
-- `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM; its egress fence is not finished, so it is lab-only (see its README).
+- `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM. Its uplink fence (rules on the virtual switch, outside the VM) is measured: with it on, only the address given as the gateway answers, from Windows and from a container in the VM, and nothing sent one way arrives (`Test-UplinkFence.ps1`, 2026-12-15). A core inside that VM shows on the Network page what the host reported of the fence, with the report's age; it is a report, not a measurement from inside, and core decides nothing on it. The reading of the rules and of the report is tested; the report has not been seen in the GUI of a harness running in the VM. The fence has not been run with a vendor client connected, so the folder stays lab-only (see its README).
 
 ## Raw sockets
 

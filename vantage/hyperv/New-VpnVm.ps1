@@ -4,6 +4,7 @@ Creates the Hyper-V VM that carries a vendor VPN client (Check Point and the lik
 so that the client never has to be installed on this computer.
 
   .\New-VpnVm.ps1 -IsoPath C:\path\to\Win11.iso
+  .\New-VpnVm.ps1 -IsoPath C:\path\to\Win11.iso -Folder D:\HyperV
 
 What it makes:
   - internal switch "th-pivot" (this computer <-> VM only, no route out), host side 10.213.90.1/24
@@ -19,7 +20,7 @@ Windows setup itself is done by hand in the VM window (you choose the account an
 param(
     [Parameter(Mandatory = $true)][string]$IsoPath,
     [string]$Name = "th-vpn-vm",
-    [string]$Folder = "E:\HyperV",
+    [string]$Folder,   # default: where Hyper-V on this computer keeps its virtual machines
     [int]$DiskGB = 64,
     [int]$StartupMemoryGB = 4,
     [int]$MaximumMemoryGB = 6,
@@ -34,6 +35,10 @@ if (-not (Test-Path -LiteralPath $IsoPath)) { throw "ISO not found: $IsoPath" }
 if (Get-VM -Name $Name -ErrorAction SilentlyContinue) { throw "A VM named $Name already exists. Nothing was changed." }
 $uplink = Get-VMSwitch -Name "Default Switch" -ErrorAction SilentlyContinue
 if (-not $uplink) { throw "The Hyper-V 'Default Switch' was not found. Nothing was changed." }
+# The VM and the disks of its checkpoints grow (90 GB and more with the harness inside). To keep
+# them off the system drive for every VM of this computer: Set-VMHost -VirtualMachinePath D:\HyperV, once.
+if (-not $Folder) { $Folder = (Get-VMHost).VirtualMachinePath }
+Write-Host "folder for the VM: $Folder"
 $drive = (Split-Path -Qualifier $Folder).TrimEnd(":")
 if (-not (Get-PSDrive -Name $drive -PSProvider FileSystem -ErrorAction SilentlyContinue)) { throw "Drive ${drive}: not found. Pass -Folder on a drive that exists. Nothing was changed." }
 $freeGB = [math]::Round((Get-PSDrive -Name $drive).Free / 1GB)

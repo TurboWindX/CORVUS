@@ -15,7 +15,8 @@ for project in $(docker compose ls -q); do
 done
 echo "--- build and start th-$NAME ---"
 export TH_ENGAGEMENT="$DIR"
-docker compose -p "th-$NAME" -f compose.yaml -f compose.vpn.yaml up --build -d > /tmp/th-up.log 2>&1 || { tail -40 /tmp/th-up.log; exit 1; }
+# compose.vantage.yaml: core shows what the host reported of the fence on this VM's uplink
+docker compose -p "th-$NAME" -f compose.yaml -f compose.vpn.yaml -f vantage/hyperv/guest/compose.vantage.yaml up --build -d > /tmp/th-up.log 2>&1 || { tail -40 /tmp/th-up.log; exit 1; }
 tail -6 /tmp/th-up.log
 for i in $(seq 1 30); do curl -fsS -m 3 http://127.0.0.1:8787/api/health > /dev/null && break || sleep 2; done
 docker compose -p "th-$NAME" ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'

@@ -124,6 +124,34 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
 
 ### Added
 
+- The Hyper-V VM that carries a vendor VPN client has a fence on its uplink
+  (`vantage/hyperv/Set-UplinkFence.ps1`, run on the host): Hyper-V extended port ACLs on the
+  VM's adapter, so the rules sit on the virtual switch and hold for the harness's containers
+  as well as for Windows, which the lock inside the VM could not do. With it on, the uplink
+  carries the VPN gateway's address and the VM's DHCP lease and nothing else.
+  `Test-UplinkFence.ps1` measures it with packets and puts everything back: run on
+  2026-12-15 against the VM, 35 checks passed (only the address given as the gateway answers,
+  from Windows and from a container; no name lookup; nothing sent one way arrives, over IPv4
+  or IPv6; the VM gets its lease back). Plain port ACLs were tried first and set aside: they
+  also stop ARP, so the VM loses its gateway when its neighbour cache empties. Not done: a
+  run with a vendor client connected, so the folder stays lab-only.
+- A core that runs inside that VM shows the fence on the Network page: "Uplink fence (on the
+  host)", on with its gateways, open, or no report, each marked "reported by the host" with
+  the report's age. Nothing in the VM can see rules on the host's switch, so the host script
+  reads them back after every change and writes what it read into the VM's memory file system
+  (gone at every start of the VM); core reads it only when `TH_VANTAGE_REPORT` is set, which
+  `vantage/hyperv/guest/compose.vantage.yaml` does and nothing else. It is a report, not a
+  measurement, and core decides nothing on it. "Fenced" is said only of the fence's own rules:
+  one rule it does not write turns the report to "take it as open"
+  (`vantage/hyperv/Test-FenceReport.ps1`, made-up rules, no elevation). Core takes typed values
+  from the file and no text, since the network status is also given to the assistant
+  (`core/tests/test_vantage_report.py`). The host's writing into the running VM is part of the
+  35 checks above. The card was looked at with the screenshot script and invented answers; it
+  has not been seen in a harness running in the VM.
+- `vantage/hyperv/vantage.ps1` is one door to that folder's scripts (`status`, `new`, `install`,
+  `send`, `harness`, `fence`, `unfence`, `test`, `reset`, `connect`). `New-VpnVm.ps1` no longer
+  names a drive of its own for the VM: it goes where Hyper-V on the computer keeps its
+  machines, or where `-Folder` says.
 - The README screenshots are taken by a script: `npm run screenshots` in `gui/` opens the GUI in
   headless Chromium (Playwright, a development dependency) and answers every `/api` request from
   `gui/screenshots/fixtures.ts`, an invented lab engagement, so no core runs and nothing of a

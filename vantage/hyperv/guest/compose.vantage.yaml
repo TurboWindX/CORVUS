@@ -1,0 +1,15 @@
+# Add-on for a harness that runs inside the Hyper-V VM of vantage/hyperv/:
+#
+#   docker compose -f compose.yaml -f vantage/hyperv/guest/compose.vantage.yaml up --build
+#
+# Lets core read what the host reported of the fence on the VM's uplink (Set-UplinkFence.ps1 on
+# the host writes it; core/src/turboharness/vantage_report.py reads it; the Network tab shows it).
+# The folder is on the memory file system of the VM's Linux, so a report does not survive a start
+# of the VM. Read-only here: core shows the report and decides nothing on it.
+
+services:
+  core:
+    environment:
+      TH_VANTAGE_REPORT: /run/th-vantage/uplink.json
+    volumes:
+      - /run/th-vantage:/run/th-vantage:ro

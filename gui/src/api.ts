@@ -602,7 +602,23 @@ export interface NetworkInfo {
     reachable_not_in_scope: string[];
   };
   kill_switch: boolean;
+  // Only from a core inside the vendor-VPN VM (vantage/hyperv/): what the host reported of the
+  // fence on the VM's uplink. Absent everywhere else.
+  uplink_fence?: UplinkFence;
 }
+
+// A report the host wrote into the VM, not a measurement made from inside it.
+export type UplinkFence =
+  | { reported: false; reason: "none" | "unreadable" }
+  | {
+      reported: true;
+      // other: rules that are not the fence's are on the uplink; it is to be taken as open
+      state: "fenced" | "open" | "other";
+      gateways: string[];
+      dhcp: boolean;
+      written_at: string;
+      age_s: number;
+    };
 
 export interface Coverage {
   ranges: { range: string; testable_addresses: number; swept_addresses: number; percent: number }[];

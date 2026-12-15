@@ -13,7 +13,9 @@ blocked by default and allowed only:
 MEASURED 2026-12-04: this covers Windows' own programs only. Traffic from WSL / Docker in the VM is
 not matched by allow rules tied to an adapter, so with this lock on, containers reach nothing at
 all (safe, but the harness cannot work).
-WAYS FORWARD, none proven with packets for a VPN that lives in this Windows: WSL in mirrored
+FOR A VM THAT RUNS THE HARNESS, use Set-UplinkFence.ps1 on the host instead: its rules sit on the
+virtual switch and hold for container traffic too (measured 2026-12-15).
+OTHER WAYS FORWARD, none proven with packets for a VPN that lives in this Windows: WSL in mirrored
 mode (the gate's own lock then sees the VPN adapter); a watcher that keeps the allow rule for
 the target ranges only while their route points at the VPN adapter; or routes for the target
 ranges that lead nowhere without the VPN. Until one is: lab targets only from the VM (proven

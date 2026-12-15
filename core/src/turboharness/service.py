@@ -10,6 +10,7 @@ import re
 from collections.abc import Callable
 
 from . import plugins as plugin_sdk
+from . import vantage_report
 from .auth import ClientToken, OperatorAuth
 from .autonomy import AutonomyService
 from .coverage import _covers, coverage_report
@@ -861,7 +862,7 @@ class Harness:
             for piece in engine.partition(str(net), ActionClass.active_safe).pieces:
                 if piece.tier is Tier.unknown:
                     outside.append(piece.network)
-        return {
+        status = {
             "vantage": {"id": "runner", "kind": "local-runner", **info},
             "default_route": has_default,
             "egress": {
@@ -875,3 +876,8 @@ class Harness:
             },
             "kill_switch": self.store.kill_switch,
         }
+        # Inside the vendor-VPN VM only: what the host reported of the fence on the VM's uplink.
+        # Shown, never decided on (the egress problem above does not read it).
+        if self.settings.vantage_report is not None:
+            status["uplink_fence"] = vantage_report.read(self.settings.vantage_report)
+        return status

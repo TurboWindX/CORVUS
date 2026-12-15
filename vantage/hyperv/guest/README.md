@@ -32,6 +32,11 @@ bash $G/run.sh <(echo 'wsl.exe -d Ubuntu-24.04 -u root -- bash /mnt/c/th/engagem
 
 `engagement-up.sh` stops whatever other harness project is running first.
 
+Both start scripts add `compose.vantage.yaml`: core is given `/run/th-vantage` read-only and
+shows, on the Network page, what the host reported of the fence on this VM's uplink (see
+"What the harness in the VM is shown" in the README one folder up). A harness started before
+that file existed has to be started again with it to show anything.
+
 From the host, `vantage/hyperv/Connect-Harness.ps1` carries the VM's GUI to
 http://127.0.0.1:8788 over SSH (`-Token` prints the first-run setup token, `-Login` opens the
 one-time Claude Code sign-in in the assistant container, `-Shell` gives a shell as the

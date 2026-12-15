@@ -1,5 +1,48 @@
 import { useState } from "react";
-import { api, Engagement, NetworkInfo, PivotSession, usePoll } from "./api";
+import { api, Engagement, NetworkInfo, PivotSession, UplinkFence, usePoll } from "./api";
+
+function reportAge(seconds: number): string {
+  if (seconds < 90) return "just now";
+  if (seconds < 5400) return `${Math.round(seconds / 60)} min ago`;
+  if (seconds < 172800) return `${Math.round(seconds / 3600)} h ago`;
+  return `${Math.round(seconds / 86400)} days ago`;
+}
+
+// Shown only by a core inside the vendor-VPN VM. The fence is rules on the host's virtual switch:
+// what is here is what the host said of them, with its age, and nothing in the VM checked it.
+function UplinkFenceCard({ fence }: { fence: UplinkFence }) {
+  let tone = "deny";
+  let line: string;
+  if (!fence.reported) {
+    line =
+      fence.reason === "none"
+        ? "No report since this VM started: the uplink may be open."
+        : "A report is there and cannot be read: the uplink may be open.";
+  } else if (fence.state === "fenced") {
+    tone = "allow";
+    line = `On: the uplink carries ${fence.gateways.join(", ")}${fence.dhcp ? " and the VM's DHCP lease" : ""}, nothing else.`;
+  } else if (fence.state === "open") {
+    line = "Off: the uplink is open. If the VPN drops, traffic can fall back to the host's internet connection.";
+  } else {
+    line = "Rules that are not the fence's are on the uplink: take it as open.";
+  }
+  return (
+    <section className="card">
+      <div className="card-head">
+        <h3>Uplink fence (on the host)</h3>
+        <span className="muted">reported by the host · not verified from inside this VM</span>
+      </div>
+      <p>
+        <span className={`dot ${tone}`} /> {line}
+      </p>
+      <p className="muted">
+        {fence.reported ? `Reported ${reportAge(fence.age_s)} (${fence.written_at}). ` : ""}
+        This VM carries a VPN client the egress lock cannot see; the fence is set and read on the host, as
+        administrator: <code>.\vantage.ps1 fence &lt;gateway address&gt;</code>, <code>.\vantage.ps1 status</code>.
+      </p>
+    </section>
+  );
+}
 
 function List({ title, items, tone, empty }: { title: string; items: string[]; tone: string; empty: string }) {
   return (
@@ -300,6 +343,8 @@ export function NetworkTab({
             </tbody>
           </table>
         </section>
+
+        {data.uplink_fence && <UplinkFenceCard fence={data.uplink_fence} />}
       </div>
 
       {/* PIVOTS (PERCHES) */}
