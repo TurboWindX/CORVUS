@@ -690,6 +690,20 @@ export const getToken = () => sessionStorage.getItem(TOKEN_KEY) ?? "";
 export const setToken = (value: string) =>
   value ? sessionStorage.setItem(TOKEN_KEY, value) : sessionStorage.removeItem(TOKEN_KEY);
 
+const unauthorizedListeners = new Set<() => void>();
+export function onUnauthorized(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+function notifyUnauthorized(status: number, path: string): void {
+  if (status === 401 && path !== "/login" && path !== "/setup" && getToken()) {
+    setToken("");
+    for (const listener of unauthorizedListeners) listener();
+  }
+}
+
 export interface AssistantEvent {
   seq: number;
   at: string;
@@ -1179,6 +1193,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
+    notifyUnauthorized(response.status, path);
     let detail = response.statusText;
     try {
       const data = await response.json();
@@ -1203,6 +1218,7 @@ export async function upload<T>(path: string, file: File): Promise<T> {
     body: file,
   });
   if (!response.ok) {
+    notifyUnauthorized(response.status, path);
     const data = await response.json().catch(() => ({ detail: response.statusText }));
     throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
   }
@@ -1217,6 +1233,7 @@ export async function download(path: string, body: unknown, fallbackName: string
     body: JSON.stringify(body),
   });
   if (!response.ok) {
+    notifyUnauthorized(response.status, path);
     const data = await response.json().catch(() => ({ detail: response.statusText }));
     throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
   }
@@ -1246,6 +1263,7 @@ export interface FileQuota {
 export async function downloadGet(path: string, fallbackName: string): Promise<void> {
   const response = await fetch(`/api${path}`, { headers: { "X-Operator-Token": getToken() } });
   if (!response.ok) {
+    notifyUnauthorized(response.status, path);
     const data = await response.json().catch(() => ({ detail: response.statusText }));
     throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
   }
@@ -1298,6 +1316,7 @@ export function usePoll<T>(path: string, everyMs = 2000, enabled = true) {
         signal: controller.signal,
       });
       if (!response.ok) {
+        notifyUnauthorized(response.status, path);
         const body = await response.json().catch(() => ({ detail: response.statusText }));
         throw new Error(typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail));
       }

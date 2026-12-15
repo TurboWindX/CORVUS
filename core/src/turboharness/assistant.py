@@ -1821,7 +1821,7 @@ class Brain:
         env = cli_env()
         inherit(env, "CLAUDE_CONFIG_DIR")
         env["DISABLE_AUTOUPDATER"] = "1"
-        provider = PROVIDERS[provider_name or self.provider]
+        provider = PROVIDERS.get(provider_name or self.provider, PROVIDERS["anthropic"])
         if provider.name == "anthropic":
             inherit(env, "CLAUDE_CODE_OAUTH_TOKEN")
             return env

@@ -298,3 +298,155 @@ def test_worker_audit_replay_is_idempotent(settings, runner, monkeypatch, after_
     assert recovered.store.usage["crow_runs"] == 1
     assert sum(e["kind"] == "crow_finished" for e in recovered.evidence.read()) == 1
     assert recovered.evidence.verify() == (True, None)
+
+
+def test_pending_worker_outbox_flushes_then_clears_on_disk(settings, runner, monkeypatch):
+    h = Harness(settings, runner)
+    mid, ids, _, _ = h.crows.mint_murder(
+        [{"name": "audit", "brief": "review", "tools": ["scope_check"]}], {"scope_check"}
+    )
+    original = h.evidence.append
+    calls = 0
+
+    def fail_once(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("transient disk error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(h.evidence, "append", fail_once)
+    with pytest.raises(OSError, match="transient disk error"):
+        h.record_murder_views({"crows": [{"id": ids["audit"], "murder_id": mid, "status": "done"}]})
+    assert len(h.store.pending_worker_events) == 1
+    # Next reconciliation flushes first and persists the cleared outbox.
+    h.record_murder_views({"crows": [{"id": ids["audit"], "murder_id": mid, "status": "done"}]})
+    assert not h.store.pending_worker_events
+    assert not Store(h.dir / "state.json").pending_worker_events
+    assert sum(e["kind"] == "crow_finished" for e in h.evidence.read()) == 1
+
+
+def test_shutdown_second_sweep_clears_resolved_error_and_avoids_duplicates(settings, runner, monkeypatch):
+    h = Harness(settings, runner)
+    attempts = 0
+
+    async def pivot_flaky(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient")
+
+    async def scenario():
+        with h.playbooks.starting_session():
+            shutdown = asyncio.create_task(h.kill("operator"))
+            await asyncio.sleep(0)
+        return await shutdown
+
+    monkeypatch.setattr(pivot_session, "stop_all", pivot_flaky)
+    assert asyncio.run(scenario()) == []
+    assert attempts == 2
+
+    # Persistent failure across both sweeps is reported once, not duplicated.
+    async def pivot_always_fails(*args, **kwargs):
+        raise OSError("still down")
+
+    monkeypatch.setattr(pivot_session, "stop_all", pivot_always_fails)
+    h.store.kill_switch = False
+    assert asyncio.run(scenario()) == ["pivots"]
+
+
+def test_relay_kill_switch_keeps_session_live_until_pivot_listener_removed(settings, runner, monkeypatch):
+    from turboharness.relay_models import RelaySession, RelayStartSpec, Scenario
+
+    h = Harness(settings, runner)
+    spec = RelayStartSpec(
+        scenario=Scenario.adcs_esc8, relay_target="10.213.77.10", listener_ip="10.213.77.2", template="Machine"
+    )
+    session = RelaySession(
+        id="relay-1", scenario=Scenario.adcs_esc8, playbook="relay:adcs_esc8",
+        start_spec=spec, requested_target="10.213.77.10", targets=["10.213.77.10/32"],
+        listener_ip="10.213.77.2", status=RelayStatus.listening, runner_sid="rsid-1",
+    )
+    h.relays.add(session)
+    h.relays.save()
+
+    stop_calls = []
+    remove_attempts = 0
+
+    async def fake_relay_stop(sid):
+        stop_calls.append(sid)
+        return {}
+
+    async def fake_remove(engine, sess, op):
+        nonlocal remove_attempts
+        remove_attempts += 1
+        return remove_attempts >= 2
+
+    monkeypatch.setattr(runner, "relay_stop", fake_relay_stop)
+    monkeypatch.setattr(relay_session, "_remove_pivot_listener", fake_remove)
+
+    with pytest.raises(RuntimeError, match="incomplete"):
+        asyncio.run(relay_session.stop_all(h.playbooks, h.relays, runner))
+    assert session.status is RelayStatus.listening and session.runner_sid == ""
+    assert len(h.relays.live()) == 1
+
+    # Retry skips already-stopped runner session and finishes pivot listener removal.
+    stopped = asyncio.run(relay_session.stop_all(h.playbooks, h.relays, runner))
+    assert stopped == ["relay-1"]
+    assert stop_calls == ["rsid-1"]
+    assert session.status is RelayStatus.stopped and not h.relays.live()
+
+
+def test_ipv4_mapped_ipv6_cannot_bypass_ipv4_exclusion():
+    from turboharness.policy.scope import ScopeEngine, parse_target
+
+    cfg = ScopeConfig.model_validate({
+        "engagement": "test",
+        "in_scope": {"cidrs": ["10.0.0.0/24"]},
+        "excluded": {"cidrs": ["10.0.0.5/32"]},
+    })
+    engine = ScopeEngine(cfg)
+    assert str(parse_target("::ffff:10.0.0.5")) == "10.0.0.5/32"
+    decision = engine.evaluate("::ffff:10.0.0.5", ActionClass.active_safe)
+    assert decision.verdict is Verdict.deny and decision.rule == "excluded:10.0.0.5/32"
+
+
+def test_leading_dash_injection_and_pivot_id_traversal_rejected():
+    from pydantic import ValidationError
+    from turboharness.pivot_ssh import HostKey, StartBody
+    from turboharness.tools.certipy import CertipyReqRequest
+    from turboharness.tools.fileread import FileReadSpec, ShareFile
+
+    with pytest.raises(ValidationError):
+        CertipyReqRequest(
+            dc_ip="10.0.0.1", domain="corp.example", username="jdoe", password="p",
+            ca="corp-CA", template="User", application_policies=["-target-ip"],
+        )
+    with pytest.raises(ValidationError):
+        FileReadSpec(
+            host="10.0.0.5", username="-baduser", local_auth=True, credential_id="loot-1",
+            files=[ShareFile(share="C$", path="a.txt")],
+        )
+    with pytest.raises(ValidationError):
+        StartBody(
+            pivot_id="../escape", interface="pivot0", socks_port=10800,
+            host="10.0.0.2", user="jdoe", password="p",
+            host_key=HostKey(type="ssh-ed25519", key="AAAAC3NzaC1lZDI1NTE5AAAAIMockKey"),
+        )
+
+
+def test_ipv6_default_route_does_not_clobber_ipv4_default():
+    from turboharness.egress import classify_target_routes
+
+    routes = [
+        {"dst": "default", "dev": "tun0", "metric": 100, "family": 4},
+        {"dst": "default", "dev": "eth0", "metric": 10, "family": 6},
+    ]
+    problems, matched = classify_target_routes(["10.0.0.5", "2001:db8::1"], routes, "tun0")
+    assert matched == {"tun0"}
+    assert len(problems) == 1 and problems[0].startswith("2001:db8::1:") and "eth0" in problems[0]
+    # An IPv6 default through tun0 also routes IPv6 targets cleanly.
+    v6_ok, v6_matched = classify_target_routes(
+        ["2001:db8::1"], [{"dst": "default", "dev": "tun0", "metric": 10, "family": 6}], "tun0"
+    )
+    assert v6_ok == [] and v6_matched == {"tun0"}

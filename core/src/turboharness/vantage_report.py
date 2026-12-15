@@ -48,7 +48,7 @@ def read(path: Path, now: datetime | None = None) -> dict:
         data = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
         return _missing("unreadable")
-    if not isinstance(data, dict) or data.get("version") != 1:
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
         return _missing("unreadable")
 
     state = data.get("state")

@@ -223,7 +223,7 @@ try {
     Check "UDP over IPv6 arrives here" $open1.Udp6 $true
 
     Say ""; Say "2. fenced, gateway = A"
-    & $fence -VpnGateway $a -Name $Name -Adapter $Adapter 6>&1 | ForEach-Object { Say "    | $_" }
+    & $fence -VpnGateway $a -Name $Name -Adapter $Adapter -GuestAddress $GuestAddress -GuestUser $GuestUser 6>&1 | ForEach-Object { Say "    | $_" }
     Start-Sleep -Seconds 2
     $r = Measure-Guest
     Check "A from Windows" $r.Windows[$a] $true $open1.Windows[$a]
@@ -248,7 +248,7 @@ try {
     Check "B from a container" $r.Container[$b] $false $open1.Container[$b]
 
     Say ""; Say "4. fenced, gateway = an address nobody has"
-    & $fence -VpnGateway $nobody -Name $Name -Adapter $Adapter 6>&1 | ForEach-Object { Say "    | $_" }
+    & $fence -VpnGateway $nobody -Name $Name -Adapter $Adapter -GuestAddress $GuestAddress -GuestUser $GuestUser 6>&1 | ForEach-Object { Say "    | $_" }
     Start-Sleep -Seconds 2
     $r = Measure-Guest
     Check "A from Windows" $r.Windows[$a] $false $open1.Windows[$a]
@@ -260,7 +260,7 @@ try {
     Check-Told "fenced $nobody"
 
     Say ""; Say "5. fence removed"
-    & $fence -Off -Name $Name -Adapter $Adapter 6>&1 | ForEach-Object { Say "    | $_" }
+    & $fence -Off -Name $Name -Adapter $Adapter -GuestAddress $GuestAddress -GuestUser $GuestUser 6>&1 | ForEach-Object { Say "    | $_" }
     Start-Sleep -Seconds 2
     Invoke-InGuest ('ipconfig /renew ' + $Adapter + ' | Out-Null') | Out-Null
     $r = Measure-Guest
@@ -280,7 +280,7 @@ try {
     if ($script:udp6) { $script:udp6.Close() }
     Get-NetFirewallRule -Name TH-FENCE-TEST -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     try {
-        if (Get-RuleCount) { & $fence -Off -Name $Name -Adapter $Adapter 6>&1 | Out-Null }
+        if (Get-RuleCount) { & $fence -Off -Name $Name -Adapter $Adapter -GuestAddress $GuestAddress -GuestUser $GuestUser 6>&1 | Out-Null }
     } catch { Say "COULD NOT remove the rules: $($_.Exception.Message)" }
     $left = Get-RuleCount
     $ruleLeft = [bool](Get-NetFirewallRule -Name TH-FENCE-TEST -ErrorAction SilentlyContinue)
@@ -291,3 +291,4 @@ try {
     Say "put back: rules left on the uplink $left, firewall rule left $ruleLeft, VM $((Get-VM -Name $Name).State)"
     Say "RESULT: $($script:pass) passed, $($script:fail) failed, $($script:skip) skipped"
 }
+if ($script:fail -gt 0) { exit 1 }

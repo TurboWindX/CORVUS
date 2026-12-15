@@ -258,7 +258,7 @@ def main(work: Path) -> int:
         assert code == 200, (path, plan)
         assert api("POST", f"/api/plans/{plan['id']}/approve", token=token)[0] == 200
         for _ in range(240):
-            plan = api("GET", f"/api/plans/{plan['id']}")[1]
+            plan = api("GET", f"/api/plans/{plan['id']}", token=token)[1]
             if plan["status"] not in ("pending_approval", "approved", "running"):
                 return plan
             time.sleep(0.5)
@@ -365,7 +365,7 @@ def main(work: Path) -> int:
     assert api("POST", f"/api/plans/{plan['id']}/approve", token=token)[0] == 200
     running = False
     for _ in range(1200):
-        plan = api("GET", f"/api/plans/{plan['id']}")[1]
+        plan = api("GET", f"/api/plans/{plan['id']}", token=token)[1]
         running = running or plan["status"] == "running"
         if plan["status"] not in ("pending_approval", "approved", "running"):
             break
@@ -390,13 +390,13 @@ def main(work: Path) -> int:
     assert code == 200, plan
     assert api("POST", f"/api/plans/{plan['id']}/approve", token=token)[0] == 200
     for _ in range(120):
-        plan = api("GET", f"/api/plans/{plan['id']}")[1]
+        plan = api("GET", f"/api/plans/{plan['id']}", token=token)[1]
         if plan["status"] == "running":
             break
         time.sleep(0.1)
     assert api("POST", f"/api/plans/{plan['id']}/cancel", token=token)[0] == 200
     for _ in range(120):
-        plan = api("GET", f"/api/plans/{plan['id']}")[1]
+        plan = api("GET", f"/api/plans/{plan['id']}", token=token)[1]
         if plan["status"] not in ("approved", "running"):
             break
         time.sleep(0.25)
@@ -422,7 +422,7 @@ def main(work: Path) -> int:
     assert "-k -no-pass" in ticket_plan["steps"][0]["command"] and f"-dc-ip {CORE}" in ticket_plan["steps"][0]["command"]
     assert api("POST", f"/api/plans/{ticket_plan['id']}/approve", token=token)[0] == 200
     for _ in range(120):
-        ticket_plan = api("GET", f"/api/plans/{ticket_plan['id']}")[1]
+        ticket_plan = api("GET", f"/api/plans/{ticket_plan['id']}", token=token)[1]
         if ticket_plan["status"] not in ("pending_approval", "approved", "running"):
             break
         time.sleep(0.5)
@@ -438,7 +438,7 @@ def main(work: Path) -> int:
     assert "-k -no-pass -dc-ip" in dump_plan["steps"][0]["command"], dump_plan["steps"][0]["command"]
     assert api("POST", f"/api/plans/{dump_plan['id']}/approve", token=token)[0] == 200
     for _ in range(120):
-        dump_plan = api("GET", f"/api/plans/{dump_plan['id']}")[1]
+        dump_plan = api("GET", f"/api/plans/{dump_plan['id']}", token=token)[1]
         if dump_plan["status"] not in ("pending_approval", "approved", "running"):
             break
         time.sleep(0.5)
@@ -460,7 +460,7 @@ def main(work: Path) -> int:
     assert SHARE_PW not in str(read_plan)
     assert api("POST", f"/api/plans/{read_plan['id']}/approve", token=token)[0] == 200
     for _ in range(120):
-        read_plan = api("GET", f"/api/plans/{read_plan['id']}")[1]
+        read_plan = api("GET", f"/api/plans/{read_plan['id']}", token=token)[1]
         if read_plan["status"] not in ("pending_approval", "approved", "running"):
             break
         time.sleep(0.5)

@@ -381,7 +381,7 @@ class CertipyReqRequest(TicketLogin):
         out = []
         for p in value:
             p = p.strip()
-            if not _APP_POLICY.match(p):
+            if not p or p.startswith("-") or not _APP_POLICY.match(p):
                 raise ValueError("application_policies: OIDs or policy names (e.g. 'Client Authentication')")
             out.append(p)
         return out

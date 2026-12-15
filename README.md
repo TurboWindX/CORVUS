@@ -180,7 +180,7 @@ With **"proposes on its own"** ticked (the default), the harness asks the assist
 | Task | How |
 |---|---|
 | Stop the stack | `docker compose down` (or `docker compose --profile lab down`; add `-v` to wipe volumes) |
-| Use a local Claude Code terminal instead of the console | `cd operator && claude` — uses `operator/.mcp.json` and the guard hook in `operator/.claude/hooks/guard.py`. Develop CORVUS itself from the repository root. |
+| Use a local Claude Code terminal instead of the console | Generate a client token in **Assistant → MCP Access → Make a token**, paste its config into `operator/.mcp.json`, then run `cd operator && claude` (uses the guard hook in `operator/.claude/hooks/guard.py`). Develop CORVUS itself from the repository root. |
 | Reset a forgotten passphrase | `docker compose exec core rm /data/operator.auth`, restart `core`, and a new setup token is printed. The loot depot key is wrapped by the old passphrase, so old depot values cannot be recovered and the **Depot** tab offers a clean wipe. |
 
 ## Architecture

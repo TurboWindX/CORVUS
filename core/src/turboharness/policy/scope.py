@@ -107,11 +107,23 @@ DEFAULT_MATRIX: dict[Tier, dict[ActionClass, Verdict]] = {
 }
 
 
+_IPV4_MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
+
+
+def _canonical_net(net: IPNetwork) -> IPNetwork:
+    """Canonicalize IPv4-mapped IPv6 networks (::ffff:0:0/96) to IPv4 so they cannot bypass IPv4 rules."""
+    if isinstance(net, ipaddress.IPv6Network) and net.subnet_of(_IPV4_MAPPED):
+        v4 = net.network_address.ipv4_mapped
+        assert v4 is not None
+        return ipaddress.IPv4Network((v4, net.prefixlen - 96), strict=False)
+    return net
+
+
 def parse_target(value: str) -> IPNetwork | str:
     """Return an IP network for addresses / CIDRs, or a normalized hostname."""
     text = value.strip().lower().rstrip(".")
     try:
-        return ipaddress.ip_network(text, strict=False)
+        return _canonical_net(ipaddress.ip_network(text, strict=False))
     except ValueError:
         pass
     # A name whose last label starts with a digit is a mistyped address or an
@@ -130,7 +142,7 @@ class TargetList(BaseModel):
     @field_validator("cidrs")
     @classmethod
     def _norm_cidrs(cls, values: list[str]) -> list[str]:
-        return [str(ipaddress.ip_network(v.strip(), strict=False)) for v in values]
+        return [str(_canonical_net(ipaddress.ip_network(v.strip(), strict=False))) for v in values]
 
     @field_validator("domains")
     @classmethod

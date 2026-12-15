@@ -51,8 +51,9 @@ class EvidenceLog:
     def _track_record(self, record: dict[str, Any]) -> None:
         kind = record.get("kind")
         if kind == "crow_finished":
-            payload = record["payload"]
-            self._worker_completions.add((str(payload.get("murder")), str(payload.get("crow"))))
+            payload = record.get("payload")
+            if isinstance(payload, dict):
+                self._worker_completions.add((str(payload.get("murder")), str(payload.get("crow"))))
         elif kind == "harness_issue":
             self._open_issues.append(record)
         elif kind == "harness_issues_acknowledged":

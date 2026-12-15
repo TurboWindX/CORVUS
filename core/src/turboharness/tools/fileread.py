@@ -198,8 +198,8 @@ def _check_domain(cls, value: str | None) -> str | None:
 
 def _check_username(cls, value: str) -> str:
     value = value.strip()
-    if not _USERNAME.match(value):
-        raise ValueError("username: sAMAccountName or user@domain, no spaces or control characters")
+    if value.startswith("-") or not _USERNAME.match(value):
+        raise ValueError("username: sAMAccountName or user@domain, no leading '-', spaces or control characters")
     return value
 
 

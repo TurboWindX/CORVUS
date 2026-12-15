@@ -55,7 +55,7 @@ param(
     [switch]$NoReport,
     [string]$GuestAddress = "10.213.90.10",
     [string]$GuestUser = "Turbo",
-    [string]$Distro = "Ubuntu-24.04"
+    [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$Distro = "Ubuntu-24.04"
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "FenceReport.ps1")   # what a list of rules amounts to, and the report of it
@@ -132,10 +132,18 @@ if ($Off) {
 }
 
 # addresses, not names: a name would be looked up now and the fence would follow nothing afterwards
-$gateways = foreach ($address in $VpnGateway) {
+$seenGateways = [System.Collections.Generic.HashSet[string]]::new()
+$gateways = @(foreach ($address in $VpnGateway) {
     $ip = [System.Net.IPAddress]::Parse($address)
     if ($ip.AddressFamily -ne "InterNetwork") { throw "$address is not an IPv4 address. The fence was measured with IPv4 gateways only. Nothing was changed." }
-    "$ip"
+    $bytes = $ip.GetAddressBytes()
+    if ("$ip" -eq "0.0.0.0" -or "$ip" -eq "255.255.255.255" -or $bytes[0] -eq 127) {
+        throw "$ip cannot be a VPN gateway address. Nothing was changed."
+    }
+    if ($seenGateways.Add("$ip")) { "$ip" }
+})
+if ($gateways.Count -gt 16) {
+    throw "At most 16 VPN gateway addresses are supported (got $($gateways.Count)). Nothing was changed."
 }
 
 # A fence that is already on stays closed while its allow rules change: the old ones go first,

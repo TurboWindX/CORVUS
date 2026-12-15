@@ -462,7 +462,7 @@ class StartBody(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    pivot_id: str = Field(min_length=3, max_length=64)
+    pivot_id: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$")
     interface: str
     socks_port: int = Field(ge=1024, le=65535)
     host: str

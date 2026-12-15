@@ -786,23 +786,32 @@ async def stop_all(engine, relay_store, runner) -> list[str]:
     stopped: list[str] = []
     failed = []
     for session in relay_store.live():
+        listener_removed = True
         try:
             payload = await runner.relay_stop(session.runner_sid) if session.runner_sid else {}
         except Exception:
             session.note = "Shutdown unconfirmed. Retry the kill switch."
             failed.append(session.id)
             continue
+        else:
+            session.runner_sid = ""
         finally:
             try:
                 if not await _remove_pivot_listener(engine, session, "kill-switch"):
+                    listener_removed = False
                     failed.append(session.id)
             except Exception:
+                listener_removed = False
                 failed.append(session.id)
         _close_mitm6(session)
         try:
             _ingest(engine, session, payload)
         except Exception:
             failed.append(session.id)
+        if not listener_removed:
+            if "Shutdown unconfirmed" not in session.note:
+                session.note = (session.note + " | Shutdown unconfirmed. Retry the kill switch.").strip(" |")
+            continue
         session.status = RelayStatus.stopped
         session.note = (session.note + " | stopped by kill switch").strip(" |")
         stopped.append(session.id)

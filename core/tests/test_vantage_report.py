@@ -75,6 +75,7 @@ def test_a_report_from_a_clock_ahead_of_ours_is_aged_zero(tmp_path):
         b"[]",
         b"\xff\xfe\x00",
         {**FENCED, "version": 2},
+        {**FENCED, "version": True},
         {**FENCED, "state": "sealed"},
         {**FENCED, "state": "fenced", "gateways": []},            # a fence names its gateway
         {**FENCED, "state": "open"},                              # an open uplink names none

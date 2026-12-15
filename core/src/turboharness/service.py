@@ -204,10 +204,13 @@ class Harness:
 
         @contextlib.contextmanager
         def attempt(component: str):
+            if component in errors:
+                errors.remove(component)
             try:
                 yield
             except Exception as exc:
-                errors.append(component)
+                if component not in errors:
+                    errors.append(component)
                 # Exceptions from services may contain secrets.
                 logging.getLogger(__name__).error("Kill switch failed for %s (%s)", component, type(exc).__name__)
                 with contextlib.suppress(Exception):
@@ -268,8 +271,8 @@ class Harness:
         # so require both identifiers to match a local lease or a persisted row.
         with self.store._lock:
             if self.store.pending_worker_events:
-                self.store.save()
                 self._flush_worker_events(self.store, self.evidence)
+                self.store.save()
             return self._reconcile_workers(payload)
 
     def _reconcile_workers(self, payload: dict) -> dict:

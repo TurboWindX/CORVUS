@@ -397,7 +397,9 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             return {**nothing, "problem": f"egress gate not answering: {exc}"}
 
     async def read_routes() -> list:
-        return _load(await _capture("ip", "-j", "route"))
+        v4 = [{**r, "family": 4} for r in _load(await _capture("ip", "-j", "route")) if isinstance(r, dict)]
+        v6 = [{**r, "family": 6} for r in _load(await _capture("ip", "-j", "-6", "route")) if isinstance(r, dict)]
+        return v4 + v6
 
     gate, routes = gate or ask_gate, routes or read_routes
     app = FastAPI(title="TurboHarness runner", docs_url=None, redoc_url=None)
@@ -3830,9 +3832,8 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             raise HTTPException(404, "the file is not where the job put it") from exc
         if size != kept["size"]:
             raise HTTPException(404, "the file is not the size the job wrote down for it")
-        hold["reading"] += 1
-
         def chunks():
+            hold["reading"] += 1
             try:
                 with open(kept["path"], "rb", buffering=0) as handle:
                     while True:

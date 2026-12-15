@@ -57,6 +57,7 @@ plugins/*
 .claude/settings.local.json
 ARCHITECTURE_COMPARISON.md
 BACKLOG.md
+BENCHMARK.md
 COVERAGE_GAPS.md
 DISCUSSION_*.md
 ARTEX_LESSONS.md
@@ -65,3 +66,12 @@ CODE_REVIEW.md
 TEST_LABS.md
 NEON_NOTES/
 TASKS_FOR_NEON*.md
+
+# Docs screenshots (~9 MB) are never copied into images.
+assets/screenshots/
+
+# Local Hacker Recipes mirror: keep only markdown and LICENSE out of Docker build context
+# (excludes ~33.5 MB of unused PNG/XCF/SVG/drawio assets).
+core/src/turboharness/knowledge/mirror/the-hacker-recipes/**
+!core/src/turboharness/knowledge/mirror/the-hacker-recipes/**/*.md
+!core/src/turboharness/knowledge/mirror/the-hacker-recipes/LICENSE

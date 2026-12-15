@@ -14,5 +14,5 @@ tail -8 /tmp/th-up.log
 echo "--- state ---"
 docker compose $FILES --profile lab ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
 for i in $(seq 1 30); do curl -fsS -m 3 http://127.0.0.1:8787/api/health && break || sleep 2; done; echo
-curl -fsS -m 5 http://127.0.0.1:8787/api/network | python3 -c "import json,sys; d=json.load(sys.stdin); print('egress:', {k: d['vantage'].get('egress', {}).get(k) for k in ('locked','interface','addresses','problem')})"
+curl -fsS -m 5 http://127.0.0.1:8787/api/auth; echo
 df -h / | tail -1

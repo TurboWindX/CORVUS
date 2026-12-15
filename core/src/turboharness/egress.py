@@ -427,7 +427,13 @@ def classify_target_routes(
     for route in routes:
         dst = route.get("dst")
         try:
-            net = ipaddress.ip_network("0.0.0.0/0" if dst == "default" else str(dst), strict=False)
+            if dst == "default":
+                family = route.get("family")
+                gw = str(route.get("gateway") or "")
+                is_v6 = family == 6 or (family is None and ":" in gw)
+                net = ipaddress.ip_network("::/0" if is_v6 else "0.0.0.0/0", strict=False)
+            else:
+                net = ipaddress.ip_network(str(dst), strict=False)
             weight = int(route.get("metric") or 0)
         except (TypeError, ValueError):
             continue
@@ -1420,7 +1426,9 @@ class Gate:
                 approved.append(address)
         usable: list[str] = []
         if interface and approved:
-            routes = _json(_run("ip", "-j", "route", "show")[1]) + _json(_run("ip", "-j", "-6", "route", "show")[1])
+            v4_routes = [{**r, "family": 4} for r in _json(_run("ip", "-j", "route", "show")[1]) if isinstance(r, dict)]
+            v6_routes = [{**r, "family": 6} for r in _json(_run("ip", "-j", "-6", "route", "show")[1]) if isinstance(r, dict)]
+            routes = v4_routes + v6_routes
             for address in approved:
                 wrong = route_problems([address], routes, interface)
                 if wrong:

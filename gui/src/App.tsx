@@ -1,5 +1,5 @@
-import { Component, ReactNode, useEffect, useState } from "react";
-import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, Mission, NetworkInfo, PivotSession, Plan, RelaySession, setToken, usePoll } from "./api";
+import { Component, ReactNode, useCallback, useEffect, useState } from "react";
+import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, Mission, NetworkInfo, onUnauthorized, PivotSession, Plan, RelaySession, setToken, usePoll } from "./api";
 import { AdvisoriesTab } from "./AdvisoriesTab";
 import { AssistantTab } from "./AssistantTab";
 import { AutonomyTab } from "./AutonomyTab";
@@ -218,7 +218,8 @@ function LoginForm({ act, done }: { act: Act; done: () => void }) {
 export function App() {
   const auth = usePoll<AuthState>("/auth", 5000);
   const [notice, setNotice] = useState("");
-  const refreshAuth = () => void auth.refresh();
+  const refreshAuth = useCallback(() => void auth.refresh(), [auth.refresh]);
+  useEffect(() => onUnauthorized(refreshAuth), [refreshAuth]);
   const act: Act = async (fn) => {
     try {
       await fn();

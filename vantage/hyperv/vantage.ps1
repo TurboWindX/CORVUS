@@ -72,7 +72,7 @@ switch ($Command) {
             Write-Host ("  checkpoints: " + $(if ($checkpoints.Count) { $checkpoints -join ", " } else { "none" }))
             Get-VMNetworkAdapter -VMName $Name | ForEach-Object { Write-Host ("  adapter {0} on switch {1}" -f $_.Name, $_.SwitchName) }
             Write-Host "  uplink:"
-            & (Join-Path $here "Set-UplinkFence.ps1") -Status -Name $Name
+            & (Join-Path $here "Set-UplinkFence.ps1") -Status -Name $Name -GuestAddress $GuestAddress
         }
         $client = New-Object Net.Sockets.TcpClient
         $open = $false
@@ -90,9 +90,9 @@ switch ($Command) {
     "harness" { & (Join-Path $here "Set-VmForHarness.ps1") -Name $Name }
     "fence" {
         if (-not $Address) { throw "fence needs the VPN gateway's address: .\vantage.ps1 fence 203.0.113.10. Nothing was changed." }
-        & (Join-Path $here "Set-UplinkFence.ps1") -VpnGateway $Address -Name $Name -NoDhcp:$NoDhcp
+        & (Join-Path $here "Set-UplinkFence.ps1") -VpnGateway $Address -Name $Name -NoDhcp:$NoDhcp -GuestAddress $GuestAddress
     }
-    "unfence" { & (Join-Path $here "Set-UplinkFence.ps1") -Off -Name $Name }
+    "unfence" { & (Join-Path $here "Set-UplinkFence.ps1") -Off -Name $Name -GuestAddress $GuestAddress }
     "test" { & (Join-Path $here "Test-UplinkFence.ps1") -Name $Name -GuestAddress $GuestAddress }
     "reset" {
         $clean = Get-VMCheckpoint -VMName $Name -Name "clean" -ErrorAction SilentlyContinue
@@ -101,8 +101,8 @@ switch ($Command) {
         Restore-VMCheckpoint -VMName $Name -Name "clean" -Confirm:$false
         # Whatever rules the restore left on the uplink, the state after a reset is one thing: open.
         Write-Host "uplink rules found after the restore:"
-        & (Join-Path $here "Set-UplinkFence.ps1") -Status -Name $Name
-        & (Join-Path $here "Set-UplinkFence.ps1") -Off -Name $Name
+        & (Join-Path $here "Set-UplinkFence.ps1") -Status -Name $Name -GuestAddress $GuestAddress
+        & (Join-Path $here "Set-UplinkFence.ps1") -Off -Name $Name -GuestAddress $GuestAddress
         Write-Host "VM $Name is back at 'clean' ($((Get-VM -Name $Name).State)). Fence it again once the next client's VPN is connected."
     }
     "connect" {

@@ -50,15 +50,23 @@ def inside(service: str, *argv: str, check: bool = True) -> str:
     return compose("exec", "-T", service, *argv, check=check)
 
 
+_SESSION_TOKEN: str | None = None
+
+
 def api(method: str, path: str, body: dict | None = None, token: str | None = None) -> tuple[int, object]:
+    global _SESSION_TOKEN
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(CORE + path, data=data, method=method)
     request.add_header("Content-Type", "application/json")
-    if token:
-        request.add_header("X-Operator-Token", token)
+    effective = token if token is not None else _SESSION_TOKEN
+    if effective:
+        request.add_header("X-Operator-Token", effective)
     try:
         with urllib.request.urlopen(request, timeout=20) as reply:
-            return reply.status, json.load(reply)
+            parsed = json.load(reply)
+            if path == "/api/login" and isinstance(parsed, dict) and isinstance(parsed.get("token"), str):
+                _SESSION_TOKEN = parsed["token"]
+            return reply.status, parsed
     except urllib.error.HTTPError as exc:
         raw = exc.read()
         try:
@@ -525,7 +533,7 @@ def hops_part() -> None:
     wait_pivot(hop, "lost", "the second hop to go with it", 40)
     check("C7. when the first hop's tunnel is lost, the hop that rode it is lost too, and both TUNs are gone",
           gate_pivots() == [] and tun_count() == "0", f"gate: {json.dumps(gate_pivots())[:120]} | TUNs: {tun_count()}")
-    notes = {p["id"]: p["note"] for p in api("GET", "/api/pivots")[1]["pivots"]}
+    notes = {p["id"]: p["note"] for p in api("GET", "/api/pivots", token=token)[1]["pivots"]}
     print("   the first hop says:", notes.get(parent, "")[:150], "| the second:", notes.get(hop, "")[:150])
 
     # C3: ssh over ligolo. A fresh first hop; the second is an SSH session opened through it.
