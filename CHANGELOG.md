@@ -131,6 +131,20 @@ Notable changes to CORVUS. This project has no tagged releases yet; entries coll
   of the type check: a changed endpoint fails `npm run build` until they follow. A request with
   no fixture, an error on the page or a view that did not render fails the run, and no picture
   is replaced. Two runs give the same files byte for byte. The three pictures were retaken.
+- Twenty more pictures, one or more for each page of the GUI that had none: a host's details
+  and the exploration ledger in the Workspace, Plans, Relay, Left open, Paths, Depot, Cracking,
+  Coverage, Advisories, Findings, Evidence, both sections of Scope and of Network, Autonomy,
+  the Providers and Local Engine sections of the Assistant, and Lab. All pictures now live in
+  `assets/screenshots/` (the three earlier ones moved there and lost the `screenshot-` of
+  their names), with a `README.md` the script writes that shows them all under a title and a
+  caption each; the README shows six and links to that page. Each picture is one file in
+  `gui/screenshots/views/` with the answers its page asks for, over the shared engagement of
+  `fixtures.ts`; `--only <names>` takes some of them and `--out <folder>` writes them
+  elsewhere. A page longer than the window names its own height. The shared fixtures now
+  carry the names the core writes (`plan-…` and `finding-…` ids, the assistant recorded as
+  `brain`, the titles and kinds of the ADCS plans), so the three earlier pictures were retaken
+  too. The MCP Access section, Hashes & Export in the Depot and the Lab's Build section have
+  no picture.
 - Two settings of the local models are made in the **Assistant** tab, where each was an
   environment variable and a restart. *Models on this machine* opens and closes the ports of a
   model server on the operator's own machine (Ollama, LM Studio, vLLM) in the assistant's

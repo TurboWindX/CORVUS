@@ -82,14 +82,39 @@ Designed around enterprise networks rather than web applications.
 
 ## Screenshots
 
+Six of the pages. **[All 23 pictures are in `assets/screenshots/`](assets/screenshots/README.md)**, one or more for every page of the GUI. They are taken by a script from an invented lab engagement (`npm run screenshots` in `gui/`): none shows a real network.
+
 ### Workspace — Live Topology, Mission & Inline Approvals
-![CORVUS Workspace](assets/screenshot-workspace.png)
+The graph of what has been found, the mission's state and next step, and the assistant's console with the plan that waits for approval.
+
+![CORVUS Workspace](assets/screenshots/workspace.png)
 
 ### Multi-Thread Chat & Murder of Crows
-![CORVUS Multi-Thread Chat and Murder of Crows](assets/screenshot-chat.png)
+Threads, the assistant's turn with its tool calls, the workers it sent out, and the approval bar.
+
+![CORVUS Multi-Thread Chat and Murder of Crows](assets/screenshots/chat.png)
+
+### Plans — Approval Queue & History
+Every plan with the addresses it will run against, what the scope policy trimmed, and each step's command and result.
+
+![CORVUS Plans](assets/screenshots/plans.png)
+
+### Paths — Routes to Domain Admin
+Routes from the accounts held to domain admin, computed from the directory collection, each step with its ATT&CK technique and the tool that takes it.
+
+![CORVUS Paths](assets/screenshots/paths.png)
+
+### Findings — Bound to Evidence
+Each finding quotes the tool output it rests on. The operator confirms or dismisses; a retest records the fix.
+
+![CORVUS Findings](assets/screenshots/findings.png)
 
 ### Dual-Role LLM Configuration (Raven + Murder of Crows)
-![CORVUS Assistant and Murder of Crows Worker Role](assets/screenshot-assistant.png)
+The planner's model and the workers' model, side by side, with the per-worker limits.
+
+![CORVUS Assistant and Murder of Crows Worker Role](assets/screenshots/assistant.png)
+
+More: [host details, the exploration ledger, Relay, Left open, Depot, Cracking, Coverage, Advisories, Evidence, Scope, Network, Autonomy, providers, the local engine and Lab](assets/screenshots/README.md).
 
 ## Where CORVUS is not the right tool
 

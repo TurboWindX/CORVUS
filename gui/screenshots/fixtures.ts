@@ -1,7 +1,8 @@
 /*
  * What the core answers in the README screenshots: one invented lab engagement ("meridian-lab",
  * 10.42.10.0/24), served to the GUI by capture.mjs in place of a running stack. Nothing here is
- * from a real network.
+ * from a real network. This file is what every picture shares; what one page alone asks for is
+ * beside its picture, in views/.
  *
  * Every answer is typed against the GUI's own API types, and this folder is part of the
  * TypeScript project: when an endpoint's shape changes, `npm run build` fails here until the
@@ -36,27 +37,35 @@ import type {
 import type { ModelList } from "../src/api.generated";
 import type { HostLLMState } from "../src/localModels";
 import type { McpTokenState } from "../src/mcpClient";
+import type { Answers } from "./shot.ts";
 
 /** The moment the screenshots are taken at: the page's clock starts from it. */
 export const NOW = "2026-12-10T17:36:00Z";
-const at = (hhmm: string) => `2026-12-10T${hhmm}:00Z`;
+export const at = (hhmm: string) => `2026-12-10T${hhmm}:00Z`;
 
-const ENGAGEMENT = "meridian-lab";
-const CIDR = "10.42.10.0/24";
-const DOMAIN = "meridian.local";
-const ADAPTER = "wg0";
-const ESC1_PLAN = "p-84a2f1";
-const SQL_PLAN = "p-81d3c9";
-const MURDER = "murder-4f91a2";
-const CVE = "CVE-2025-24813";
+export const ENGAGEMENT = "meridian-lab";
+export const CIDR = "10.42.10.0/24";
+export const DOMAIN = "meridian.local";
+export const ADAPTER = "wg0";
+/** The domain controller: the address an ADCS plan is checked against. */
+export const DC = "10.42.10.10";
+export const CA_NAME = "meridian-CA01-CA";
+/** The name the core records for the assistant, on its plans, findings and evidence. */
+export const ASSISTANT = "brain";
+/** The crow that read the certificate templates. */
+export const ADCS_CROW = "enum-adcs";
+export const ESC1_PLAN = "plan-84a2f14f";
+export const SQL_PLAN = "plan-81d3c91c";
+export const MURDER = "murder-4f91a2";
+export const CVE = "CVE-2025-24813";
 
 // ---------------------------------------------------------------------------------------------
 // Session, engagement, network
 // ---------------------------------------------------------------------------------------------
 
-const auth: AuthState = { setup_required: false, authenticated: true };
+export const auth: AuthState = { setup_required: false, authenticated: true };
 
-const engagement: Engagement = {
+export const engagement: Engagement = {
   name: ENGAGEMENT,
   kind: "lab",
   autonomy_level: 2,
@@ -69,7 +78,7 @@ const engagement: Engagement = {
   },
 };
 
-const scopeConfig: ScopeConfigData = {
+export const scopeConfig: ScopeConfigData = {
   engagement: ENGAGEMENT,
   kind: "lab",
   authorization: {
@@ -86,7 +95,7 @@ const scopeConfig: ScopeConfigData = {
   third_party_infra: { cidrs: [], domains: [] },
 };
 
-const engagements: EngagementsPayload = {
+export const engagements: EngagementsPayload = {
   active: ENGAGEMENT,
   multi: true,
   writable: true,
@@ -108,7 +117,7 @@ const engagements: EngagementsPayload = {
   detail: { config: scopeConfig, yaml: "", vpn_files: [], active: true },
 };
 
-const network: NetworkInfo = {
+export const network: NetworkInfo = {
   vantage: {
     id: "runner",
     kind: "container",
@@ -132,14 +141,14 @@ const network: NetworkInfo = {
   kill_switch: false,
 };
 
-const pivots: { pivots: PivotSession[] } = { pivots: [] };
-const relays: { sessions: RelaySession[] } = { sessions: [] };
+export const pivots: { pivots: PivotSession[] } = { pivots: [] };
+export const relays: { sessions: RelaySession[] } = { sessions: [] };
 
 // ---------------------------------------------------------------------------------------------
 // Plans, findings, advisories
 // ---------------------------------------------------------------------------------------------
 
-function step(id: string, title: string, tool: string, status: Step["status"]): Step {
+export function step(id: string, title: string, tool: string, status: Step["status"]): Step {
   return {
     id,
     title,
@@ -162,34 +171,32 @@ function step(id: string, title: string, tool: string, status: Step["status"]): 
   };
 }
 
-const plans: Plan[] = [
+export const plans: Plan[] = [
   {
     id: ESC1_PLAN,
     playbook: "adcs_exploit",
-    title: "ADCS ESC1 enrollment against CA01 (10.42.10.11)",
-    kind: "adcs_exploit",
+    title: `ADCS exploit: MeridianWebAuth via ${CA_NAME} (${DOMAIN})`,
+    kind: "certipy_esc",
     action_class: "intrusive",
     transport: "execute",
-    profile: "normal",
+    profile: "careful",
     port_range: "top",
-    requested_targets: ["10.42.10.11"],
-    targets: ["10.42.10.11/32"],
+    // The policy target of an ADCS plan is the domain controller it authenticates to.
+    requested_targets: [DC],
+    targets: [`${DC}/32`],
     scope: [
       {
-        target: "10.42.10.11",
+        target: DC,
         action: "intrusive",
-        pieces: [{ network: "10.42.10.11/32", tier: "in_scope", verdict: "allow", rule: "in scope" }],
+        pieces: [{ network: `${DC}/32`, tier: "in_scope", verdict: "allow", rule: `in_scope:${CIDR}` }],
       },
     ],
     status: "pending_approval",
-    steps: [
-      step("mint", "Enroll ESC1 template MeridianWebAuth as Administrator", "certipy", "pending"),
-      step("auth", "Authenticate with the certificate", "certipy", "pending"),
-    ],
+    steps: [step("adcs_esc", "ADCS exploit: req MeridianWebAuth + auth", "certipy", "pending")],
     note: "",
-    requested_by: "raven",
+    requested_by: ASSISTANT,
     decided_by: null,
-    autonomy: "L2: intrusive waits for the operator",
+    autonomy: "Waiting for the operator: autonomy level L2 (Supervised) does not run intrusive actions on its own.",
     created: at("17:35"),
     decided: null,
     finished: null,
@@ -197,36 +204,37 @@ const plans: Plan[] = [
   {
     id: SQL_PLAN,
     playbook: "adcs_find",
-    title: "ADCS template audit on CA01 (10.42.10.11)",
-    kind: "adcs_find",
-    action_class: "active_safe",
+    title: `ADCS find: ${DOMAIN} via ${DC}`,
+    kind: "certipy_find",
+    action_class: "auth_traverse",
     transport: "execute",
     profile: "normal",
     port_range: "top",
-    requested_targets: ["10.42.10.11"],
-    targets: ["10.42.10.11/32"],
+    requested_targets: [DC],
+    targets: [`${DC}/32`],
     scope: [
       {
-        target: "10.42.10.11",
-        action: "active_safe",
-        pieces: [{ network: "10.42.10.11/32", tier: "in_scope", verdict: "allow", rule: "in scope" }],
+        target: DC,
+        action: "auth_traverse",
+        pieces: [{ network: `${DC}/32`, tier: "in_scope", verdict: "allow", rule: `in_scope:${CIDR}` }],
       },
     ],
     status: "done",
-    steps: [step("find", "Read certificate templates", "certipy", "done")],
+    steps: [step("find", "ADCS vulnerability enumeration", "certipy", "done")],
     note: "",
-    requested_by: "crow:enum-sql01",
-    decided_by: "mandate",
-    autonomy: "L2: ran inside a mandate",
+    // A crow's proposal never runs on its own: the operator approved it.
+    requested_by: `crow:${ADCS_CROW}`,
+    decided_by: "operator",
+    autonomy: "",
     created: at("17:33"),
     decided: at("17:33"),
     finished: at("17:34"),
   },
 ];
 
-const findings: Finding[] = [
+export const findings: Finding[] = [
   {
-    id: "f-3c71",
+    id: "finding-3c71c731",
     title: "ADCS ESC1: MeridianWebAuth",
     severity: "critical",
     asset: "10.42.10.11",
@@ -239,30 +247,30 @@ const findings: Finding[] = [
     status: "confirmed",
     handling: "open",
     retests: [],
-    proposed_by: "raven",
+    proposed_by: ASSISTANT,
     decided_by: "operator",
     created: at("17:34"),
     decided: at("17:35"),
   },
   {
-    id: "f-9a02",
+    id: "finding-9a02a092",
     title: "SMB signing disabled",
     severity: "medium",
     asset: "10.42.10.12:445/tcp",
     description: "SQL01 does not require SMB signing: an NTLM authentication can be relayed to it.",
-    evidence: [{ plan: "p-7be110", step: "smb", quote: "signing:False", sha256: "" }],
+    evidence: [{ plan: "plan-7be110b1", step: "smb", quote: "signing:False", sha256: "" }],
     references: [],
     status: "proposed",
     handling: "open",
     retests: [],
-    proposed_by: "raven",
+    proposed_by: ASSISTANT,
     decided_by: null,
     created: at("17:29"),
     decided: null,
   },
 ];
 
-const intelStatus: IntelStatus = {
+export const intelStatus: IntelStatus = {
   total_advisories: 1483,
   kev_count: 1483,
   epss_enriched: 1483,
@@ -273,7 +281,7 @@ const intelStatus: IntelStatus = {
   matches_summary: { total: 1, visible: 1, kev: 1, exact_version: 1, unreviewed_high_signal: 1, dismissed: 0 },
 };
 
-const intelMatches: IntelMatchesPayload = {
+export const intelMatches: IntelMatchesPayload = {
   summary: { total: 1, visible: 1, kev: 1, exact_version: 1, unreviewed_high_signal: 1, dismissed: 0 },
   matches: [
     {
@@ -311,7 +319,7 @@ const intelMatches: IntelMatchesPayload = {
 // Mission and the graph
 // ---------------------------------------------------------------------------------------------
 
-const mission: Mission = {
+export const mission: Mission = {
   ready: true,
   verdict: "covered",
   setup: {
@@ -361,7 +369,7 @@ const mission: Mission = {
   ],
 };
 
-interface HostSpec {
+export interface HostSpec {
   address: string;
   name: string;
   dc?: boolean;
@@ -370,7 +378,7 @@ interface HostSpec {
   ports: [number, string, string][];
 }
 
-const HOSTS: HostSpec[] = [
+export const HOSTS: HostSpec[] = [
   {
     address: "10.42.10.10",
     name: "DC01",
@@ -423,7 +431,7 @@ const HOSTS: HostSpec[] = [
 ];
 
 /** The graph as the core builds it: the runner, each host with its open ports, findings, held accounts. */
-function buildGraph(): GraphData {
+export function buildGraph(): GraphData {
   const nodes: GraphNode[] = [{ id: "vantage:runner", kind: "vantage", label: "Nest" }];
   const edges: GraphData["edges"] = [];
   for (const host of HOSTS) {
@@ -484,13 +492,13 @@ function buildGraph(): GraphData {
   };
 }
 
-const graph = buildGraph();
+export const graph = buildGraph();
 
 // ---------------------------------------------------------------------------------------------
 // The assistant: its conversation, the crows, the roles
 // ---------------------------------------------------------------------------------------------
 
-const budget: BudgetStatus = {
+export const budget: BudgetStatus = {
   budget: { max_turns: null, max_cost_usd: 10, max_tokens: null },
   usage: {
     turns: 6,
@@ -506,25 +514,25 @@ const budget: BudgetStatus = {
   reasons: [],
 };
 
-const THREAD = "t-esc1";
+export const THREAD = "t-esc1";
 
-const dispatch = {
+export const dispatch = {
   tasks: [
-    { name: "enum-sql01", addresses: ["10.42.10.12"], tools: ["host_details", "scope_check", "adcs_find"] },
+    { name: ADCS_CROW, addresses: [DC, "10.42.10.11"], tools: ["host_details", "scope_check", "adcs_find"] },
     { name: "audit-web01", addresses: ["10.42.10.15"], tools: ["host_details", "intel_matches"] },
     { name: "check-file01", addresses: ["10.42.10.20"], tools: ["host_details", "scope_check"] },
   ],
 };
 
-const crowBase = { kind: "crow", murder: MURDER, runtime: "claude_cli" } as const;
+export const crowBase = { kind: "crow", murder: MURDER, runtime: "claude_cli" } as const;
 
-const events: AssistantEvent[] = [
+export const events: AssistantEvent[] = [
   {
     seq: 1,
     at: at("17:32"),
     kind: "user",
     origin: "operator",
-    text: "Audit CA01 (10.42.10.11) for ADCS templates and fan out scoped workers across SQL01 and WEB01.",
+    text: "Audit CA01 (10.42.10.11) for ADCS templates and fan out scoped workers across WEB01 and FILE01.",
   },
   { seq: 2, at: at("17:32"), kind: "tool", id: "tu_1", name: "exploration_summary", harness: true, input: "{}" },
   { seq: 3, at: at("17:32"), kind: "tool_result", id: "tu_1", ok: true, text: '{"attempts": 9, "dead_ends": 1}' },
@@ -550,8 +558,8 @@ const events: AssistantEvent[] = [
     seq: 6,
     at: at("17:33"),
     event: "started",
-    name: "enum-sql01",
-    addresses: ["10.42.10.12/32"],
+    name: ADCS_CROW,
+    addresses: [`${DC}/32`, "10.42.10.11/32"],
     tools: dispatch.tasks[0].tools,
   },
   {
@@ -559,11 +567,11 @@ const events: AssistantEvent[] = [
     seq: 8,
     at: at("17:34"),
     event: "finished",
-    name: "enum-sql01",
+    name: ADCS_CROW,
     status: "done",
     calls: 4,
     plans: [SQL_PLAN],
-    report: "SQL01 runs SQL Server 2019 as MERIDIAN\\svc_sql. Template MeridianWebAuth on CA01 is open to ESC1.",
+    report: "CA01 publishes 34 templates. MeridianWebAuth is open to ESC1: Domain Users enroll and supply the subject.",
   },
   {
     ...crowBase,
@@ -586,13 +594,13 @@ const events: AssistantEvent[] = [
         "`ENROLLEE_SUPPLIES_SUBJECT` for Domain Users (`" + SQL_PLAN + "`).",
       "- Proposed intrusive enrollment plan `" + ESC1_PLAN + "` to mint an `Administrator` certificate. Because your " +
         "active mandate ceiling is **L2 (`active_safe`)**, `" + ESC1_PLAN + "` is paused in the approval bar below.",
-      "- **Murder `" + MURDER + "`**: `crow · enum-sql01` finished cleanly (4 calls); `crow · audit-web01` is " +
+      "- **Murder `" + MURDER + "`**: `crow · " + ADCS_CROW + "` finished cleanly (4 calls); `crow · audit-web01` is " +
         "verifying the CISA KEV match (`" + CVE + "`) on `10.42.10.15:8080`.",
     ].join("\n"),
   },
 ];
 
-const assistantState: AssistantState = {
+export const assistantState: AssistantState = {
   configured: true,
   reachable: true,
   busy: false,
@@ -644,12 +652,12 @@ const assistantState: AssistantState = {
 };
 
 /** GET /assistant?after=N: the events after N, as the core answers the console's polling. */
-function assistant(url: URL): AssistantState {
+export function assistant(url: URL): AssistantState {
   const after = Number(url.searchParams.get("after") ?? "0");
   return { ...assistantState, events: events.filter((event) => event.seq > after) };
 }
 
-const murder: MurderStatus = {
+export const murder: MurderStatus = {
   configured: true,
   murders: 1,
   active: 1,
@@ -659,7 +667,7 @@ const murder: MurderStatus = {
     {
       id: "c-1",
       murder_id: MURDER,
-      name: "enum-sql01",
+      name: ADCS_CROW,
       status: "done",
       reason: "",
       calls: 4,
@@ -707,7 +715,7 @@ const murder: MurderStatus = {
   ],
 };
 
-function provider(
+export function provider(
   name: string,
   label: string,
   category: ProviderInfo["category"],
@@ -739,7 +747,7 @@ function provider(
   };
 }
 
-const catalog: ProviderInfo[] = [
+export const catalog: ProviderInfo[] = [
   provider("anthropic", "Claude (Subscription)", "subscription", {
     third_party: false,
     ready: true,
@@ -785,7 +793,7 @@ const catalog: ProviderInfo[] = [
   }),
 ];
 
-const modelChoice: ModelChoice = {
+export const modelChoice: ModelChoice = {
   provider: "anthropic",
   model: "sonnet",
   effort: "",
@@ -803,7 +811,7 @@ const modelChoice: ModelChoice = {
   catalog,
 };
 
-const crowRole: CrowRole = {
+export const crowRole: CrowRole = {
   configured: true,
   provider: "glm",
   label: "Z.ai GLM (Coding Plan)",
@@ -822,7 +830,7 @@ const crowRole: CrowRole = {
   queued: 1,
 };
 
-const MODELS: Record<string, ModelList> = {
+export const MODELS: Record<string, ModelList> = {
   anthropic: {
     provider: "anthropic",
     models: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"].map(
@@ -842,14 +850,14 @@ const MODELS: Record<string, ModelList> = {
 };
 
 /** GET /assistant/models?provider=X: the list that provider offers; none for one not set up. */
-function models(url: URL): ModelList {
+export function models(url: URL): ModelList {
   const name = url.searchParams.get("provider") ?? "";
   return (
     MODELS[name] ?? { provider: name, models: [], source: "unknown", checked_at: null, error: "the provider is not set up" }
   );
 }
 
-const autonomy: AutonomyStatus = {
+export const autonomy: AutonomyStatus = {
   level: 2,
   name: "Supervised",
   runs_without_operator_up_to: "active_safe",
@@ -884,7 +892,7 @@ const autonomy: AutonomyStatus = {
   mandates: [],
 };
 
-const localLLM: LocalLLMStatus = {
+export const localLLM: LocalLLMStatus = {
   configured: true,
   selected_endpoint: "bundled",
   reachable: false,
@@ -908,7 +916,7 @@ const localLLM: LocalLLMStatus = {
   crow_is_local: false,
 };
 
-const hostLLM: HostLLMState = {
+export const hostLLM: HostLLMState = {
   available: true,
   reason: "",
   allowed: false,
@@ -919,15 +927,13 @@ const hostLLM: HostLLMState = {
   problem: "",
 };
 
-const mcpToken: McpTokenState = { set: false, created_at: null, ends_with: null, required: true };
+export const mcpToken: McpTokenState = { set: false, created_at: null, ends_with: null, required: true };
 
 // ---------------------------------------------------------------------------------------------
 
-/** One answer: the JSON itself, or a function of the request's URL where the query decides it. */
-export type Answer = object | ((url: URL) => object);
-
-/** GET /api<path> -> what the core answers. A request for a path that is not here fails the run. */
-export const ANSWERS: Record<string, Answer> = {
+/** GET /api<path> -> what the core answers, in every picture. A view's own answers (views/) go over
+ *  these; a request that neither answers fails the run. */
+export const ANSWERS: Answers = {
   "/auth": auth,
   "/engagement": engagement,
   "/engagements": engagements,
