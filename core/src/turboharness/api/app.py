@@ -1041,6 +1041,11 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
                 pivot_task.cancel()
                 if driver:
                     driver.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pivot_task
+                if driver:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await driver
 
     app = FastAPI(title="CORVUS", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.harness = harness
@@ -2324,6 +2329,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         item = harness.loot.items.get(loot_id)
         kept = item.file if item is not None else None
         if kept is None:
+            chunks.close()
             raise HTTPException(404, f"unknown loot item: {loot_id}")
         return StreamingResponse(
             itertools.chain(() if first is None else (first,), chunks),

@@ -79,7 +79,7 @@ _FQDN = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
     r"(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$"
 )
-_USERNAME = re.compile(r"^[^@\s\\/:*?\"<>|\x00-\x1f]{1,256}(@[A-Za-z0-9_.-]{1,253})?$")
+_USERNAME = re.compile(r"^[^-@\s\\/:*?\"<>|\x00-\x1f][^@\s\\/:*?\"<>|\x00-\x1f]{0,255}(@[A-Za-z0-9_.-]{1,253})?$")
 _LOOT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _BLANK_LM = "aad3b435b51404eeaad3b435b51404ee"  # the empty-LM placeholder impacket expects
 
@@ -152,7 +152,7 @@ class ShareFile(BaseModel):
         # The share goes into a command file, one command per line: anything with a line break
         # would be a second command. It is passed to the server as the tree's name, as it is.
         value = value.strip()
-        if not value or len(value) > 80 or _CONTROL.search(value) or value != value.strip():
+        if not value or len(value) > 80 or _CONTROL.search(value) or value.startswith("-") or any(c in value for c in "/\\\"'"):
             raise ValueError("share: the share's name, one line, 80 characters at most")
         return value
 

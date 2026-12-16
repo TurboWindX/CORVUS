@@ -590,7 +590,10 @@ class LigoloProcess:
                 break
             if not ready:
                 if self.pid is not None:
-                    wpid, _ = os.waitpid(self.pid, os.WNOHANG)
+                    try:
+                        wpid, _ = os.waitpid(self.pid, os.WNOHANG)
+                    except ChildProcessError:
+                        wpid = self.pid
                     if wpid == self.pid:
                         self.pid = None
                         if not self._stop_event.is_set():

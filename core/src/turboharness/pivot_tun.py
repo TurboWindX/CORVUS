@@ -207,6 +207,8 @@ class Packet:
         if version_ihl >> 4 != 4 or protocol != 6 or frag & 0x1FFF:
             raise ValueError("not a first fragment of TCP over IPv4")
         ihl = (version_ihl & 0x0F) * 4
+        if ihl < 20 or ihl > len(raw):
+            raise ValueError("bad IPv4 header length")
         end = min(len(raw), total) if total >= ihl + 20 else len(raw)  # the TUN pads short packets
         segment = raw[ihl:end]
         self.sport, self.dport, self.seq, self.ack, offset, self.flags, self.window, _, _ = struct.unpack_from(
@@ -871,7 +873,7 @@ class TunStack:
         loop = asyncio.get_running_loop()
         # one read from the TUN is one packet, so one data_received call is one packet
         transport, _ = await loop.connect_read_pipe(
-            lambda: _TunReader(self), os.fdopen(self.fd, "rb", buffering=0))
+            lambda: _TunReader(self), os.fdopen(self.fd, "rb", buffering=0, closefd=False))
         try:
             while True:
                 await asyncio.sleep(TICK_S)
@@ -880,7 +882,8 @@ class TunStack:
             for flow in list(self.flows.values()):
                 flow.abort()
             transport.close()
-            os.close(self.fd)
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
 
 
 def main(argv: list[str] | None = None) -> int:

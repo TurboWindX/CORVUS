@@ -466,8 +466,9 @@ class Proposer:
     def _crow_line(crow: dict) -> str:
         """One crow, as the harness knows it: name, how it ended, what it made. Never what it said."""
         plans = crow.get("plans") if isinstance(crow.get("plans"), list) else []
-        return (f"{crow.get('name')} ended {crow.get('status')} "
-                f"({int(crow.get('calls') or 0)} call(s), {len(plans)} plan(s))")
+        name = Proposer._safe_token(crow.get("name"), "crow")
+        status = Proposer._safe_token(crow.get("status"), "ended")
+        return f"{name} ended {status} ({int(crow.get('calls') or 0)} call(s), {len(plans)} plan(s))"
 
     def _after(self, plans: list[str], said: str) -> str:
         """What the finished plans left behind, and what reads it. A scan gets the scan's message;
@@ -552,8 +553,9 @@ class Proposer:
                         return 0
                 kept = _kept_hits(result)
                 cut = f"; {int(result.get('eligible') or 0) - kept} more were cut off (run it per host, or with min_triage=red)" if result.get("truncated") else ""
+                safe_hosts = [self._safe_token(h, "host") for h in (result.get("hosts") or [])]
                 sentences.append(SNAFFLED.format(
-                    kept=kept, s="" if kept == 1 else "s", hosts=", ".join(result.get("hosts") or []),
+                    kept=kept, s="" if kept == 1 else "s", hosts=", ".join(safe_hosts),
                     black=_count("Black"), red=_count("Red"), cut=cut))
             elif plan.kind == "dns_records":
                 if result.get("count"):
@@ -651,7 +653,8 @@ class Proposer:
 
                 worth = [f for f in (result.get("files") or []) if isinstance(f, dict) and fileread.worth_reading(f)]
                 if worth:
-                    sentences.append(SPIDERED.format(files=len(worth), host=plan.steps[0].acting.get("target", "")))
+                    safe_host = self._safe_token(plan.steps[0].acting.get("target", ""), "the target")
+                    sentences.append(SPIDERED.format(files=len(worth), host=safe_host))
                 sentences.append(STORED + ROUTES)
             elif plan.kind == "cert_auth":
                 sentences.append(
@@ -923,9 +926,11 @@ class Proposer:
             return
         self._announced = sorted(set(self._announced) | reached)
         self._save()
+        safe_domains = [self._safe_token(d, "the domain") for d in new]
+        safe_line = re.sub(r"[\x00-\x1f\x7f]+", " ", str(objective.get("line") or "")).strip()[:240]
         sentences.append(
-            "The harness counts the objective as reached for " + ", ".join(new) + " (" + objective["line"] + "). "
-            "Stop proposing plans for " + ("that domain" if len(new) == 1 else "those domains") + " and write the "
+            "The harness counts the objective as reached for " + ", ".join(safe_domains) + " (" + safe_line + "). "
+            "Stop proposing plans for " + ("that domain" if len(safe_domains) == 1 else "those domains") + " and write the "
             "report: hosts found and ranges not covered, the accounts held (names, never values), the routes taken "
             "with plan ids, what failed and why. ")
 

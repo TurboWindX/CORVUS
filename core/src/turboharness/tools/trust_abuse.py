@@ -54,7 +54,7 @@ _FQDN = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
     r"(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$"
 )
-_USERNAME = re.compile(r"^[^@\s\\/:*?\"<>|\x00-\x1f]{1,256}(@[A-Za-z0-9_.-]{1,253})?$")
+_USERNAME = re.compile(r"^[^-@\s\\/:*?\"<>|\x00-\x1f][^@\s\\/:*?\"<>|\x00-\x1f]{0,255}(@[A-Za-z0-9_.-]{1,253})?$")
 _LOOT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAM = re.compile(r"^[A-Za-z0-9._ -]{1,256}\$?$")  # the account a hash belongs to (may hold spaces)
 _RID = re.compile(r"^\d{1,10}$")

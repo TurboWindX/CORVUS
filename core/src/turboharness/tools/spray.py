@@ -54,7 +54,7 @@ _FQDN = re.compile(
     r"(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$"
 )
 _LOOT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_SAM = re.compile(r"^[A-Za-z0-9._-]{1,64}\$?$")  # a sAMAccountName; strict, no domain, no spaces
+_SAM = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}\$?$")  # a sAMAccountName; strict, no leading dash, no domain, no spaces
 _BLANK_LM = "aad3b435b51404eeaad3b435b51404ee"
 
 # NetExec marks a working login with a green [+] and host\user:secret. The secret is the one we

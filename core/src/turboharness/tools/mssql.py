@@ -84,7 +84,7 @@ _FQDN = re.compile(
     r"(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$"
 )
 _HOST = re.compile(r"^[A-Za-z0-9_.-]{1,253}$")
-_USERNAME = re.compile(r"^[^@\s\\/:*?\"<>|\x00-\x1f]{1,256}(@[A-Za-z0-9_.-]{1,253})?$")
+_USERNAME = re.compile(r"^[^-@\s\\/:*?\"<>|\x00-\x1f][^@\s\\/:*?\"<>|\x00-\x1f]{0,255}(@[A-Za-z0-9_.-]{1,253})?$")
 _LOOT_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # a linked server's name, as it is registered in the instance
 _LINK = re.compile(r"^[A-Za-z0-9_.$ ]{1,128}$")

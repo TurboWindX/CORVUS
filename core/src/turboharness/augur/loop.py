@@ -184,6 +184,7 @@ async def run_turn(
     total_usage = TurnUsage()
     total_cost: float | None = 0.0 if provider.local else None
     cost_known: bool = True if provider.local else False
+    saw_unpriced = False
     calls_used = 0
     last_text = ""
     last_step_tokens = 0
@@ -192,12 +193,14 @@ async def run_turn(
     call_reason = f"tool-call cap ({lim.calls})"
 
     def _account(reply: WireResponse) -> None:
-        nonlocal total_cost, cost_known
+        nonlocal total_cost, cost_known, saw_unpriced
         total_usage.add(reply.usage)
         if reply.cost_known and reply.cost_usd is not None:
-            total_cost = round((total_cost or 0.0) + reply.cost_usd, 6)
-            cost_known = True
+            if not saw_unpriced:
+                total_cost = round((total_cost or 0.0) + reply.cost_usd, 6)
+                cost_known = True
         elif not provider.local:
+            saw_unpriced = True
             cost_known = False
             total_cost = None
 
@@ -409,7 +412,24 @@ async def run_turn(
                 continue
 
             # Dispatch to core over MCP (core enforces scope, slice, crowfence, and logs assistant_tool).
-            result_text, is_error = await mcp.call_tool(tc.name, args)
+            remaining_s = lim.seconds - (clock() - started)
+            if remaining_s <= 0:
+                if user_result_blocks:
+                    yield {"type": "user", "message": {"content": user_result_blocks}}
+                async for event in _close(time_reason):
+                    yield event
+                return
+            try:
+                result_text, is_error = await asyncio.wait_for(
+                    mcp.call_tool(tc.name, args),
+                    timeout=max(1.0, remaining_s),
+                )
+            except TimeoutError:
+                if user_result_blocks:
+                    yield {"type": "user", "message": {"content": user_result_blocks}}
+                async for event in _close(time_reason):
+                    yield event
+                return
             user_result_blocks.append(
                 {
                     "type": "tool_result",
