@@ -5,7 +5,7 @@
 <h1 align="center">CORVUS</h1>
 
 <p align="center">
-  <strong>Governed autonomous offensive security for internal networks.</strong><br/>
+  <strong>Governed autonomous offensive security.</strong><br/>
   Flies where you send it. Comes home with shiny things.
 </p>
 
@@ -27,11 +27,13 @@
   <a href="#development">Development</a>
 </p>
 
-> **Authorized use only.** CORVUS is built strictly for authorized internal security assessments, red-team operations, and private lab ranges. You are solely responsible for obtaining written authorization before targeting any system.
+> **Authorized use only.** CORVUS is built strictly for authorized security assessments, red-team operations, and private lab ranges. You are solely responsible for obtaining written authorization before targeting any system.
 
-CORVUS is an operator console and control plane for running an AI assistant on authorized internal network and Active Directory assessments. The assistant plans; it does not execute. Everything it proposes is a typed request that CORVUS checks against the engagement's scope, the operator's approval (or a signed, bounded mandate), and a fail-closed network lock. Those checks live in code, outside the model.
+CORVUS is an offensive security platform that runs AI assistants under governance. A planner, and optionally a set of short-lived parallel workers, propose the work; none of them executes anything. Every proposal is a typed request that CORVUS checks against the engagement's scope, the operator's approval (or a signed, bounded mandate), and a fail-closed network lock. Those checks live in code, outside the model.
 
-The design premise is simple: **the language model is an untrusted component.** It has no shell, cannot approve its own plans, cannot widen its own scope, and cannot record a finding that the raw tool output does not support.
+Today it covers authorized internal engagements: Active Directory and the infrastructure around it (AD CS, SCCM, SQL Server, file shares), name poisoning and NTLM relay, internal web services, and segmented networks reached through pivots. It also builds the Ludus lab ranges you rehearse on, and runs your own tools as plugins under the same rules. Web application and cloud testing are in development.
+
+The design premise is simple: **the language model is an untrusted component.** It has no shell, cannot approve its own plans, cannot widen its own scope, and cannot record a finding that the raw tool output does not support. A worker gets no more than the planner: the same rules, plus its own slice of addresses and a hard budget.
 
 ## Why CORVUS
 
