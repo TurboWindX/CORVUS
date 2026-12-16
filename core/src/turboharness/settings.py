@@ -85,13 +85,16 @@ class Settings(BaseModel):
             "TH_MCP_TOKEN": "mcp_token",
             "TH_MAX_PLAN_ADDRESSES": "max_plan_addresses",
             "TH_JOB_TIMEOUT_S": "job_timeout_s",
+            "TH_MAX_PARALLEL_JOBS": "max_parallel_jobs",
             "TH_JOB_RETENTION_S": "job_retention_s",
         }
         for key, field in mapping.items():
             if env.get(key):
                 values[field] = env[key]
         if env.get("TH_ALLOWED_HOSTS"):
-            values["allowed_hosts"] = [h.strip() for h in env["TH_ALLOWED_HOSTS"].split(",")]
-        if env.get("TH_LOCK_SCOPE", "") not in ("", "0", "false", "no"):
+            hosts = [h.strip() for h in env["TH_ALLOWED_HOSTS"].split(",") if h.strip()]
+            if hosts:
+                values["allowed_hosts"] = hosts
+        if env.get("TH_LOCK_SCOPE", "").strip().lower() not in ("", "0", "false", "no"):
             values["lock_scope"] = True
         return cls(**values)

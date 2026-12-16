@@ -151,7 +151,7 @@ def test_assistant_gate_ruleset_enforces_default_drop_private_block_and_core_pin
     https_idx = rules.index("tcp dport { 53, 443 } accept")
     assert priv_idx < https_idx
     assert "::ffff:0:0/96" in rules
-    assert rules.strip().endswith("counter drop\n    }\n}")
+    assert "counter drop\n    }\n    chain forward {\n        type filter hook forward priority 0; policy drop;\n    }\n}" in rules
 
     # Forbidden loopback/link-local host_llm_ips are refused
     with pytest.raises(ValueError, match="forbidden host LLM IP"):

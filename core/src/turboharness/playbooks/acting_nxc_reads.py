@@ -16,12 +16,13 @@ Same mask-assert on the login as every other config (enforced by _run_acting).
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import uuid
 from datetime import datetime, timezone
 
 from ..models import Plan, PlanStatus, StepState, Transport
-from ..policy.scope import Verdict
+from ..policy.scope import ActionClass, Verdict
 from ..tools import nmap, nxc_reads
 from . import acting
 from .acting import Acting, IngestResult
@@ -148,11 +149,31 @@ def create_nxc_reads(
         part = scope.partition(spec.host, action_class)
     except ValueError as exc:
         raise PlaybookError(str(exc)) from exc
+    parts = [part]
     allowed = part.networks(Verdict.allow) + part.networks(Verdict.ask)
 
     status, note = PlanStatus.pending_approval, ""
     if not allowed:
         status, note = PlanStatus.blocked, f"The scope policy does not allow {spec.module.value} against {spec.host}."
+    if status is PlanStatus.pending_approval and spec.kdc_host:
+        is_kdc_ip = False
+        try:
+            ipaddress.ip_address(spec.kdc_host)
+            is_kdc_ip = True
+        except ValueError:
+            pass
+        if is_kdc_ip:
+            try:
+                kdc_part = scope.partition(spec.kdc_host, ActionClass.auth_traverse)
+            except ValueError as exc:
+                raise PlaybookError(str(exc)) from exc
+            parts.append(kdc_part)
+            if not (kdc_part.networks(Verdict.allow) + kdc_part.networks(Verdict.ask)):
+                allowed = []
+                status, note = (
+                    PlanStatus.blocked,
+                    f"The scope policy does not allow Kerberos auth to {spec.kdc_host}.",
+                )
 
     step = StepState(
         id="nxc_reads", title=f"NetExec read ({spec.module.value})", tool="netexec",
@@ -170,7 +191,7 @@ def create_nxc_reads(
         profile=nmap.Profile.careful,
         requested_targets=[part.target],
         targets=[str(n) for n in allowed],
-        scope=[part],
+        scope=parts,
         status=status,
         steps=[step],
         note=note,
@@ -187,7 +208,7 @@ def create_nxc_reads(
             "host": spec.host, "module": spec.module.value, "domain": spec.domain,
             "username": spec.username, "credential_id": credential_id,
             "action_class": action_class.value, "status": status.value,
-            "scope": [part.model_dump(mode="json")],
+            "scope": [p.model_dump(mode="json") for p in parts],
         },
         operator=requested_by,
     )

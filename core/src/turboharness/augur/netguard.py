@@ -32,11 +32,18 @@ Resolver = Callable[[str, int], list[tuple]]
 _ALWAYS_DENIED: tuple[IPNetwork, ...] = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("169.254.0.0/16"),  # link-local / cloud metadata
+    ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 benchmark / SSH pivot TUN
     ipaddress.ip_network("224.0.0.0/4"),     # multicast
     ipaddress.ip_network("240.0.0.0/4"),     # reserved
     ipaddress.ip_network("::/128"),          # unspecified
+    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use prefix
+    ipaddress.ip_network("2001::/32"),       # Teredo
+    ipaddress.ip_network("2002::/16"),       # 6to4
     ipaddress.ip_network("fe80::/10"),       # IPv6 link-local
+    ipaddress.ip_network("fec0::/10"),       # IPv6 deprecated site-local
     ipaddress.ip_network("ff00::/8"),        # IPv6 multicast
+    ipaddress.ip_network("::ffff:0:0:0/96"), # IPv4-translated
     ipaddress.ip_network("fd00:ec2::254/128"),  # AWS IPv6 IMDS
 )
 
@@ -69,8 +76,8 @@ def _parse_denied_cidrs(cidrs: tuple[str, ...]) -> list[IPNetwork]:
             continue
         try:
             nets.append(ipaddress.ip_network(text, strict=False))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise NetGuardError(f"invalid denied_cidrs entry {text!r}: {exc}") from exc
     return nets
 
 
@@ -101,12 +108,15 @@ def check_and_pin_url(
     raw = (url or "").strip()
     try:
         parsed = urlsplit(raw)
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        explicit_port = parsed.port
     except ValueError as exc:
         raise NetGuardError(f"invalid provider URL: {exc}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise NetGuardError(f"provider URL must use http or https, not {scheme!r}")
+    port = explicit_port if explicit_port is not None else (443 if scheme == "https" else 80)
+    if not 1 <= port <= 65535:
+        raise NetGuardError(f"provider URL port out of range: {port}")
     if parsed.username or parsed.password:
         raise NetGuardError("provider URL must not embed credentials in userinfo")
     hostname = parsed.hostname

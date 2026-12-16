@@ -92,16 +92,23 @@ _PRIVATE_V4 = (
     "169.254.0.0/16",
     "172.16.0.0/12",
     "192.168.0.0/16",
+    "198.18.0.0/15",
     "224.0.0.0/4",
     "240.0.0.0/4",
 )
 _PRIVATE_V6 = (
     "::/128",
     "::1/128",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "2001::/32",
+    "2002::/16",
     "fc00::/7",
     "fe80::/10",
+    "fec0::/10",
     "ff00::/8",
     "::ffff:0:0/96",
+    "::ffff:0:0:0/96",
 )
 
 
@@ -237,6 +244,9 @@ def assistant_ruleset(
         f"    chain output {{\n"
         f"        type filter hook output priority 0; policy drop;\n"
         f"        {body}\n"
+        f"    }}\n"
+        f"    chain forward {{\n"
+        f"        type filter hook forward priority 0; policy drop;\n"
         f"    }}\n"
         f"}}\n"
     )

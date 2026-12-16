@@ -1339,16 +1339,27 @@ class PlaybookEngine:
                 named = revealed[0]["id"] if len(revealed) == 1 else None
                 raise PlaybookError(self._refusal(kind, named, exc)) from None
         else:
-            stand_in = self._stand_in(kind, credential_id)
             if getattr(spec, "certificate_id", None):
-                # the one place a stand-in is chosen by what the tool takes, not by the item's kind:
                 # a certificate login names a certificate, and anything else is refused by name
+                if self.depot is None or self.depot.items.get(spec.certificate_id) is None:
+                    raise PlaybookError(f"unknown depot item: {spec.certificate_id}")
                 named = self.depot.items[spec.certificate_id]
                 if named.kind.value != "certificate":
                     raise PlaybookError(
                         f"{kind} cannot use depot item {spec.certificate_id} (a {named.kind.value}): "
                         "a certificate login names a certificate")
                 stand_in = dict(self._STAND_IN["certificate_b64"])
+            elif getattr(spec, "ticket_id", None):
+                if self.depot is None or self.depot.items.get(spec.ticket_id) is None:
+                    raise PlaybookError(f"unknown depot item: {spec.ticket_id}")
+                named = self.depot.items[spec.ticket_id]
+                if named.kind.value != "ticket":
+                    raise PlaybookError(
+                        f"{kind} cannot use depot item {spec.ticket_id} (a {named.kind.value}): "
+                        "a ticket login names a ticket")
+                stand_in = dict(self._STAND_IN["ccache_b64"])
+            else:
+                stand_in = self._stand_in(kind, credential_id)
             try:
                 request = desc.build_request(spec, **stand_in)
             except ValueError as exc:
@@ -1395,8 +1406,6 @@ class PlaybookEngine:
         if self.depot is None or self.depot.items.get(credential_id) is None:
             raise PlaybookError(f"unknown depot item: {credential_id}")
         item = self.depot.items[credential_id]
-        if item.kind.value == "certificate":
-            return dict(self._STAND_IN["certificate_b64"])
         try:
             keyword = self._secret_keyword(item.kind.value, item.hash_type)
         except PlaybookError as exc:

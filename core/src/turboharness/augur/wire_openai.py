@@ -305,12 +305,17 @@ class OpenAIWire:
         with _NO_STREAM_OPTIONS_LOCK:
             use_stream_options = endpoint_key not in _NO_STREAM_OPTIONS
 
+        reserved = {"host", "content-type", "accept"}
+        if provider.api_key:
+            reserved.add("authorization")
         headers: dict[str, str] = {
-            **provider.extra_headers,
+            k: v for k, v in provider.extra_headers.items() if k.lower() not in reserved
+        }
+        headers.update({
             "Host": pinned.host_header,
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-        }
+        })
         if provider.api_key:
             headers["Authorization"] = f"Bearer {provider.api_key}"
 

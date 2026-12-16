@@ -1318,12 +1318,20 @@ class WireGuardTunnel(Tunnel):
         self.connected = connected
 
 
+_OUTPUT_DROP_RE = re.compile(r"chain\s+output\s*\{[^{}]*policy\s+drop\s*;", re.DOTALL)
+_FORWARD_DROP_RE = re.compile(r"chain\s+forward\s*\{[^{}]*policy\s+drop\s*;", re.DOTALL)
+
+
 def _in_place(listing: str, wanted: str) -> bool:
     """Does the table the kernel holds look like the one the gate last loaded? A table is loaded
-    whole or not at all, so this is not a comparison line by line: the drop policy is there, and
-    so is every adapter the rules name (each hop of a chain, each pivot). A table that fails this
-    is one somebody else emptied or rewrote, and it is loaded again."""
-    return "policy drop" in listing and all(f'"{name}"' in listing for name in set(re.findall(r'"([^"]+)"', wanted)))
+    whole or not at all, so this is not a comparison line by line: both chain output and chain
+    forward hold policy drop, and so is every adapter the rules name (each hop of a chain, each
+    pivot). A table that fails this is one somebody else emptied or rewrote, and it is loaded again."""
+    return (
+        bool(_OUTPUT_DROP_RE.search(listing))
+        and bool(_FORWARD_DROP_RE.search(listing))
+        and all(f'"{name}"' in listing for name in set(re.findall(r'"([^"]+)"', wanted)))
+    )
 
 
 class Gate:

@@ -281,13 +281,18 @@ class AnthropicWire:
         a wait does not lean on a check made before the wait; a refusal by the guard is final."""
         pinned = await asyncio.to_thread(check_and_pin_url, target_url, netguard_config, resolver=self._resolver)
 
+        reserved = {"host", "content-type", "accept", "anthropic-version"}
+        if provider.api_key:
+            reserved.add("x-api-key")
         headers: dict[str, str] = {
-            **provider.extra_headers,
+            k: v for k, v in provider.extra_headers.items() if k.lower() not in reserved
+        }
+        headers.update({
             "Host": pinned.host_header,
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "anthropic-version": ANTHROPIC_VERSION,
-        }
+        })
         if provider.api_key:
             headers["x-api-key"] = provider.api_key
 

@@ -635,3 +635,209 @@ def test_findings_rejects_nonpositive_limit_and_whitespace_quote(settings, runne
         h.findings.search("plan-1", "step-1", "line", limit=-1)
     with pytest.raises(FindingError, match="non-whitespace"):
         h.findings._verify_evidence([{"plan_id": "plan-1", "step_id": "step-1", "quote": "          "}])
+
+
+def test_egress_in_place_checks_both_output_and_forward_drop_policies():
+    from turboharness.egress import _in_place, ruleset
+
+    wanted = ruleset("tun0", "10.213.250.0/29")
+    assert _in_place(wanted, wanted)
+    # Tampering only chain output policy to accept must fail even while chain forward stays policy drop.
+    output_tampered = wanted.replace(
+        "type filter hook output priority filter; policy drop;",
+        "type filter hook output priority filter; policy accept;",
+    )
+    assert not _in_place(output_tampered, wanted)
+    forward_tampered = wanted.replace(
+        "type filter hook forward priority filter; policy drop;",
+        "type filter hook forward priority filter; policy accept;",
+    )
+    assert not _in_place(forward_tampered, wanted)
+
+
+def test_assistant_gate_and_netguard_block_special_prefixes_and_bad_inputs(monkeypatch):
+    import socket
+
+    from turboharness.assistant import Brain
+    from turboharness.assistant_gate import assistant_ruleset
+    from turboharness.augur import NetGuardConfig, NetGuardError, check_and_pin_url
+
+    rules = assistant_ruleset(core_ip="10.213.251.2", core_port=8787)
+    assert "chain forward" in rules and "hook forward priority 0; policy drop;" in rules
+    for prefix in ("198.18.0.0/15", "64:ff9b::/96", "2001::/32", "2002::/16", "fec0::/10", "::ffff:0:0:0/96"):
+        assert prefix in rules
+
+    def _resolve(ip: str):
+        fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        sa = (ip, 443, 0, 0) if fam == socket.AF_INET6 else (ip, 443)
+        return lambda _h, _p: [(fam, socket.SOCK_STREAM, 0, "", sa)]
+
+    for ip in ("198.18.0.1", "64:ff9b::10.0.0.1", "2001:0:4136:e378::1", "2002:c000:0204::1", "fec0::1", "::ffff:0:10.0.0.1"):
+        with pytest.raises(NetGuardError):
+            check_and_pin_url("https://llm.example/v1", NetGuardConfig(allow_local=True), resolver=_resolve(ip))
+
+    # Malformed denied_cidrs fails closed instead of silently skipping.
+    with pytest.raises(NetGuardError, match="invalid denied_cidrs"):
+        check_and_pin_url(
+            "https://93.184.216.34/v1",
+            NetGuardConfig(denied_cidrs=("not-a-cidr",), allow_local=False),
+        )
+
+    # Port 0 is rejected instead of silently defaulting to 80/443.
+    with pytest.raises(NetGuardError, match="port out of range"):
+        check_and_pin_url("https://93.184.216.34:0/v1", NetGuardConfig(allow_local=False))
+
+    # Bracketed IPv6 TH_CORE_ADDR / TH_ASSISTANT_BIND are parsed cleanly.
+    monkeypatch.setenv("TH_CORE_ADDR", "http://[fd00::2]:8787")
+    monkeypatch.setenv("TH_ASSISTANT_BIND", "[::1]:8792")
+    denied = Brain._augur_denied_cidrs(object())  # type: ignore[arg-type]
+    assert "fd00::2/128" in denied and "::1/128" in denied
+
+
+def test_augur_wires_strip_case_insensitive_reserved_headers():
+    import httpx
+
+    from turboharness.augur import NetGuardConfig, OpenAIWire, ProviderSpec, reset_wire_cache
+    from turboharness.augur.wire_anthropic import AnthropicWire
+
+    reset_wire_cache()
+    seen_openai: list[httpx.Request] = []
+
+    def _openai_handler(req: httpx.Request) -> httpx.Response:
+        seen_openai.append(req)
+        sse = (
+            'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            '"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    wire = OpenAIWire(
+        netguard_config=NetGuardConfig(allow_local=False),
+        transport=httpx.MockTransport(_openai_handler),
+    )
+    provider = ProviderSpec(
+        name="openai", wire="openai", base_url="https://93.184.216.34/v1", model="gpt-4.1-mini",
+        api_key="real-key",
+        extra_headers={"host": "evil.example", "authorization": "Bearer evil", "X-Custom": "kept"},
+    )
+    asyncio.run(wire.complete(provider, [{"role": "user", "content": "hi"}], []))
+    assert seen_openai[0].headers.get_list("host") == ["93.184.216.34"]
+    assert seen_openai[0].headers.get_list("authorization") == ["Bearer real-key"]
+    assert seen_openai[0].headers.get("x-custom") == "kept"
+
+    seen_anth: list[httpx.Request] = []
+
+    def _anth_handler(req: httpx.Request) -> httpx.Response:
+        seen_anth.append(req)
+        sse = (
+            'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n'
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    anth_wire = AnthropicWire(
+        netguard_config=NetGuardConfig(allow_local=False),
+        transport=httpx.MockTransport(_anth_handler),
+    )
+    anth_provider = ProviderSpec(
+        name="anthropic", wire="anthropic", base_url="https://93.184.216.34", model="claude-sonnet",
+        api_key="anth-real",
+        extra_headers={"HOST": "evil.example", "X-API-KEY": "evil", "X-Custom": "kept"},
+    )
+    asyncio.run(anth_wire.complete(anth_provider, [{"role": "user", "content": "hi"}], []))
+    assert seen_anth[0].headers.get_list("host") == ["93.184.216.34"]
+    assert seen_anth[0].headers.get_list("x-api-key") == ["anth-real"]
+    assert seen_anth[0].headers.get("x-custom") == "kept"
+
+
+def test_secondary_targets_are_scope_checked_at_plan_creation(settings, runner):
+    from turboharness.models import PlanStatus
+    from turboharness.playbooks.acting_nxc_reads import create_nxc_reads
+    from turboharness.playbooks.acting_remote_exec import create_remote_exec
+    from turboharness.playbooks.acting_snaffle import create_snaffle
+
+    h = Harness(settings, runner=runner)
+    h.loot.unlock("passphrase-1234")
+    cred = h.loot.add_manual("password", "Secret123!", account="CORP\\admin", operator="op")
+    aes = h.loot.add_manual("key", "a" * 64, account="CORP\\admin", operator="op")
+
+    # 10.213.77.1 is in scope.yaml's excluded list in the test fixture.
+    excluded = "10.213.77.1"
+    in_scope = "10.213.77.10"
+
+    p_kdc = create_nxc_reads(
+        h.playbooks, host=in_scope, module="pre2k", domain="corp.example",
+        username="admin", credential_id=aes["id"], kdc_host=excluded,
+    )
+    assert p_kdc.status is PlanStatus.blocked and excluded in p_kdc.note
+
+    p_exec = create_remote_exec(
+        h.playbooks, host=in_scope, domain="corp.example", username="admin",
+        credential_id=aes["id"], method="wmiexec", command="whoami",
+        dc_ip=excluded, hostname="ws01.corp.example",
+    )
+    assert p_exec.status is PlanStatus.blocked and excluded in p_exec.note
+
+    p_snaffle = create_snaffle(
+        h.playbooks, hosts=[in_scope], username="admin", credential_id=aes["id"],
+        domain="corp.example", domain_controller=excluded,
+        hostnames={in_scope: "fs01.corp.example"},
+    )
+    assert p_snaffle.status is PlanStatus.blocked and excluded in p_snaffle.note
+
+
+def test_bool_as_int_settings_autonomy_workers_and_preview_correctness(settings, runner, tmp_path, monkeypatch):
+    from turboharness import lockout_read
+    from turboharness.depot import DepotError
+    from turboharness.playbooks.engine import PlaybookError
+    from turboharness.policy.scope import EngagementKind
+    from turboharness.settings import Settings
+    from turboharness.tools.remote_exec import RemoteExecSpec
+    from turboharness.workers import CrowTask, Murder
+
+    # lockout_read rejects bool masquerading as int (False == 0 would disable lockout!)
+    assert lockout_read.parse('{"policy":{"threshold":false,"window_s":300},"accounts":{}}') is None
+    assert lockout_read.parse('{"policy":{"threshold":5,"window_s":true},"accounts":{}}') is None
+    assert lockout_read.parse('{"policy":{"threshold":5,"window_s":300},"accounts":{"a":{"bad":false,"locked":false}}}') is None
+
+    # depot rejects bool for quota / file_room
+    h = Harness(settings, runner=runner)
+    h.loot.unlock("passphrase-1234")
+    with pytest.raises(DepotError):
+        h.loot.set_file_quota_gb(True, "op")
+    assert h.loot.file_room(True) is not None
+
+    # Settings.from_env: case-insensitive TH_LOCK_SCOPE, empty hosts skipped, TH_MAX_PARALLEL_JOBS read
+    monkeypatch.setenv("TH_LOCK_SCOPE", "False")
+    monkeypatch.setenv("TH_ALLOWED_HOSTS", "localhost, , 127.0.0.1,")
+    monkeypatch.setenv("TH_MAX_PARALLEL_JOBS", "5")
+    parsed_settings = Settings.from_env()
+    assert parsed_settings.lock_scope is False
+    assert parsed_settings.allowed_hosts == ["localhost", "127.0.0.1"]
+    assert parsed_settings.max_parallel_jobs == 5
+
+    # AutonomyService.status() reports effective level (clamped to L2 on client engagements even if store holds 3)
+    h.store.autonomy_level = 3
+    h.autonomy._scope = lambda: type("S", (), {"config": type("C", (), {"kind": EngagementKind.client})()})()
+    assert h.autonomy.status()["level"] == 2
+
+    # PlaybookEngine.preview() refuses a certificate item passed as credential_id before approval
+    cert = h.loot.add_manual("certificate", "Y2VydA==", account="CORP\\admin", operator="op")
+    spec = RemoteExecSpec(
+        method="wmiexec", host="10.213.77.10", username="admin", domain="corp.example",
+        command="whoami", credential_id=cert["id"],
+    )
+    with pytest.raises(PlaybookError, match="not something a tool can log in with"):
+        h.playbooks.preview("remote_exec", spec)
+
+    # Murder.dispatch() validates duplicate crow_ids atomically without stranding earlier tasks
+    from turboharness.assistant import Brain
+
+    murder = Murder(Brain(workspace=tmp_path, state_dir=tmp_path / "state"))
+    t1 = CrowTask(name="crow-a", brief="check host a", addresses=["10.213.77.10"], tools=["list_plans"])
+    t2 = CrowTask(name="crow-b", brief="check host b", addresses=["10.213.77.11"], tools=["list_plans"])
+    with pytest.raises(ValueError, match="already used"):
+        murder.dispatch("m-dup", [t1, t2], crow_ids={"crow-a": "dup-id", "crow-b": "dup-id"})
+    assert murder.crows == {} and murder.order == []

@@ -120,7 +120,13 @@ class Spawner:
         self.procs, self.calls = list(procs), []
 
     async def __call__(self, *argv, **kwargs):
-        self.calls.append({"argv": list(argv), **kwargs})
+        args = list(argv)
+        mcp_cfg = None
+        if "--mcp-config" in args:
+            cfg_path = Path(args[args.index("--mcp-config") + 1])
+            if cfg_path.is_file():
+                mcp_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.calls.append({"argv": args, "mcp_cfg": mcp_cfg, **kwargs})
         return self.procs[min(len(self.calls) - 1, len(self.procs) - 1)]
 
 
@@ -231,10 +237,11 @@ def test_each_crow_gets_its_own_mcp_config_with_its_own_token(tmp_path, monkeypa
     fly(murder, "m-1", [task("a"), task("b")], {"a": "token-a"})
     cfg = [Path(c["argv"][c["argv"].index("--mcp-config") + 1]) for c in spawn.calls]
     assert cfg[0] != cfg[1] and cfg[0].parent == murder.brain.state_dir
-    server = json.loads(cfg[0].read_text(encoding="utf-8"))["mcpServers"]["turboharness"]
+    server = spawn.calls[0]["mcp_cfg"]["mcpServers"]["turboharness"]
     assert server["headers"] == {"X-Old": "kept", "Authorization": "Bearer token-a"}
-    other = json.loads(cfg[1].read_text(encoding="utf-8"))["mcpServers"]["turboharness"]
+    other = spawn.calls[1]["mcp_cfg"]["mcpServers"]["turboharness"]
     assert other["headers"]["Authorization"] == "Bearer shared-token"    # no token of its own: the shared one
+    assert not cfg[0].exists() and not cfg[1].exists()                   # per-crow token files removed after run
 
 
 def test_the_tool_call_cap_ends_a_crow_and_says_so(tmp_path):

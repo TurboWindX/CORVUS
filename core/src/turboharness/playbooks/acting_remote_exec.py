@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime, timezone
 
 from ..models import Plan, PlanStatus, StepState, Transport
-from ..policy.scope import Verdict
+from ..policy.scope import ActionClass, Verdict
 from ..tools import nmap, remote_exec
 from . import acting
 from .acting import Acting, IngestResult
@@ -133,11 +133,24 @@ def create_remote_exec(
         part = scope.partition(target, action_class)
     except ValueError as exc:
         raise PlaybookError(str(exc)) from exc
+    parts = [part]
     allowed = part.networks(Verdict.allow) + part.networks(Verdict.ask)
 
     status, note = PlanStatus.pending_approval, ""
     if not allowed:
         status, note = PlanStatus.blocked, f"The scope policy does not allow remote exec against {target}."
+    if status is PlanStatus.pending_approval and spec.dc_ip:
+        try:
+            dc_part = scope.partition(spec.dc_ip, ActionClass.auth_traverse)
+        except ValueError as exc:
+            raise PlaybookError(str(exc)) from exc
+        parts.append(dc_part)
+        if not (dc_part.networks(Verdict.allow) + dc_part.networks(Verdict.ask)):
+            allowed = []
+            status, note = (
+                PlanStatus.blocked,
+                f"The scope policy does not allow Kerberos auth to {spec.dc_ip}.",
+            )
 
     step = StepState(
         id="remote_exec", title=f"Remote exec ({spec.method.value})", tool="impacket",
@@ -155,7 +168,7 @@ def create_remote_exec(
         profile=nmap.Profile.careful,
         requested_targets=[part.target],
         targets=[str(n) for n in allowed],
-        scope=[part],
+        scope=parts,
         status=status,
         steps=[step],
         note=note,
@@ -173,7 +186,7 @@ def create_remote_exec(
             "ticket_id": ticket_id, "dc_ip": spec.dc_ip, "hostname": spec.hostname,
             "method": spec.method.value, "host": spec.host,
             "action_class": action_class.value, "status": status.value,
-            "scope": [part.model_dump(mode="json")],
+            "scope": [p.model_dump(mode="json") for p in parts],
         },
         operator=requested_by,
     )

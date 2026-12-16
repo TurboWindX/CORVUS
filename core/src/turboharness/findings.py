@@ -201,7 +201,9 @@ class FindingService:
 
     # -- findings ------------------------------------------------------------
 
-    def _verify_evidence(self, evidence: list[dict]) -> list[EvidenceRef]:
+    def _verify_evidence(
+        self, evidence: list[dict], *, after: datetime | None = None
+    ) -> list[EvidenceRef]:
         """Turn {plan_id, step_id, quote} items into refs, checking each quote
         exists verbatim in that step's raw output. Shared by findings and retests."""
         refs: list[EvidenceRef] = []
@@ -211,6 +213,15 @@ class FindingService:
             if len(quote.strip()) < MIN_QUOTE or len(quote) > MAX_QUOTE:
                 raise FindingError(f"each quote must be {MIN_QUOTE} to {MAX_QUOTE} non-whitespace characters")
             entry = self._raw(plan_id, step_id)
+            if after is not None:
+                plan = self.store.plans.get(plan_id)
+                step = next((s for s in plan.steps if s.id == step_id), None) if plan else None
+                completed = (step.finished if step else None) or (plan.finished if plan else None)
+                if completed is not None and completed <= after:
+                    raise FindingError(
+                        f"retest evidence {plan_id}/{step_id} finished before the finding was created; "
+                        "cite output from a new run completed after the finding was filed"
+                    )
             if quote not in entry.text:
                 raise FindingError(
                     f"quote not found verbatim in the output of {plan_id}/{step_id}: {quote[:80]!r}. "
@@ -368,13 +379,13 @@ class FindingService:
         if level is RetestVerdict.inconclusive:
             if len(evidence) > 10:
                 raise FindingError("at most 10 pieces of evidence")
-            refs = self._verify_evidence(evidence)  # optional here, but still checked if given
+            refs = self._verify_evidence(evidence, after=finding.created)  # optional here, but still checked if given
         else:
             if not evidence:
                 raise FindingError(f"a {level.value} verdict must cite evidence from this run")
             if len(evidence) > 10:
                 raise FindingError("at most 10 pieces of evidence")
-            refs = self._verify_evidence(evidence)
+            refs = self._verify_evidence(evidence, after=finding.created)
 
         record = Retest(
             id=f"retest-{uuid.uuid4().hex[:8]}",

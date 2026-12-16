@@ -556,7 +556,8 @@ class Murder:
         spec = PROVIDERS.get(self.provider, PROVIDERS["anthropic"])
         cost_known = True if (spec.runtime == "claude_cli" or spec.local) else False
         denied = tuple(c.strip() for c in (denied_cidrs or []) if isinstance(c, str) and c.strip())
-        started: list[CrowRun] = []
+        pending: list[CrowRun] = []
+        seen_ids: set[str] = set()
         for task in tasks:
             run = CrowRun(
                 task,
@@ -567,13 +568,15 @@ class Murder:
                 cost_known=cost_known,
                 denied_cidrs=denied,
             )
-            if run.id in self.crows:
+            if run.id in self.crows or run.id in seen_ids:
                 raise ValueError(f"crow id {run.id!r} is already used")
+            seen_ids.add(run.id)
+            pending.append(run)
+        for run in pending:
             self.crows[run.id] = run
             self.order.append(run.id)
-            started.append(run)
         self._pump()
-        return started
+        return pending
 
     def _pump(self) -> None:
         """Start queued crows while there is room under the cap.
@@ -1012,6 +1015,9 @@ class Murder:
             run.status, run.reason = FAILED, f"{type(exc).__name__}: {str(exc)[:200]}"
             with contextlib.suppress(Exception):
                 await source.aclose()
+        finally:
+            with contextlib.suppress(OSError):
+                (self.brain.state_dir / f"mcp.{run.id}.runtime.json").unlink(missing_ok=True)
         run.finished = _now()
         self._emit(run, "finished", report=run.report, plans=list(run.plans), calls=run.calls,
                    reason=run.reason, cost_known=run.cost_known, usage_estimated=run.usage_estimated)

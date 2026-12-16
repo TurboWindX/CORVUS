@@ -223,9 +223,23 @@ def test_retest_is_evidence_bound_and_argues_every_axis(settings, runner):
         h.findings.retest(finding.id, "reproduced", _axes(), "still there", [good], "brain")
     h.findings.decide(finding.id, True, "op")
 
-    # A reproduced verdict with a verified quote and all five axes is recorded,
+    # Re-citing pre-finding evidence is refused: a retest must cite a run completed after filing.
+    with pytest.raises(FindingError, match="before the finding was created"):
+        h.findings.retest(finding.id, "reproduced", _axes(), "still there", [good], "brain")
+
+    # Run a fresh verification scan after the finding was filed.
+    async def _rescan():
+        p2 = h.playbooks.create_plan("network_scan", ["10.213.77.0/24"], Profile.fast)
+        h.playbooks.approve(p2.id, "op")
+        await settle(h, p2.id)
+        return p2
+
+    retest_plan = asyncio.run(_rescan())
+    fresh = {"plan_id": retest_plan.id, "step_id": "services", "quote": 'product="nginx" version="1.27.3"'}
+
+    # A reproduced verdict with a verified fresh quote and all five axes is recorded,
     # and leaves the finding open.
-    rec = h.findings.retest(finding.id, "reproduced", _axes(), "banner seen again", [good], "brain")
+    rec = h.findings.retest(finding.id, "reproduced", _axes(), "banner seen again", [fresh], "brain")
     stored = h.store.findings[finding.id]
     assert stored.retests[-1].id == rec.id and stored.handling.value == "open"
     assert set(rec.axes.model_dump()) == {"reachability", "preconditions", "reproducibility", "scope", "impact"}
@@ -233,7 +247,7 @@ def test_retest_is_evidence_bound_and_argues_every_axis(settings, runner):
     # Fixed needs evidence too; with it the handling moves to fixed.
     with pytest.raises(FindingError):
         h.findings.retest(finding.id, "fixed", _axes(), "no banner now", [], "brain")  # prose alone
-    h.findings.retest(finding.id, "fixed", _axes(), "control ok, banner gone", [good], "brain")
+    h.findings.retest(finding.id, "fixed", _axes(), "control ok, banner gone", [fresh], "brain")
     assert h.store.findings[finding.id].handling.value == "fixed"
 
     # Inconclusive may cite no evidence, but must still argue every axis.
@@ -246,9 +260,9 @@ def test_retest_is_evidence_bound_and_argues_every_axis(settings, runner):
     # Invented evidence is refused just as for a finding.
     with pytest.raises(FindingError):
         h.findings.retest(finding.id, "reproduced", _axes(),
-                          "made up", [{**good, "quote": 'product="Apache"'}], "brain")
+                          "made up", [{**fresh, "quote": 'product="Apache"'}], "brain")
     with pytest.raises(FindingError):
-        h.findings.retest(finding.id, "banished", _axes(), "bad verdict", [good], "brain")
+        h.findings.retest(finding.id, "banished", _axes(), "bad verdict", [fresh], "brain")
 
     verdicts = [r["payload"]["verdict"] for r in h.evidence.read() if r["kind"] == "finding_retested"]
     assert verdicts == ["reproduced", "fixed", "inconclusive"]  # only the valid ones were recorded

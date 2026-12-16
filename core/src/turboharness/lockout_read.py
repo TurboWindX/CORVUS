@@ -69,14 +69,14 @@ def parse(stdout: str) -> Answer | None:
         data = json.loads(stdout.strip().splitlines()[-1])
         policy = data.get("policy") or {}
         threshold, window = policy.get("threshold"), policy.get("window_s")
-        if threshold is not None and not (isinstance(threshold, int) and 0 <= threshold <= 999):
+        if threshold is not None and not (type(threshold) is int and 0 <= threshold <= 999):
             return None
-        if window is not None and not (isinstance(window, int) and 0 <= window <= 99999 * 60):
+        if window is not None and not (type(window) is int and 0 <= window <= 99999 * 60):
             return None
         accounts: dict[str, tuple[int, bool]] = {}
         for name, row in (data.get("accounts") or {}).items():
             bad, locked = row.get("bad"), row.get("locked")
-            if not (isinstance(bad, int) and 0 <= bad <= 100000 and isinstance(locked, bool)):
+            if not (type(bad) is int and 0 <= bad <= 100000 and isinstance(locked, bool)):
                 return None
             accounts[str(name).lower()] = (bad, locked)
         return Answer(threshold, window, accounts)

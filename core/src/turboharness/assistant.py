@@ -1949,6 +1949,7 @@ class Brain:
 
     def _augur_denied_cidrs(self) -> tuple[str, ...]:
         import ipaddress as _ipaddress
+        from urllib.parse import urlsplit as _urlsplit
 
         denied: list[str] = []
         for env_key in ("TH_CONTROL_NET",):
@@ -1962,7 +1963,8 @@ class Brain:
             raw = os.environ.get(env_key, "").strip()
             if not raw:
                 continue
-            host = raw.removeprefix("http://").removeprefix("https://").split("/", 1)[0].split(":", 1)[0]
+            parsed_url = _urlsplit(raw if "://" in raw else f"http://{raw}")
+            host = parsed_url.hostname or ""
             with contextlib.suppress(ValueError):
                 ip = _ipaddress.ip_address(host)
                 denied.append(f"{ip}/{32 if ip.version == 4 else 128}")
@@ -2531,12 +2533,19 @@ def create_assistant_app(brain: Brain | None = None, core: str | None = None) ->
     async def lifespan(_: FastAPI):
         server = None
         if core:
-            host, _, port = core.rpartition(":")
+            from urllib.parse import urlsplit as _urlsplit
+
+            parsed_core = _urlsplit(core if "://" in core else f"http://{core}")
+            host = parsed_core.hostname or "127.0.0.1"
+            port = parsed_core.port or 8787
             server = await relay(8787, host, int(port))
         await brain.probe()
         # No run exists yet. A run's directory holds its bearer token and is removed when the run
         # ends; one left by a service that was killed mid-run is removed here.
         remove_agy_workspace(brain.state_dir / "agy")
+        for stale in brain.state_dir.glob("mcp.*.runtime.json"):
+            with contextlib.suppress(OSError):
+                stale.unlink(missing_ok=True)
         # the lists the saved models are checked against: read beside the service, never before it
         warm = asyncio.get_running_loop().create_task(brain.warm_models(brain.provider, murder.provider))
         local_manager.start()   # gives loaded models the operator's keep-alive, when one is set

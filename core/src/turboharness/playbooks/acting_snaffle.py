@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 
 from ..models import Plan, PlanStatus, StepState, Transport
-from ..policy.scope import Verdict
+from ..policy.scope import ActionClass, Verdict
 from ..tools import nmap, snaffle
 from . import acting
 from .acting import Acting, IngestResult
@@ -289,6 +289,18 @@ def create_snaffle(
     status, note = PlanStatus.pending_approval, ""
     if not allowed:
         status, note = PlanStatus.blocked, f"The scope policy does not allow reading shares on {', '.join(spec.hosts)}."
+    if status is PlanStatus.pending_approval and spec.domain_controller:
+        try:
+            dc_part = scope.partition(spec.domain_controller, ActionClass.auth_traverse)
+        except ValueError as exc:
+            raise PlaybookError(str(exc)) from exc
+        partitions.append(dc_part)
+        if not (dc_part.networks(Verdict.allow) + dc_part.networks(Verdict.ask)):
+            allowed = []
+            status, note = (
+                PlanStatus.blocked,
+                f"The scope policy does not allow Kerberos auth to {spec.domain_controller}.",
+            )
     if spec.rule_files:
         # on the approval card: whose rules these are and which, so the operator approves what they see
         whose = snaffle.rule_summary(spec)

@@ -737,7 +737,7 @@ class Depot:
     def set_file_quota_gb(self, gb: int, operator: str) -> dict:
         """The operator sets the quota. May be set below what is already stored: nothing already
         in the depot is removed, and nothing more is taken in until it is under it again."""
-        if not isinstance(gb, int) or not 1 <= gb <= FILE_QUOTA_MAX_GB:
+        if isinstance(gb, bool) or not isinstance(gb, int) or not 1 <= gb <= FILE_QUOTA_MAX_GB:
             raise DepotError(f"the file quota is a whole number of GiB from 1 to {FILE_QUOTA_MAX_GB}")
         self.quota_path.write_text(json.dumps({"gb": gb}), encoding="utf-8")
         self.evidence.append("depot_file_quota_set", {"gb": gb, "stored": self.files.total()}, operator=operator)
@@ -753,7 +753,7 @@ class Depot:
         """Why a sealed file of `size` bytes cannot be taken in now, or None when it can: the
         engagement's quota first, then the disk it lands on. No file has a size of its own it
         may not exceed."""
-        if not isinstance(size, int) or size < 0:
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
             return "a file's size is a number of bytes"
         used = self.files.total() + self._in_flight_bytes
         if used + size > self.file_quota_gb() * 1024 ** 3:
