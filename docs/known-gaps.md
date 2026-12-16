@@ -7,12 +7,12 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## Account lockout
 
-**Proven:** The governor is tested with fakes and an injected clock.
+**Proven:** Unit-tested with fakes and an injected clock; live-verified (2026-12-16, `f6dc248`) against a Windows Server 2022 DC (`WINTERFELL`, `north.sevenkingdoms.local`, GOAD on Ludus) for `nxc --pass-pol` parsing (`threshold=5`, `Reset Account Lockout Counter: 5 minutes` -> `window_s=300`), `lockout_read.py` LDAP reads as an ordinary domain user (`badPwdCount`/`lockoutTime` and policy), and `runner` SQLite ledger enforcement of `threshold - MARGIN` (`4` of `5`) across restart.
 
-**Not proven or not built:** It has never run against a real domain controller. Which failed logins raise `badPwdCount` is unverified, so every login is counted alike; a password sent in a web form body is not counted.
+**Not proven or not built:** Which failed logins raise `badPwdCount` on a real DC is unverified (no failed logins were sent), so every login is counted alike; fine-grained password policies and web form bodies are not covered.
 
-- The governor is tested with fakes and an injected clock, and has not yet run against a real domain controller.
-- Not verified there: which failed logins raise `badPwdCount` (NTLM, Kerberos pre-authentication, an LDAP bind, a logon forwarded by a member server, a ticket or a certificate), so every login is counted alike; the wording of the observation-window line in `nxc --pass-pol` (if it does not match, the window is taken to be the longest a domain can set); and the directory read of `badPwdCount`/`lockoutTime` (`lockout_read.py`), which is per domain controller and does not see fine-grained password policies.
+- Live-verified against Windows Server 2022 DC `10.2.10.11` (`WINTERFELL`, `north.sevenkingdoms.local`) on 2026-12-16: `nxc --pass-pol` emitted `Reset Account Lockout Counter: 5 minutes` and `Account Lockout Threshold: 5`, parsed by `lockout.parse_window()` (`300`) and `spray.parse_pass_pol()` (`5`), and `lockout_read.py` read policy + `badPwdCount`/`lockoutTime` over LDAP using an ordinary domain account (`hodor`).
+- Still not verified against a real DC: which failed login protocols raise `badPwdCount` (NTLM, Kerberos pre-authentication, an LDAP bind, a logon forwarded by a member server, a ticket or a certificate), so every login is counted alike; per-DC replication lag and fine-grained password policies are not read by `lockout_read.py`.
 - The ledger counts what CORVUS sent: wrong passwords typed by an account's own user or sent by another tool are seen only when a spray is given a login that can read the directory.
 - A password sent in a web form body is not recognised as a login and is not counted (HTTP Basic is; Bearer, Cookie and header credentials are tokens and are left out).
 - Tools whose result is not proof of an accepted login keep counting every use, so a held account can run few jobs per window with them.
@@ -22,11 +22,11 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## VPN edge cases
 
-**Proven:** OpenVPN, including a two-hop chain, is proven against lab servers. A WireGuard hop is exercised in the gate's tests.
+**Proven:** OpenVPN two-hop chain (lab) and a single-hop WireGuard tunnel (`wg0`) into a live Ludus GOAD range (`10.2.10.0/24`, 2026-12-16, `f6dc248`, including direct DNS queries to all three GOAD DCs over `wg0`).
 
-**Not proven or not built:** Multi-hop WireGuard and in-tunnel DNS have not run against live servers. SAML/browser VPNs and vendor clients (AnyConnect, GlobalProtect, Check Point) are not built.
+**Not proven or not built:** Multi-hop WireGuard and `egress.dns`-enforced resolver rules have not run against live servers. Measured live (2026-12-16): when `egress.dns` is omitted, Docker's `127.0.0.11` resolver remains reachable from `runner` via `oifname "lo" accept` and resolves external names through the host. SAML/browser VPNs and vendor clients (AnyConnect, GlobalProtect, Check Point) are not built.
 
-- OpenVPN is proven against lab servers (`lab/vpn/`: a two-hop chain, `lab/vpn/selftest.sh`); WireGuard is implemented as an egress hop for a real Ludus profile (`lab/goad/`) and exercised in the gate's tests, with the live GOAD range still the P1-1 validation item.
+- OpenVPN is proven against lab servers (`lab/vpn/`: a two-hop chain, `lab/vpn/selftest.sh`); single-hop WireGuard (`wg0`) is proven live against a Ludus GOAD range (`10.2.10.0/24`, 2026-12-16).
 - Multi-hop WireGuard chains and in-tunnel DNS resolution are built: `egress.chain` orders OpenVPN and WireGuard hops, each later one dialled through the one before, and `egress.dns` (up to three addresses, or `profile` for the last WireGuard hop's `DNS =` line) is written into the namespace's resolver file and held by the egress rules.
 - Both are covered by the egress tests against the gate's simulated kernel (`core/tests/test_egress.py`); the multi-hop WireGuard path has not been run against live WireGuard servers, and in-tunnel DNS has not been run against a live resolver.
 - SAML/browser VPNs and vendor clients (AnyConnect / GlobalProtect / Check Point) are still not built.
@@ -62,14 +62,14 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## Plugins
 
-**Proven:** The plan, runner job and evidence path are tested with a stand-in runner; a plugin's files are checked against the approved digest.
+**Proven:** Real plugin execution inside the live `runner` container through the live `gate` (2026-12-16, `f6dc248`), verifying `secret_env` scrubbing (`********`), 512 KiB stdout capping (`truncated=True`), and `409` rejection on post-approval file tampering; plus unit/stand-in plan and evidence tests.
 
-**Not proven or not built:** No plugin has run inside the real `runner` container. CORVUS does not review what a plugin does. Approving a digest has no page in the GUI.
+**Not proven or not built:** CORVUS does not review what a plugin does. Approving a digest has no page in the GUI.
 
 - An out-of-tree plugin (`plugins/README.md`) is the operator's own program, run in `runner` under the scope policy, the egress lock and a per-plan approval.
 - CORVUS verifies that its files are the ones whose manifest digest was approved; it does not review what the program does.
 - Approving a digest for a client engagement is an API call (`POST /api/plugins/<id>/approve`): there is no page for it in the GUI yet.
-- The plan, runner job and evidence path are covered by tests with a stand-in runner; a plugin has not yet been run inside the `runner` container against a real one.
+- Verified inside the live `runner` container on 2026-12-16 (`f6dc248`): a benign plugin ran through the live `gate` with `secret_env` scrubbed in stdout, output capped at 512 KiB, and post-approval modification of `run.py` refused with HTTP 409 SHA-256 mismatch.
 - A plugin that declares a cleanup stays in Left open until that cleanup runs cleanly.
 
 ## Labs
@@ -115,11 +115,11 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## Share classification
 
-**Proven:** `snaffle` has run against Samba lab servers, and its NFS walk against one lab server.
+**Proven:** `snaffle` (`shareclass.py`) ran live (2026-12-16, `f6dc248`) against Windows Server 2022 hosts in GOAD (`10.2.10.11` DC and `10.2.10.12` member) over NTLM and against `10.2.10.12` over Kerberos, plus Samba and `nfs-ganesha` lab servers.
 
-**Not proven or not built:** Never against a Windows file server or a real domain. Kerberos login, target discovery from the directory and DFS referrals are unit-tested only.
+**Not proven or not built:** Kerberos login against the GOAD DC (`10.2.10.11`) failed with `STATUS_MORE_PROCESSING_REQUIRED` (`SPNEGO accept-incomplete` containing a `KRB_ERROR` with ~9 min DC clock skew); `hosts_from_directory` and `--dfs` referrals are unit-tested only.
 
-- `snaffle` runs CORVUS's own classifier with Snaffler's rule set, and it has only ever run against Samba lab servers (`lab/snaffle/`), never against a Windows file server or a real domain.
+- `snaffle` runs CORVUS's own classifier with Snaffler's rule set. Verified live against Samba lab servers (`lab/snaffle/`) and against Windows Server 2022 GOAD hosts (`10.2.10.11` `WINTERFELL` and `10.2.10.12` `CASTELBLACK`, 2026-12-16): NTLM listed shares (`all`, `public`, `thewall`, `NETLOGON`, `SYSVOL`), recorded `STATUS_ACCESS_DENIED` on `ADMIN$`/`C$`, and classified hits (`KeepCmdCredentials`, `KeepPassOrKeyInCode`); Kerberos succeeded against member server `10.2.10.12` and logged `STATUS_MORE_PROCESSING_REQUIRED` on DC `10.2.10.11` (clock-skew `KRB_ERROR` in `SPNEGO NegTokenResp`) without halting the run.
 - A host that will not list its shares is asked for the well-known names instead (SYSVOL, NETLOGON, ADMIN$, C$ to Z$) and the error file says which were read, which exist and were refused, and which gave no answer; every other share on such a host stays unseen unless the plan names shares.
 - Over a share it does what Snaffler.exe does.
 - It also walks NFS exports (NFSv3, AUTH_SYS, CORVUS's own client), which pySnaffler needed an unlicensed library for; that has run against one user-space server in the lab (`nfs-ganesha`) and no other.
@@ -182,9 +182,9 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## Local models
 
-**Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes; the keep-alive against a stand-in for Ollama's scheduler. In the stack, `core` reads the firewall's state over the control socket, and the assistant container cannot reach that socket.
+**Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes. Live in the Compose stack (2026-12-16, `f6dc248`): `core` reads `assistant-gate` over the control socket (inaccessible from `assistant`), and zero-prompt `keep_alive` load (`done_reason: "load"`, `response: ""`) and unload (`keep_alive: 0`, `done_reason: "unload"`) succeeded against the real `turboharness-local-llm-1` Ollama container with `qwen3:4b`.
 
-**Not proven or not built:** No port has been opened from the GUI in the stack, and the keep-alive has not met a real Ollama with a model loaded.
+**Not proven or not built:** No host port has been opened from the GUI in the stack.
 
 - The control socket needs the stack rebuilt (`docker compose up --build -d`): a stack from before it says so in the card and changes nothing.
 - Seen in the stack on 2026-12-14, after a rebuild: `assistant-gate` makes the socket as root with mode 666 on the volume of the two, `core` (uid 10001) reads the firewall's state over it, the `assistant` container has no such mount, and the gate's loopback port answers 404 to the path that changes the choice. Reading only: no choice was sent over it.
@@ -194,9 +194,9 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## Build reproducibility
 
-**Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest.
+**Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest. The rebuilt Compose stack at `f6dc248` (+ `core` GID `10001` fix) was started and exercised live on 2026-12-16 (control-socket UID/GID isolation `uid 10001:10001` allowed vs `uid 65534` `EACCES`, HTTP/MCP `401` auth checks, real `runner` plugin execution, real Ollama keep-alive, and live GOAD WireGuard traffic).
 
-**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there. The `assistant-gate` image, the `runner` image's environment and the Compose changes of 2026-12-14 were built and started that day; no job has been run through them.
+**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there.
 
 - Every base and lab image is pinned by digest.
 - `core`'s own Python dependencies are installed from the tracked `core/uv.lock` with `uv sync --frozen` (uv itself pinned to 0.13.15), and the Claude Code CLI is pinned to 2.1.332 instead of the `stable` channel.

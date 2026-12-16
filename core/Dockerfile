@@ -24,8 +24,9 @@ RUN uv sync --frozen --no-dev --no-cache
 # Core: policy, playbooks, evidence, API, MCP endpoint, GUI. Never touches targets.
 FROM base AS core
 COPY --from=gui /gui/dist /app/gui
-RUN useradd --system --uid 10001 th && mkdir -p /data /engagements /run/corvus-gate /run/corvus-assistant-gate \
-    && chown th /data /engagements \
+RUN groupadd --system --gid 10001 th && useradd --system --uid 10001 --gid 10001 th \
+    && mkdir -p /data /engagements /run/corvus-gate /run/corvus-assistant-gate \
+    && chown th:th /data /engagements \
     && chown 0:10001 /run/corvus-gate /run/corvus-assistant-gate \
     && chmod 2750 /run/corvus-gate /run/corvus-assistant-gate
 USER th
