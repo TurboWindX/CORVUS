@@ -1371,6 +1371,7 @@ def test_the_plan_carries_the_listing_and_says_it_was_a_dry_run(settings, runner
     result = done["steps"][0]["result"]
     assert result["dry_run"] is True
     assert result["listed"] == {"rows": 1401, "kept": 1, "cut": False, "shares": 1, "truncated": True}
+    assert result["completeness"] == {"state": "partial", "reason": "truncated"}
     assert result["listing"] == [{"kind": "file", "host": HOSTS[0], "share": "public", "path": "notes.txt",
                                   "unc": LISTED[1][1], "size": "12", "last_write": "2026-01-06T11:42:59"}]
     assert result["listing_shares"] == [{"host": HOSTS[0], "share": "public", "files": 1400, "folders": 12, "bytes": 9100}]
@@ -1378,6 +1379,7 @@ def test_the_plan_carries_the_listing_and_says_it_was_a_dry_run(settings, runner
     log = (c.harness.dir / "evidence.jsonl").read_text(encoding="utf-8")
     rows = [row for row in c.harness.evidence.read() if done["id"] in json.dumps(row) and "listed" in json.dumps(row)]
     assert rows and "notes.txt" not in json.dumps(rows) and all(row["payload"]["listed"]["rows"] == 1401 for row in rows)
+    assert [r["payload"]["completeness"] for r in rows if r["kind"] == "step_finished"] == [result["completeness"]]
     artifact = json.loads((c.harness.dir / "raw" / done["id"] / "snaffle.json").read_text(encoding="utf-8"))
     assert artifact["dry_run"] is True and artifact["listing"][0]["path"] == "notes.txt" and artifact["listed"]["rows"] == 1401
     # a plan that is not a dry run and lists nothing says neither

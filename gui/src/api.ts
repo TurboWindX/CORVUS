@@ -687,21 +687,57 @@ export interface Evidence {
 // The operator session lives in this tab only and ends when the tab closes.
 const TOKEN_KEY = "turboharness.session";
 export const getToken = () => sessionStorage.getItem(TOKEN_KEY) ?? "";
-export const setToken = (value: string) =>
-  value ? sessionStorage.setItem(TOKEN_KEY, value) : sessionStorage.removeItem(TOKEN_KEY);
+let sessionRequests = new AbortController();
+export function setToken(value: string): void {
+  if (value === getToken()) return;
+  if (value) sessionStorage.setItem(TOKEN_KEY, value);
+  else sessionStorage.removeItem(TOKEN_KEY);
+  // Abort outstanding reads, including bodies whose headers have already arrived.
+  const previous = sessionRequests;
+  sessionRequests = new AbortController();
+  previous.abort();
+}
 
-const unauthorizedListeners = new Set<() => void>();
-export function onUnauthorized(listener: () => void): () => void {
-  unauthorizedListeners.add(listener);
+const sessionEndListeners = new Set<() => void>();
+export function onSessionEnd(listener: () => void): () => void {
+  sessionEndListeners.add(listener);
   return () => {
-    unauthorizedListeners.delete(listener);
+    sessionEndListeners.delete(listener);
   };
 }
-function notifyUnauthorized(status: number, path: string): void {
-  if (status === 401 && path !== "/login" && path !== "/setup" && getToken()) {
-    setToken("");
-    for (const listener of unauthorizedListeners) listener();
+
+function clearSession(): void {
+  setToken("");
+  for (const listener of sessionEndListeners) listener();
+}
+
+export async function logout(): Promise<void> {
+  const token = getToken();
+  clearSession();
+  // Revocation must survive cancellation of the old session's other requests.
+  const response = await fetch("/api/logout", {
+    method: "POST",
+    headers: { "X-Operator-Token": token },
+    keepalive: true,
+  });
+  if (!response.ok) throw new Error("Logout was not confirmed");
+}
+
+async function operatorFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const token = getToken();
+  const headers = new Headers(init.headers);
+  headers.set("X-Operator-Token", token);
+  const signal = init.signal
+    ? AbortSignal.any([init.signal, sessionRequests.signal])
+    : sessionRequests.signal;
+  const response = await fetch(`/api${path}`, { ...init, headers, signal });
+  // A late reply belongs to the session that sent the request. In particular
+  // its 401 must never sign out a newly authenticated operator.
+  if (token !== getToken()) throw new DOMException("Operator session changed", "AbortError");
+  if (response.status === 401 && path !== "/login" && path !== "/setup" && token) {
+    clearSession();
   }
+  return response;
 }
 
 export interface AssistantEvent {
@@ -1187,13 +1223,12 @@ export function errorStatus(err: unknown): number | undefined {
 }
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await operatorFetch(path, {
     method: body === undefined ? "GET" : "POST",
-    headers: { "Content-Type": "application/json", "X-Operator-Token": getToken() },
+    headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    notifyUnauthorized(response.status, path);
     let detail = response.statusText;
     try {
       const data = await response.json();
@@ -1208,17 +1243,15 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
 
 /** POST a file as it is (binary), as the operator. */
 export async function upload<T>(path: string, file: File): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await operatorFetch(path, {
     method: "POST",
     headers: {
       "Content-Type": "application/octet-stream",
-      "X-Operator-Token": getToken(),
       "X-Filename": file.name.replace(/[^\x20-\x7e]/g, "_"),
     },
     body: file,
   });
   if (!response.ok) {
-    notifyUnauthorized(response.status, path);
     const data = await response.json().catch(() => ({ detail: response.statusText }));
     throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
   }
@@ -1227,13 +1260,12 @@ export async function upload<T>(path: string, file: File): Promise<T> {
 
 /** POST, then save the binary answer as a file (the operator token cannot ride on a plain link). */
 export async function download(path: string, body: unknown, fallbackName: string): Promise<void> {
-  const response = await fetch(`/api${path}`, {
+  const response = await operatorFetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Operator-Token": getToken() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   if (!response.ok) {
-    notifyUnauthorized(response.status, path);
     const data = await response.json().catch(() => ({ detail: response.statusText }));
     throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
   }
@@ -1261,9 +1293,8 @@ export interface FileQuota {
  * Elsewhere it is held as a blob first. Nothing is saved when the server refused.
  */
 export async function downloadGet(path: string, fallbackName: string): Promise<void> {
-  const response = await fetch(`/api${path}`, { headers: { "X-Operator-Token": getToken() } });
+  const response = await operatorFetch(path);
   if (!response.ok) {
-    notifyUnauthorized(response.status, path);
     const data = await response.json().catch(() => ({ detail: response.statusText }));
     throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
   }
@@ -1311,12 +1342,8 @@ export function usePoll<T>(path: string, everyMs = 2000, enabled = true) {
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const response = await fetch(`/api${path}`, {
-        headers: { "X-Operator-Token": getToken() },
-        signal: controller.signal,
-      });
+      const response = await operatorFetch(path, { signal: controller.signal });
       if (!response.ok) {
-        notifyUnauthorized(response.status, path);
         const body = await response.json().catch(() => ({ detail: response.statusText }));
         throw new Error(typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail));
       }
@@ -1335,6 +1362,10 @@ export function usePoll<T>(path: string, everyMs = 2000, enabled = true) {
     }
   }, [path]);
   const refresh = useCallback(() => load(true), [load]);
+  const invalidate = useCallback(() => {
+    setData(null);
+    return load(true);
+  }, [load]);
 
   useEffect(() => {
     // Cancel any previous path's in-flight request so stale responses never overwrite newer paths.
@@ -1351,7 +1382,7 @@ export function usePoll<T>(path: string, everyMs = 2000, enabled = true) {
     };
   }, [load, everyMs, enabled]);
 
-  return { data, error, refresh };
+  return { data, error, refresh, invalidate };
 }
 
 /** Return a canonical http(s) URL string, or null for any other scheme (e.g. javascript:, data:). */

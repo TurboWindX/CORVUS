@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -296,8 +297,15 @@ class Depot:
             "imports": {k: v.model_dump(mode="json") for k, v in self.imports.items()},
         }
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, self.path)
+        try:
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger(__name__).error("Depot metadata cleanup failed (%s)", type(exc).__name__)
+            raise
 
     @staticmethod
     def _slot(item: LootItem) -> tuple:
@@ -808,6 +816,7 @@ class Depot:
             with self._lock:
                 return self._file_again(known, source, found_on, note, name), False
         item_id = f"loot-{uuid.uuid4().hex[:10]}"
+        committed = False
         try:
             try:
                 record = self.files.seal(item_id, chunks, max_bytes=size)
@@ -836,14 +845,23 @@ class Depot:
                     last_seen=source.at,
                     file=FileRef(name=name[:512], size=size, sha256=sha256, kind=kind, path=path[:1024], mime=mime[:100]),
                 )
-                self._index[self._slot(item)] = item.id
+                slot = self._slot(item)
+                self._index[slot] = item.id
                 self.items[item.id] = item
-                self._save()
+                try:
+                    self._save()
+                except BaseException:
+                    del self._index[slot]
+                    del self.items[item.id]
+                    raise
+                # The durable index now owns this blob, even if the audit append fails.
+                committed = True
                 self.evidence.append("loot_file_added", {"item": item.id, "name": item.file.name, "size": size,
                                                          "sha256": sha256, "new": True}, operator=operator)
                 return self.view(item), True
         except BaseException:
-            self.files.remove(item_id)
+            if not committed:
+                self.files.remove(item_id)
             raise
         finally:
             with self._lock:

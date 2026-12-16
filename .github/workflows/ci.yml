@@ -51,3 +51,11 @@ jobs:
         run: npm test
       - name: Typecheck and build
         run: npm run build
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Install headless Chromium
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Test browser session isolation against a temporary core
+        working-directory: core
+        run: uv run --frozen --extra dev python -m pytest -q -p no:cacheprovider tests/browser_auth.py

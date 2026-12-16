@@ -2,6 +2,23 @@ import { describe, expect, it } from "vitest";
 import { emptySought, summarizeStep } from "./plansummary";
 
 describe("summarizeStep", () => {
+  it.each([
+    ["partial", "truncated", "Partial result"],
+    ["failed", "denied", "Read failed"],
+    ["unverified", "unrecognized", "Unverified result"],
+  ])("does not call a finished %s read clean", (state, reason, label) => {
+    const s = summarizeStep("inventory", { rows: 1, completeness: { state, reason } }, "done");
+    expect(s.isCleanSuccess).toBe(false);
+    expect(s.text).toBe(`${label} (${reason}) · rows 1`);
+  });
+
+  it("distinguishes a verified empty inventory from an ambiguous one", () => {
+    const verified = summarizeStep("inventory", { rows: 0, completeness: { state: "complete", reason: "confirmed" } });
+    expect(verified.isCleanSuccess).toBe(true);
+    expect(verified.text).toBe("rows 0");
+    expect(summarizeStep("inventory", { rows: 0, came_back_empty: "rows" }).isCleanSuccess).toBe(false);
+  });
+
   it("never summarises a came_back_empty result as a clean success", () => {
     const s = summarizeStep("kerberoast", { hashes_found: 0, came_back_empty: "service hashes" }, "done");
     expect(s.cameBackEmpty).toBe("service hashes");

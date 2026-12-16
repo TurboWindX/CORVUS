@@ -1,5 +1,5 @@
 import { Component, ReactNode, useCallback, useEffect, useState } from "react";
-import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, Mission, NetworkInfo, onUnauthorized, PivotSession, Plan, RelaySession, setToken, usePoll } from "./api";
+import { api, AuthState, Engagement, EngagementsPayload, IntelStatus, logout, Mission, NetworkInfo, onSessionEnd, PivotSession, Plan, RelaySession, setToken, usePoll } from "./api";
 import { AdvisoriesTab } from "./AdvisoriesTab";
 import { AssistantTab } from "./AssistantTab";
 import { AutonomyTab } from "./AutonomyTab";
@@ -219,7 +219,13 @@ export function App() {
   const auth = usePoll<AuthState>("/auth", 5000);
   const [notice, setNotice] = useState("");
   const refreshAuth = useCallback(() => void auth.refresh(), [auth.refresh]);
-  useEffect(() => onUnauthorized(refreshAuth), [refreshAuth]);
+  // Drop private views immediately, even if the follow-up auth check stalls.
+  useEffect(() => onSessionEnd(auth.invalidate), [auth.invalidate]);
+  const signOut = () => {
+    void logout().catch(() => {
+      setNotice("Signed out of this tab. The server could not confirm session revocation.");
+    });
+  };
   const act: Act = async (fn) => {
     try {
       await fn();
@@ -230,7 +236,7 @@ export function App() {
     }
   };
   if (auth.data?.authenticated) {
-    return <OperatorApp refreshAuth={refreshAuth} />;
+    return <OperatorApp refreshAuth={refreshAuth} signOut={signOut} />;
   }
   return (
     <main>
@@ -250,7 +256,7 @@ export function App() {
   );
 }
 
-function OperatorApp({ refreshAuth }: { refreshAuth: () => void }) {
+function OperatorApp({ refreshAuth, signOut }: { refreshAuth: () => void; signOut: () => void }) {
   const [tab, setTab] = useState<Tab>("Workspace");
   const [railCollapsed, setRailCollapsed] = useState<boolean>(loadCollapsed);
   const mission = usePoll<Mission>("/mission", 3000);
@@ -442,20 +448,7 @@ function OperatorApp({ refreshAuth }: { refreshAuth: () => void }) {
             <span className="chip-dot allow" aria-hidden="true" />
             operator
           </span>
-          <button
-            type="button"
-            className="ghost-btn"
-            onClick={() =>
-              act(async () => {
-                try {
-                  await api("/logout", {});
-                } finally {
-                  setToken("");
-                  window.location.reload();
-                }
-              })
-            }
-          >
+          <button type="button" className="ghost-btn" onClick={signOut}>
             Log out
           </button>
           <button

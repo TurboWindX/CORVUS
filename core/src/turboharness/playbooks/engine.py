@@ -739,8 +739,16 @@ class PlaybookEngine:
                 for row in served:
                     row.update(await self._take_file(plan, desc, job_id, row))
             finally:
-                with contextlib.suppress(Exception):
+                try:
                     await self.runner.release_files(job_id)
+                except Exception as exc:
+                    # Never copy a runner response body into logs or mask a transfer failure.
+                    error = type(exc).__name__
+                    log.error("Failed to release runner files for plan %s step %s (%s)", plan.id, step.id, error)
+                    with contextlib.suppress(Exception):
+                        self.evidence.append("job_files_release_failed", {
+                            "plan": plan.id, "step": step.id, "job": job_id, "error": error,
+                        })
         self.evidence.append("job_files", {
             "plan": plan.id, "step": step.id, "tool": desc.tool, "files": len(rows),
             "taken": [row["loot_id"] for row in rows if row.get("file_kept")],
@@ -924,14 +932,11 @@ class PlaybookEngine:
             outcome = desc.ingest(self, plan, step, raw)
 
             step.outputs = {}
-            step.result = outcome.result
-            evidence = outcome.evidence
-            if sought := _came_back_empty(plan.kind, outcome.result):
+            step.result, evidence = outcome.project(empty=_came_back_empty(plan.kind, outcome.result))
+            if sought := step.result.get("came_back_empty"):
                 # Done, with nothing of what it went for. These tools print a refused login and
                 # exit 0, so this is also what a refusal looks like: say so on the plan rather
                 # than let an empty result read as "there was nothing to find".
-                step.result = {**outcome.result, "came_back_empty": sought}
-                evidence = {**outcome.evidence, "came_back_empty": sought}
                 plan.note = ((getattr(plan, "note", "") + " | ").strip(" |") +
                              f"It came back with no {sought}. That is either nothing there to find, or a login "
                              "the tool did not say was refused: read this step's evidence "
@@ -939,6 +944,12 @@ class PlaybookEngine:
             step.status, step.finished = StepStatus.done, _now()
             if outcome.untested:
                 plan.note = ((getattr(plan, "note", "") + " | ").strip(" |") + outcome.untested)
+            elif (quality := step.result.get("completeness")) and quality["state"] != "complete":
+                # An execution finishing is not proof that its read covered the requested data.
+                if not sought:
+                    reason = quality["reason"].replace("_", " ")
+                    note = f"Read result {quality['state']} ({reason}). No completed check recorded."
+                    plan.note = " | ".join(filter(None, [plan.note, note]))
             else:
                 self.store.coverage.append(
                     CoverageEntry(
@@ -1034,11 +1045,14 @@ class PlaybookEngine:
     async def cancel_running(self) -> None:
         for task in list(self._tasks.values()):
             task.cancel()
-        await self.runner.cancel_all()
-        for plan in self.store.plans.values():
-            if plan.status in (PlanStatus.waiting_output, PlanStatus.approved, PlanStatus.running):
-                self._finish(plan, PlanStatus.cancelled, "kill switch")
-        self.store.save()
+        try:
+            await self.runner.cancel_all()
+        finally:
+            # Close local work even when remote cleanup must be retried.
+            for plan in self.store.plans.values():
+                if plan.status in (PlanStatus.waiting_output, PlanStatus.approved, PlanStatus.running):
+                    self._finish(plan, PlanStatus.cancelled, "kill switch")
+            self.store.save()
 
     async def cancel(self, plan_id: str, operator: str) -> Plan:
         """Stop one plan: what it is running ends, what it had not started is skipped."""

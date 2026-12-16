@@ -1,6 +1,7 @@
 """Files in the depot (Depot.add_file, open_file, the quota): a file too large, or simply not
 small enough to be worth, sealing as an item's value, kept as a sealed file of its own."""
 
+import errno
 import hashlib
 import json
 
@@ -62,6 +63,47 @@ def test_a_file_is_taken_in_as_an_item_and_comes_back_whole(settings):
     log = json.dumps([entry for entry in h.evidence.read() if entry["kind"] in ("loot_file_added", "loot_file_read")])
     assert "backup.bak" in log and str(len(data)) in log and "sha256" in log
     assert "sealed" not in log and data[:64].hex() not in log and data[:64].decode("latin-1") not in log
+
+
+def test_failed_metadata_replace_leaves_no_item_or_staging_file(settings, monkeypatch):
+    depot = opened(settings).loot
+    data = b"synthetic file"
+    initial = depot.file_usage()
+    replace = D.os.replace
+
+    def full(src, dst):
+        if dst == depot.path:
+            raise OSError(errno.ENOSPC, "metadata disk full")
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(D.os, "replace", full)
+        with pytest.raises(OSError, match="metadata disk full"):
+            depot.add_file([data], name="sample", **announced(data))
+    assert not depot.items and not depot._index
+    assert depot.file_usage() == initial and depot._in_flight_bytes == 0
+    assert not depot.path.with_suffix(".tmp").exists()
+    assert not depot.files.leftovers()
+    view, new = depot.add_file([data], name="retry", **announced(data))
+    assert new and b"".join(depot.open_file(view["id"], "op")) == data
+
+
+def test_audit_failure_after_metadata_commit_preserves_the_file(settings, monkeypatch):
+    depot = opened(settings).loot
+    data = b"committed before audit"
+
+    def fail(kind, *args, **kwargs):
+        assert kind == "loot_file_added"
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(depot.evidence, "append", fail)
+    with pytest.raises(OSError, match="audit unavailable"):
+        depot.add_file([data], name="sample", **announced(data))
+    assert depot._in_flight_bytes == 0
+    again = opened(settings).loot
+    item = again.has_file(announced(data)["sha256"])
+    assert again.file_usage()["files"] == 1
+    assert b"".join(again.open_file(item.id, "op")) == data
 
 
 def test_it_survives_a_restart(settings):

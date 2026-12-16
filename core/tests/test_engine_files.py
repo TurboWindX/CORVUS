@@ -309,6 +309,22 @@ def test_the_disk_is_asked_before_a_file_is_fetched(settings, monkeypatch):
     assert runner.asked == [] and runner.released == ["job-7"]
 
 
+def test_release_failure_is_visible_without_logging_response_body(settings, monkeypatch, caplog):
+    h, _ = engine_for(settings)
+    runner = FakeRunner()
+    runner.hold("job-7", "f1", BIG)
+
+    async def fail(job_id):
+        raise RunnerError("sensitive response body")
+
+    monkeypatch.setattr(runner, "release_files", fail)
+    result = take(h, runner, {"job_id": "job-7", "files": [row("f1", BIG)]})
+    assert result["files"][0]["file_kept"]
+    events = [e["payload"] for e in h.evidence.read() if e["kind"] == "job_files_release_failed"]
+    assert len(events) == 1 and events[0]["job"] == "job-7" and events[0]["error"] == "RunnerError"
+    assert "release" in caplog.text and "sensitive response body" not in caplog.text + json.dumps(events)
+
+
 def test_the_runner_lets_go_even_when_taking_fails_in_a_way_not_foreseen(settings, monkeypatch):
     h, engine = engine_for(settings)
     runner = FakeRunner()

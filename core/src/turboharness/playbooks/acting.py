@@ -39,7 +39,21 @@ it); the hygiene of how its output is recorded is structural here, the same for 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Awaitable, Callable
+
+
+class ReadOutcome(Enum):
+    """Quality of returned data, independent of whether execution finished."""
+
+    confirmed = ("complete", "confirmed")
+    interrupted = ("partial", "interrupted")
+    truncated = ("partial", "truncated")
+    denied = ("failed", "denied")
+    timeout = ("failed", "timeout")
+    unrecognized = ("unverified", "unrecognized")
+    ambiguous_empty = ("unverified", "ambiguous_empty")
+    untested = ("unverified", "untested")
 
 
 @dataclass
@@ -57,6 +71,32 @@ class IngestResult:
     # Set when the tool tried nothing (the lockout governor held every account back): why. The plan
     # ends done and says so, and no coverage is recorded: what was not tried was not checked.
     untested: str = ""
+    # A complete read requires affirmative evidence from the producer. Absence of
+    # an error or an empty list alone does not establish completeness.
+    read_outcome: ReadOutcome | None = None
+
+    def project(self, *, empty: str = "") -> tuple[dict, dict]:
+        """Give the plan and audit log the same qualification without copying raw data."""
+        outcome = self.read_outcome
+        listed = self.result.get("listed")
+        if self.untested:
+            outcome = ReadOutcome.untested
+        elif outcome in (None, ReadOutcome.confirmed):
+            if self.result.get("truncated") or (
+                isinstance(listed, dict) and (listed.get("cut") or listed.get("truncated"))
+            ):
+                outcome = ReadOutcome.truncated
+            elif empty and outcome is None:
+                outcome = ReadOutcome.ambiguous_empty
+        fields: dict[str, Any] = {}
+        if outcome is ReadOutcome.ambiguous_empty and empty:
+            fields["came_back_empty"] = empty
+        if outcome is not None:
+            state, reason = outcome.value
+            fields["completeness"] = {"state": state, "reason": reason}
+        if not fields:
+            return self.result, self.evidence
+        return {**self.result, **fields}, {**self.evidence, **fields}
 
 
 # ingest(engine, plan, step, raw) -> IngestResult. engine is the PlaybookEngine, passed in

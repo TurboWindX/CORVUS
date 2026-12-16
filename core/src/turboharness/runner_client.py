@@ -940,9 +940,15 @@ class HttpRunner:
     async def cancel_all(self) -> None:
         try:
             async with self._client() as client:
-                await client.post("/cancel")
-        except httpx.HTTPError:
-            pass
+                response = await client.post("/cancel")
+                response.raise_for_status()
+                result = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise RunnerError("runner did not acknowledge cancellation") from exc
+        # Zero is valid on retry if the first response was lost after cleanup.
+        killed = result.get("killed") if isinstance(result, dict) else None
+        if type(killed) is not int or killed < 0:
+            raise RunnerError("invalid runner cancellation acknowledgement")
 
     async def info(self) -> dict:
         try:

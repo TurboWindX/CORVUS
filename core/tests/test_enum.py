@@ -99,6 +99,7 @@ def test_an_empty_listing_keeps_what_the_tool_said(settings, runner):
     done = settle(c, plan["id"])
     got = done["steps"][0]["result"]
     assert got["users"] == 0 and got["came_back_empty"] == "domain users"
+    assert got["completeness"] == {"state": "unverified", "reason": "ambiguous_empty"}
     assert got["tool_said"].endswith("STATUS_ACCESS_DENIED")
     artifact = next(Path(c.harness.dir).rglob("enum.txt")).read_text(encoding="utf-8")
     assert "--- what the tool said ---" in artifact and "STATUS_ACCESS_DENIED" in artifact

@@ -442,7 +442,10 @@ def test_a_mandate_cannot_spray_an_account_that_is_at_its_limit(settings, runner
     assert kept[-1]["payload"]["limits"][ALICE.scope]["source"] == "read"
     assert SECRET not in json.dumps(h.evidence.read(), default=str)
     # nothing was tried, so nothing is recorded as checked, and the plan says why
-    assert plan.steps[0].result == {"valid": 0, "accounts": [], "tried": 0, "skipped": 1}
+    assert plan.steps[0].result == {
+        "valid": 0, "accounts": [], "tried": 0, "skipped": 1,
+        "completeness": {"state": "unverified", "reason": "untested"},
+    }
     assert "Nothing was sprayed" in plan.note and "held back" in plan.note
     assert not [entry for entry in h.store.coverage if entry.plan == plan.id]
 

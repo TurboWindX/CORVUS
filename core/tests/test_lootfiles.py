@@ -93,6 +93,25 @@ def test_a_seal_that_stops_part_way_leaves_nothing(tmp_path: Path):
     assert list((tmp_path / "loot-files").rglob("*.part")) == []
 
 
+def test_failed_partial_cleanup_logs_without_masking_source_error(tmp_path, monkeypatch, caplog):
+    mine = store(tmp_path)
+
+    def source():
+        yield b"x" * 5000
+        raise OSError("stream interrupted")
+
+    def denied(path, **kwargs):
+        assert path.suffix == ".part"
+        raise PermissionError("private path")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", denied)
+        with pytest.raises(OSError, match="stream interrupted"):
+            mine.seal(ID, source(), chunk_size=1024)
+    assert len(mine.leftovers()) == 1 and not mine.exists(ID) and mine.total() == 0
+    assert ID in caplog.text and "PermissionError" in caplog.text and "private path" not in caplog.text
+
+
 def test_an_existing_file_is_replaced_only_by_a_whole_one(tmp_path: Path):
     mine, record, data = sealed(tmp_path, 3000, chunk=1024)
 

@@ -156,6 +156,8 @@ class Harness:
         """Reject a change before touching scope, credentials, or the active pointer."""
         if self._stopping:
             raise EngagementError("wait for emergency shutdown to finish")
+        if self.store.shutdown_errors:
+            raise EngagementError("retry the incomplete emergency shutdown before changing the engagement")
         running = [p.id for p in self.store.plans.values() if p.status.value in ("running", "approved")]
         if running:
             raise EngagementError(

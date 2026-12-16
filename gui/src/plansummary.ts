@@ -194,12 +194,19 @@ export function summarizeStep(
     text = summarizeResult(r);
   }
 
-  // A result flagged came_back_empty must never read as a clean success.
-  const isCleanSuccess = stepStatus === "done" && !cameBackEmpty && !err;
+  const quality = r.completeness as { state?: unknown; reason?: unknown } | undefined;
+  const state = str(quality?.state);
+  const qualified = quality !== undefined && state !== "complete";
+  const isCleanSuccess = stepStatus === "done" && !cameBackEmpty && !err && !qualified;
   if (cameBackEmpty) {
     const emptyNote = `came back empty (no ${cameBackEmpty})`;
     text = text ? `${emptyNote} · ${text}` : emptyNote;
   }
 
+  if (qualified) {
+    const label = state === "partial" ? "Partial result" : state === "failed" ? "Read failed" : "Unverified result";
+    const reason = str(quality?.reason).replace(/_/g, " ");
+    text = [reason ? `${label} (${reason})` : label, text].filter(Boolean).join(" · ");
+  }
   return { text, cameBackEmpty, isCleanSuccess, targetOutput };
 }

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import os
 import re
 import struct
@@ -154,8 +155,10 @@ class FileStore:
                 os.fsync(out.fileno())
             os.replace(temporary, path)
         except BaseException:
-            with contextlib.suppress(OSError):
+            try:
                 temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger(__name__).error("Partial file cleanup failed for %s (%s)", item_id, type(exc).__name__)
             raise
         return {"size": total, "sha256": digest.hexdigest(), "chunks": count}
 

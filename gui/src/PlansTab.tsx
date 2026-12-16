@@ -27,7 +27,7 @@ function StepRow({ plan, step, act, refresh }: { plan: Plan; step: Step; act: Ac
   return (
     <li className={`step ${step.status}${empty ? " step-empty" : ""}`}>
       <div className="step-head">
-        <span className={`badge ${empty && step.status === "done" ? "ask" : step.status}`}>
+        <span className={`badge ${!info.isCleanSuccess && step.status === "done" ? "ask" : step.status}`}>
           {step.status.replace("_", " ")}
           {empty && step.status === "done" ? " (empty)" : ""}
         </span>
