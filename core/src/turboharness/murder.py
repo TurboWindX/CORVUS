@@ -40,6 +40,12 @@ _TARGET_KEYS = frozenset(
         "addresses",
         "dc_ip",
         "dc",
+        "domain_controller",
+        "ca_host",
+        "reach_host",
+        "kdc_host",
+        "record_ip",
+        "url",
         "relay_target",
         "target_ip",
         "asset",
@@ -146,9 +152,19 @@ class CrowLease:
         return None
 
 
-# Refused by the lease itself, whoever fills never_tools: a worker starts no murder of its own and
-# moves no network boundary.
-NEVER_BUILT_IN = ("murder_", "pivot_propose", "pivot_stop", "relay_start", "relay_coerce", "relay_stop")
+# Refused by the lease itself, whoever fills never_tools: a worker starts no murder of its own,
+# reads or writes no raw depot secret, records no retest verdict, and moves no network boundary.
+NEVER_BUILT_IN = (
+    "murder_",
+    "pivot_propose",
+    "pivot_stop",
+    "relay_start",
+    "relay_coerce",
+    "relay_stop",
+    "loot_get",
+    "loot_add_from_evidence",
+    "finding_retest",
+)
 
 
 _CURRENT_CROW: ContextVar[CrowLease | None] = ContextVar("corvus_current_crow", default=None)

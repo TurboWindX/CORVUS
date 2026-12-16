@@ -24,7 +24,10 @@ RUN uv sync --frozen --no-dev --no-cache
 # Core: policy, playbooks, evidence, API, MCP endpoint, GUI. Never touches targets.
 FROM base AS core
 COPY --from=gui /gui/dist /app/gui
-RUN useradd --system --uid 10001 th && mkdir /data /engagements && chown th /data /engagements
+RUN useradd --system --uid 10001 th && mkdir -p /data /engagements /run/corvus-gate /run/corvus-assistant-gate \
+    && chown th /data /engagements \
+    && chown 0:10001 /run/corvus-gate /run/corvus-assistant-gate \
+    && chmod 2750 /run/corvus-gate /run/corvus-assistant-gate
 USER th
 ENV TH_GUI_DIR=/app/gui TH_DATA_DIR=/data TH_BIND=0.0.0.0
 CMD ["python", "-m", "turboharness", "core"]
@@ -366,7 +369,10 @@ RUN ssh -V
 FROM base AS assistant-gate
 RUN apt-get update \
     && apt-get install -y --no-install-recommends nftables iproute2 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/corvus-assistant-gate \
+    && chown 0:10001 /run/corvus-assistant-gate \
+    && chmod 2750 /run/corvus-assistant-gate
 CMD ["python", "-m", "turboharness", "assistant-gate"]
 
 # Runner: the only image that carries tools and sits on a target network. The egress gate is built
@@ -420,9 +426,10 @@ RUN cd /tmp \
 # the socket in a directory root owns, and it holds no capability to take one).
 # ... and the account of that uid: OpenSSH refuses to run as a uid that has no passwd entry
 # ("No user exists for uid"), seen in the pivot lab.
-RUN mkdir -p /run/corvus-pivot \
+RUN mkdir -p /run/corvus-pivot /run/corvus-gate \
     && useradd --system --uid 65533 --no-create-home --home-dir /run/corvus-pivot --shell /usr/sbin/nologin pivot-ssh \
-    && chown 65533:65533 /run/corvus-pivot && chmod 755 /run/corvus-pivot
+    && chown 65533:65533 /run/corvus-pivot && chmod 755 /run/corvus-pivot \
+    && chown 0:10001 /run/corvus-gate && chmod 2750 /run/corvus-gate
 # The askpass program of an SSH pivot: what ssh runs to be given its password. It holds none -- it
 # prints the process's own TH_PW -- so it is a file of the image and no secret ever is. (It cannot
 # live in /dev/shm beside the key: Docker mounts that noexec, and ssh reported

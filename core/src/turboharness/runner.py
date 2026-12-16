@@ -74,6 +74,7 @@ def _terminal() -> tuple[dict, list[int]]:
 
 
 async def _capture(*argv: str, timeout: float = 10.0) -> str:
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -83,8 +84,20 @@ async def _capture(*argv: str, timeout: float = 10.0) -> str:
         )
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
         return out.decode("utf-8", errors="replace")
-    except (OSError, asyncio.TimeoutError):
+    except asyncio.TimeoutError:
+        if proc is not None:
+            kill_process_group(proc)
+            if hasattr(proc, "wait"):
+                await proc.wait()
         return ""
+    except OSError:
+        return ""
+    except BaseException:
+        if proc is not None:
+            kill_process_group(proc)
+            if hasattr(proc, "wait"):
+                await proc.wait()
+        raise
 
 
 def _load(text: str) -> list:
@@ -175,28 +188,55 @@ def _nxc_mentioned_the_target(out: str) -> bool:
     return any(line and not _NXC_SETUP.match(line) for line in lines)
 
 
+EXEC_STDOUT_CAP = 64 * 1024 * 1024
+EXEC_STDERR_CAP = 1024 * 1024
+
+
 async def _stream(proc: asyncio.subprocess.Process, on_line) -> tuple[bytes, bytes]:
     """communicate() that also hands each line of the standard output to `on_line` as it arrives
-    (a long run reporting its progress), and still returns both streams whole at the end. A line
+    (a long run reporting its progress), and still returns both streams capped at the end. A line
     longer than the reader's buffer is skipped, and reading goes on: stopping there would leave
     the pipe undrained and the tool blocked."""
     async def stdout() -> bytes:
-        lines: list[bytes] = []
+        kept = bytearray()
         while True:
             try:
                 raw = await proc.stdout.readline()
             except ValueError:
                 continue
             if not raw:
-                return b"".join(lines)
-            lines.append(raw)
+                return bytes(kept)
+            if len(kept) < EXEC_STDOUT_CAP:
+                kept.extend(raw[:EXEC_STDOUT_CAP - len(kept)])
             on_line(raw.decode("utf-8", errors="replace"))
 
     async def stderr() -> bytes:
-        return await proc.stderr.read()
+        kept = bytearray()
+        try:
+            await _read_capped(proc.stderr, kept, EXEC_STDERR_CAP)
+        except TypeError:
+            # Test doubles may expose a zero-arg read() rather than StreamReader.read(n).
+            kept.extend((await proc.stderr.read())[:EXEC_STDERR_CAP])
+        return bytes(kept)
 
     out, err, _ = await asyncio.gather(stdout(), stderr(), proc.wait())
     return out, err
+
+
+async def _communicate_capped(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+    """Drain stdout and stderr of a real subprocess with bounded memory caps."""
+    out_kept, err_kept = bytearray(), bytearray()
+
+    async def _drain(stream, kept: bytearray, cap: int) -> None:
+        if stream is not None:
+            await _read_capped(stream, kept, cap)
+
+    await asyncio.gather(
+        _drain(proc.stdout, out_kept, EXEC_STDOUT_CAP),
+        _drain(proc.stderr, err_kept, EXEC_STDERR_CAP),
+        proc.wait(),
+    )
+    return bytes(out_kept), bytes(err_kept)
 
 
 # What the runner keeps of one stream of one plugin run. A plugin is somebody else's program: it
@@ -573,18 +613,26 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             await proc.wait()
             return None
         try:
-            # Keep the no-stdin path a bare communicate() so process doubles with a no-arg
-            # communicate() keep working; only feed input when a tool needs it (smbexec).
+            # Keep the no-stdin path compatible with process doubles that only implement
+            # communicate(), while bounding memory on real asyncio subprocess pipes.
             if on_line is not None:
                 comm = _stream(proc, on_line)
+            elif stdin_text is None and isinstance(proc, asyncio.subprocess.Process):
+                comm = _communicate_capped(proc)
             else:
                 comm = proc.communicate(stdin_text.encode("utf-8")) if stdin_text is not None else proc.communicate()
             out, err = await asyncio.wait_for(comm, None if no_timeout else settings.job_timeout_s)
         except asyncio.TimeoutError:
             kill_process_group(proc)
-            await proc.wait()
+            if hasattr(proc, "wait"):
+                await proc.wait()
             job.update(status="failed", stderr="timed out")
             return None
+        except BaseException:
+            kill_process_group(proc)
+            if hasattr(proc, "wait"):
+                await proc.wait()
+            raise
         job["returncode"] = proc.returncode
         # stderr may quote target names, so keep only the tail; it is never a result. (It may also
         # echo a secret; the core stars the revealed secret out of any error text it records.)
@@ -1277,6 +1325,9 @@ def create_runner_app(settings: Settings | None = None, gate=None, routes=None) 
             job["ticketer"] = result
             if job["status"] != "cancelled":
                 job["status"] = "done"
+            after = await gate()
+            if job["status"] == "done" and (broke := _egress_broke(lock, after)):
+                job.update(status="failed", ticketer={}, stderr=broke + "Result discarded; run it again.")
         except Exception as exc:
             job.update(status="failed", ticketer={}, stderr=job.get("stderr") or f"ticketer failed: {exc}")
         finally:

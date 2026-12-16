@@ -169,7 +169,7 @@ function HostPanel({
   focusPort?: string;
   openAdvisories?: (host: string) => void;
 }) {
-  const { data, error } = usePoll<HostDetail>(`/hosts/${address}`, 4000);
+  const { data, error } = usePoll<HostDetail>(`/hosts/${encodeURIComponent(address)}`, 4000);
   if (error && !data) return <p className="error-text">{error}</p>;
   if (!data) return <p className="muted">Loading…</p>;
   const { host } = data;

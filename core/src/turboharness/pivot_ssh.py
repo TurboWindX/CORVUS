@@ -380,6 +380,7 @@ class SshService:
 
     def _lose(self, tunnel: SshTunnel, why: str) -> None:
         self._end(tunnel)
+        self._wipe_files(tunnel)
         tunnel.problem = why
         tunnel.state = "lost"
         tunnel.lost_at = time.monotonic()
@@ -400,14 +401,21 @@ class SshService:
             if child is not None:
                 child.stop()
 
-    def _discard(self, tunnel: SshTunnel) -> None:
-        self.tunnels.pop(tunnel.id, None)
+    def _wipe_files(self, tunnel: SshTunnel) -> None:
+        """Unlink the tunnel's key/known_hosts directory immediately once the processes stop."""
         if tunnel.directory is not None:
-            for path in tunnel.directory.iterdir():
-                with contextlib.suppress(OSError):
-                    path.unlink()  # the key, first of all
+            with contextlib.suppress(OSError):
+                for path in list(tunnel.directory.iterdir()):
+                    with contextlib.suppress(OSError):
+                        path.unlink()  # the key, first of all
             with contextlib.suppress(OSError):
                 tunnel.directory.rmdir()
+            tunnel.directory = None
+        tunnel.secrets.clear()
+
+    def _discard(self, tunnel: SshTunnel) -> None:
+        self.tunnels.pop(tunnel.id, None)
+        self._wipe_files(tunnel)
 
     def stop(self, pivot_id: str) -> dict:
         """End the tunnel and forget it: the key and the askpass program go with it."""
@@ -506,7 +514,14 @@ def create_pivot_ssh_app(service: SshService | None = None) -> FastAPI:
     def refused(exc: PivotSshError) -> HTTPException:
         return HTTPException(409, str(exc))
 
-    app = FastAPI(title="TurboHarness pivot-ssh", docs_url=None, redoc_url=None)
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            yield
+        finally:
+            await run(service.stop_all)
+
+    app = FastAPI(title="TurboHarness pivot-ssh", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.service = service
 
     @app.get("/info")
@@ -543,14 +558,6 @@ def main(sock: str = DEFAULT_SOCK) -> None:
         raise SystemExit("pivot-ssh must not run as root: it holds the login of a jump host (compose.yaml: user)")
     service = SshService()
     app = create_pivot_ssh_app(service)
-
-    def end(signum, frame):  # the container is being stopped: no ssh session is left open
-        service.stop_all()
-        raise SystemExit(0)
-
-    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
-        with contextlib.suppress(ValueError, AttributeError):
-            signal.signal(getattr(signal, name), end)
     path = Path(sock)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():

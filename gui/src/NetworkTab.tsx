@@ -100,7 +100,7 @@ export function NetworkTab({
   const [agentPrints, setAgentPrints] = useState<Record<string, string>>({});
   const isSsh = transport === "ssh";
 
-  if (error) return <div className="banner error">{error}</div>;
+  if (error && !data) return <div className="banner error">{error}</div>;
   if (!data) return <div className="empty">Loading…</div>;
   const vantage = data.vantage;
 
@@ -145,6 +145,7 @@ export function NetworkTab({
 
   return (
     <div className="network tab-page">
+      {error && <div className="banner error">{error}</div>}
       <div className="tab-subnav">
         <div className="seg-group" role="tablist" aria-label="Network sections">
           <button

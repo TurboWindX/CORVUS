@@ -6,6 +6,7 @@ import {
   IntelMatchesPayload,
   IntelStatus,
   IntelTriageStatus,
+  safeHttpUrl,
   usePoll,
 } from "./api";
 
@@ -401,11 +402,19 @@ export function AdvisoriesTab({
                         {match.references.length > 0 && (
                           <div className="intel-refs">
                             <span className="muted">References:</span>{" "}
-                            {match.references.map((url) => (
-                              <a key={url} href={url} target="_blank" rel="noopener noreferrer">
-                                {url.replace(/^https?:\/\//, "").slice(0, 56)}
-                              </a>
-                            ))}
+                            {match.references.map((url) => {
+                              const href = safeHttpUrl(url);
+                              const label = url.replace(/^https?:\/\//, "").slice(0, 56);
+                              return href ? (
+                                <a key={url} href={href} target="_blank" rel="noopener noreferrer">
+                                  {label}
+                                </a>
+                              ) : (
+                                <span key={url} className="muted">
+                                  {label}
+                                </span>
+                              );
+                            })}
                           </div>
                         )}
                         <div className="intel-triage-bar">
@@ -482,9 +491,16 @@ export function AdvisoriesTab({
                 return (
                   <tr key={item.cve_id}>
                     <td className="mono">
-                      <a href={item.references[0]} target="_blank" rel="noopener noreferrer">
-                        {item.cve_id}
-                      </a>
+                      {(() => {
+                        const href = safeHttpUrl(item.references[0]);
+                        return href ? (
+                          <a href={href} target="_blank" rel="noopener noreferrer">
+                            {item.cve_id}
+                          </a>
+                        ) : (
+                          item.cve_id
+                        );
+                      })()}
                     </td>
                     <td>
                       <strong>{item.vendor}</strong>

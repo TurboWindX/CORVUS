@@ -48,7 +48,8 @@ def fence(plan: Plan, evidence: Any = None) -> str:
     if lease is None:
         return ""
     plan.requested_by = f"{CROW_PREFIX}{lease.name}"
-    outside = [target for target in plan.targets if not lease.allows_target(target)]
+    checked = plan.targets or plan.requested_targets
+    outside = [target for target in checked if not lease.allows_target(target)]
     if not outside:
         return ""
     shown = ", ".join(outside[:8]) + (f" and {len(outside) - 8} more" if len(outside) > 8 else "")
@@ -88,6 +89,16 @@ class PlanDoor(dict):
         if isinstance(plan, Plan):
             fence(plan, self.evidence)
         super().__setitem__(plan_id, plan)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def setdefault(self, plan_id: str, default: Any = None) -> Any:
+        if plan_id in self:
+            return self[plan_id]
+        self[plan_id] = default
+        return default
 
 
 def install(store: Any, evidence: Any) -> None:

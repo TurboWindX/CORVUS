@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, CrowRole, ModelChoice, ProviderInfo } from "./api";
+import { api, CrowRole, ModelChoice, ProviderInfo, safeHttpUrl } from "./api";
 import { boundaryInfo, hasProviderAuth, isProviderReady, providerAuthHint, runtimeLabel } from "./assistantView";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
@@ -117,9 +117,16 @@ function OAuthCodePanel({
                 <div className="oauth-step-body">
                   <div>Open {providerLabel}&apos;s sign-in page in a new tab and approve access:</div>
                   <div className="oauth-link-row">
-                    <a className="oauth-open-btn" href={oauth.url} target="_blank" rel="noreferrer">
-                      {openLabel} ↗
-                    </a>
+                    {(() => {
+                      const href = safeHttpUrl(oauth.url);
+                      return href ? (
+                        <a className="oauth-open-btn" href={href} target="_blank" rel="noopener noreferrer">
+                          {openLabel} ↗
+                        </a>
+                      ) : (
+                        <span className="muted">Invalid sign-in URL</span>
+                      );
+                    })()}
                     <button
                       type="button"
                       className="ghost-btn"
@@ -765,9 +772,16 @@ export function AssistantProviders({
                             <div className="oauth-step-body">
                               <div>Open OpenAI&apos;s device sign-in page in a new tab:</div>
                               <div className="oauth-link-row">
-                                <a className="oauth-open-btn" href={codexOauth.url} target="_blank" rel="noreferrer">
-                                  Open OpenAI device sign-in ↗
-                                </a>
+                                {(() => {
+                                  const href = safeHttpUrl(codexOauth.url);
+                                  return href ? (
+                                    <a className="oauth-open-btn" href={href} target="_blank" rel="noopener noreferrer">
+                                      Open OpenAI device sign-in ↗
+                                    </a>
+                                  ) : (
+                                    <span className="muted">Invalid sign-in URL</span>
+                                  );
+                                })()}
                                 <button
                                   type="button"
                                   className="ghost-btn"

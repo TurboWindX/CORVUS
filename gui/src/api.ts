@@ -1353,3 +1353,14 @@ export function usePoll<T>(path: string, everyMs = 2000, enabled = true) {
 
   return { data, error, refresh };
 }
+
+/** Return a canonical http(s) URL string, or null for any other scheme (e.g. javascript:, data:). */
+export function safeHttpUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}

@@ -386,6 +386,7 @@ export function LiveGraph({
   const [surface, setSurface] = useState<"assets" | "exploration">("assets");
   const [viewMode, setViewMode] = useState<GraphViewMode>(() => loadGraphViewMode());
   const [expandedHosts, setExpandedHosts] = useState<Set<string>>(() => new Set());
+  const [freshIds, setFreshIds] = useState<Set<string>>(() => new Set());
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
 
   const toggleHost = useCallback((hostId: string) => {
@@ -405,18 +406,32 @@ export function LiveGraph({
     moved.current.clear();
   }, []);
 
-  const flow = useMemo(() => {
+  useEffect(() => {
+    if (!data) return;
     const now = Date.now();
     const first = seen.current === null;
     const known = seen.current ?? new Map<string, number>();
-    for (const node of data?.nodes ?? []) {
+    for (const node of data.nodes) {
       // what was there when the page opened is not news
       if (!known.has(node.id)) known.set(node.id, first ? 0 : now);
     }
-    if (data) seen.current = known;
-    const fresh = new Set([...known].filter(([, at]) => now - at < FRESH_MS).map(([id]) => id));
-    return layout(data ?? { nodes: [], edges: [] }, fresh, viewMode, expandedHosts, toggleHost);
-  }, [data, viewMode, expandedHosts, toggleHost]);
+    seen.current = known;
+    const nextFresh = new Set([...known].filter(([, at]) => at > 0 && now - at < FRESH_MS).map(([id]) => id));
+    setFreshIds(nextFresh);
+    if (nextFresh.size === 0) return;
+    const oldest = Math.min(...[...nextFresh].map((id) => known.get(id) ?? now));
+    const remaining = Math.max(50, FRESH_MS - (now - oldest));
+    const timer = setTimeout(() => {
+      const cutoff = Date.now();
+      setFreshIds(new Set([...known].filter(([, at]) => at > 0 && cutoff - at < FRESH_MS).map(([id]) => id)));
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [data]);
+
+  const flow = useMemo(
+    () => layout(data ?? { nodes: [], edges: [] }, freshIds, viewMode, expandedHosts, toggleHost),
+    [data, freshIds, viewMode, expandedHosts, toggleHost],
+  );
 
   useEffect(() => {
     setNodes(flow.nodes.map((node) => ({ ...node, position: moved.current.get(node.id) ?? node.position, selected: node.id === selected })));

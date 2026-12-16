@@ -190,14 +190,14 @@ class FindingService:
 
     def search(self, plan_id: str, step_id: str, text: str, limit: int = 10) -> list[str]:
         """Lines of a step's raw output containing text (case-insensitive)."""
+        if limit <= 0:
+            raise FindingError("limit must be at least 1")
         needle = text.strip().lower()
         if len(needle) < 2:
             raise FindingError("search text too short")
         lines, lowered = self._raw(plan_id, step_id).lines()
         hits = (line[:400] for line, low in zip(lines, lowered) if needle in low)
-        if limit > 0:
-            return list(islice(hits, limit))  # stop at the last line asked for
-        return list(hits)[:limit]
+        return list(islice(hits, limit))  # stop at the last line asked for
 
     # -- findings ------------------------------------------------------------
 
@@ -208,8 +208,8 @@ class FindingService:
         for item in evidence:
             plan_id, step_id = str(item.get("plan_id", "")), str(item.get("step_id", ""))
             quote = str(item.get("quote", ""))
-            if not MIN_QUOTE <= len(quote) <= MAX_QUOTE:
-                raise FindingError(f"each quote must be {MIN_QUOTE} to {MAX_QUOTE} characters")
+            if len(quote.strip()) < MIN_QUOTE or len(quote) > MAX_QUOTE:
+                raise FindingError(f"each quote must be {MIN_QUOTE} to {MAX_QUOTE} non-whitespace characters")
             entry = self._raw(plan_id, step_id)
             if quote not in entry.text:
                 raise FindingError(

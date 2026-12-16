@@ -216,14 +216,21 @@ export function Console({
   const [sending, setSending] = useState(false);
   const [customPx, setCustomPx] = useState<number | null>(null);
   const sectionRef = useRef<HTMLElement>(null);
+  const resizeCleanup = useRef<(() => void) | null>(null);
   const last = useRef(0);
   const lastThread = useRef("");
   const bottom = useRef<HTMLDivElement>(null);
   const busy = state?.busy ?? false;
+  const MAX_CONSOLE_EVENTS = 800;
+
+  useEffect(() => () => {
+    resizeCleanup.current?.();
+  }, []);
 
   const startResize = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    resizeCleanup.current?.();
     const startY = event.clientY;
     const startH = sectionRef.current?.getBoundingClientRect().height ?? 320;
     const parentH = sectionRef.current?.parentElement?.getBoundingClientRect().height ?? window.innerHeight;
@@ -232,12 +239,16 @@ export function Console({
       const next = Math.round(Math.max(150, Math.min(parentH * 0.82, startH + (startY - e.clientY))));
       setCustomPx(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      if (resizeCleanup.current === cleanup) resizeCleanup.current = null;
     };
+    resizeCleanup.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const refresh = useCallback(async () => {
@@ -248,7 +259,7 @@ export function Console({
         last.current = 0;
         const full = await api<AssistantState>("/assistant?after=0");
         setState(full);
-        setEvents(full.events ?? []);
+        setEvents((full.events ?? []).slice(-MAX_CONSOLE_EVENTS));
         last.current = full.last_seq ?? 0;
         return;
       }
@@ -258,10 +269,12 @@ export function Console({
       if ((next.last_seq ?? 0) < last.current) {
         // a new conversation was started: what we hold is the old one
         last.current = next.last_seq ?? 0;
-        setEvents(fresh);
+        setEvents(fresh.slice(-MAX_CONSOLE_EVENTS));
       } else if (fresh.length) {
         last.current = fresh[fresh.length - 1].seq;
-        setEvents((held) => [...held, ...fresh.filter((event) => !held.some((old) => old.seq === event.seq))]);
+        setEvents((held) =>
+          [...held, ...fresh.filter((event) => !held.some((old) => old.seq === event.seq))].slice(-MAX_CONSOLE_EVENTS),
+        );
       }
     } catch (err) {
       setState({ configured: true, reachable: false, problem: (err as Error).message, busy: false, events: [] });

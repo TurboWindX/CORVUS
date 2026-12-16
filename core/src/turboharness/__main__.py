@@ -9,6 +9,26 @@ import uvicorn
 from .settings import Settings
 
 
+def _set_ctl_sock_mode(sock_path, core_gid: int = 10001) -> None:
+    """Restrict a gate control socket to root + core's group (0o660) whenever the socket
+    already inherited a non-root group (from a setgid 2750 root:10001 mount) or can be
+    chgrp'd to core's group. Fall back to 0o666 only on legacy root:root volumes where the
+    gate container lacks CAP_CHOWN so core (uid 10001) is not locked out."""
+    import os
+
+    try:
+        gid = sock_path.stat().st_gid
+    except OSError:
+        return
+    if gid == 0 and hasattr(os, "chown"):
+        try:
+            os.chown(sock_path, -1, core_gid)
+            gid = sock_path.stat().st_gid
+        except OSError:
+            pass
+    os.chmod(sock_path, 0o660 if gid != 0 else 0o666)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="turboharness")
     parser.add_argument(
@@ -57,7 +77,7 @@ def main() -> None:
                 async def _chmod_sock() -> None:
                     for _ in range(50):
                         if sock_path.exists():
-                            os.chmod(sock_path, 0o666)  # private core <-> gate volume (never mounted on runner)
+                            _set_ctl_sock_mode(sock_path)
                             return
                         await asyncio.sleep(0.1)
 
@@ -104,7 +124,7 @@ def main() -> None:
                 async def _open_sock() -> None:
                     for _ in range(50):
                         if ctl_path.exists():
-                            os.chmod(ctl_path, 0o666)  # core is another uid; the volume is core's and this gate's only
+                            _set_ctl_sock_mode(ctl_path)
                             return
                         await asyncio.sleep(0.1)
 
