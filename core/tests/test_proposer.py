@@ -15,6 +15,24 @@ def test_nudge_token_rejects_untrusted_prose_and_multiline_input():
         assert Proposer._safe_token(value, "safe") == "safe"
 
 
+def test_objective_nudge_uses_only_validated_labels_and_status(tmp_path):
+    scheduler = Fixture(tmp_path).scheduler
+    scheduler.harness.objective = lambda: {
+        "domains": [
+            {"domain": "ok.example", "domain_admin": True},
+            {"domain": "untrusted label", "domain_admin": True},
+            {"domain": "more\nuntrusted text", "domain_admin": False},
+        ],
+        "line": "Objective not reached: untrusted label and more untrusted text",
+    }
+    lines = []
+    scheduler._objective(lines)
+    scheduler._objective(lines)
+    assert len(lines) == 1
+    assert "ok.example" in lines[0] and "not yet" in lines[0]
+    assert "untrusted" not in lines[0] and "\n" not in lines[0]
+
+
 class Fixture:
     def __init__(self, path, **options):
         self.now = 100.0

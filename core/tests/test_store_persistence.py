@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +19,7 @@ import pytest
 import turboharness.store as store_module
 from turboharness.evidence.log import EvidenceLog
 from turboharness.findings import RACY_NS, FindingError, FindingService, RawCache
-from turboharness.models import Plan, PlanStatus, StepState, StepStatus, Transport
+from turboharness.models import CoverageEntry, Plan, PlanStatus, StepState, StepStatus, Transport
 from turboharness.store import Store, StoreError, atomic_write_text
 
 
@@ -138,6 +139,106 @@ def test_replace_gives_up_and_leaves_the_file_as_it_was(tmp_path, monkeypatch):
         atomic_write_text(target, "new")
     assert len(calls) == store_module._REPLACE_ATTEMPTS
     assert target.read_text(encoding="utf-8") == "old" and temporary_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("initial", ["empty", "populated", "legacy"])
+def test_stale_writer_cannot_publish_old_shutdown_state_or_duplicate_coverage(tmp_path, initial):
+    path = tmp_path / "state.json"
+    if initial != "empty":
+        seed = saved(tmp_path)
+        if initial == "legacy":
+            with sqlite3.connect(seed.db_path) as db:
+                db.execute("DELETE FROM meta WHERE key='store_revision'")
+    current = Store(path)
+    stale = Store(path)
+    entry = CoverageEntry(plan="p", step="s", check="fixture", targets=[], profile="test",
+                          at=datetime.now(timezone.utc))
+    current.kill_switch = True
+    current.shutdown_errors = ["jobs"]
+    current.coverage.append(entry)
+    current.save()
+    committed = path.read_bytes()
+
+    stale.coverage.append(entry)
+    stale.hosts["stale"] = {"state": "old"}
+    with pytest.raises(StoreError, match="stale"):
+        stale.save()
+    assert path.read_bytes() == committed
+    fresh = Store(path)
+    assert fresh.kill_switch and fresh.shutdown_errors == ["jobs"]
+    assert fresh.coverage == [entry] and not fresh.hosts
+    fresh.usage["turns"] = 1
+    fresh.save()
+    assert Store(path).usage["turns"] == 1
+
+
+def test_sql_rollback_does_not_advance_the_writer_revision(tmp_path):
+    store = saved(tmp_path)
+    before = store.path.read_bytes()
+    store.kill_switch = True
+    store.hosts["fixture"] = {"state": "new"}
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("CREATE TRIGGER reject BEFORE INSERT ON hosts BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="fixture"):
+            store.save()
+        assert store.path.read_bytes() == before and not Store(store.path).kill_switch
+        db.execute("DROP TRIGGER reject")
+    store.save()
+    assert Store(store.path).kill_switch and Store(store.path).hosts == store.hosts
+
+
+def test_noop_save_does_not_invalidate_another_handle(tmp_path):
+    current = saved(tmp_path)
+    other = Store(current.path)
+    current.save()
+    other.kill_switch = True
+    other.save()
+    assert Store(current.path).kill_switch
+
+
+def test_newer_commit_owns_the_mirror_between_sql_commit_and_rename(tmp_path, monkeypatch):
+    first = saved(tmp_path)
+    first.usage["turns"] = 1
+    check = first._lock_revision
+    checks = 0
+
+    def interleave(conn):
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            # The first SQL commit is durable, but its JSON snapshot has not been published.
+            second = Store(first.path)
+            assert second.usage["turns"] == 1
+            second.kill_switch = True
+            second.shutdown_errors = ["jobs"]
+            second.save()
+        return check(conn)
+
+    monkeypatch.setattr(first, "_lock_revision", interleave)
+    first.save()
+    assert checks == 2
+    mirror = json.loads(first.path.read_text(encoding="utf-8"))
+    assert mirror["kill_switch"] and mirror["shutdown_errors"] == ["jobs"]
+    assert Store(first.path).kill_switch
+    with pytest.raises(StoreError, match="stale"):
+        first.save()
+
+
+def test_mirror_retry_after_committed_sql_does_not_duplicate_coverage(tmp_path, monkeypatch):
+    store = saved(tmp_path)
+    store.coverage.append(CoverageEntry(plan="p", step="s", check="fixture", targets=[],
+                                        profile="test", at=datetime.now(timezone.utc)))
+
+    def fail(*args):
+        raise OSError("mirror unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "atomic_write_text", fail)
+        with pytest.raises(OSError, match="mirror unavailable"):
+            store.save()
+    store.save()
+    assert Store(store.path).coverage == store.coverage
+    assert len(json.loads(store.path.read_bytes())["coverage"]) == 1
 
 
 # -- restart after a crash ---------------------------------------------------

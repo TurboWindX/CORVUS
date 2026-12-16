@@ -240,12 +240,18 @@ class DnsRule:
 
     allowed: where port 53 may go on the egress adapter: the engagement's resolvers and the
     in-scope networks.
-    closed: the resolvers the namespace had before, dropped by address while the engagement's
-    are the ones in use.
+    closed: the resolvers the namespace had before, dropped by address for every process while
+    the engagement's resolvers are active.
+    closed_for_non_gate: the resolvers the namespace had before, dropped by address for every
+    non-gate group (`meta skgid != 0`, i.e., `runner`, `pivot-ssh`, `ligolo-proxy`) while the
+    engagement's resolvers are held but temporarily unavailable (tunnel down, off-route, or
+    unreadable scope) — letting `gate` (gid 0) resolve a VPN remote hostname without reopening
+    `127.0.0.11` to `runner`.
     """
 
     allowed: tuple[str, ...] = ()
     closed: tuple[str, ...] = ()
+    closed_for_non_gate: tuple[str, ...] = ()
 
 
 def _lookups_through(iface: str, allowed: tuple[str, ...]) -> list[str]:
@@ -324,6 +330,11 @@ def ruleset(
         for address in sorted(dns.closed):
             ip = ipaddress.ip_address(address)
             lines.append(f'    oifname "lo" {"ip" if ip.version == 4 else "ip6"} daddr {ip} counter name blocked drop')
+        for address in sorted(set(dns.closed_for_non_gate) - set(dns.closed)):
+            ip = ipaddress.ip_address(address)
+            lines.append(
+                f'    oifname "lo" meta skgid != 0 {"ip" if ip.version == 4 else "ip6"} daddr {ip} counter name blocked drop'
+            )
         lines += [f'    oifname "lo" {proto} dport 53 counter name blocked drop' for proto in ("udp", "tcp")]
     lines.append('    oifname "lo" accept')
     names = ", ".join(f'"{_ifname(name)}"' for name in tunnels)
@@ -711,6 +722,7 @@ def _blocked_now() -> int:
 # -- name lookups ------------------------------------------------------------
 
 RESOLV_MARK = "# written by the TurboHarness gate"
+_DOCKER_RESOLVER = "127.0.0.11"
 
 
 def _dns_question(name: str, ident: int) -> bytes:
@@ -870,7 +882,13 @@ class Resolver:
 
     def release(self) -> str:
         """Put the file back as it was before the gate wrote to it. Returns the problem, if any."""
-        if not self.held():
+        now = self._read()
+        if now is None:
+            # A missing mount is not proof that Docker restored the file. Keep
+            # any saved original for retry. With no original there is nothing to release.
+            self._recall()
+            return f"cannot read {self.path}" if self.before is not None else ""
+        if not now.startswith(RESOLV_MARK):
             self.before = None
             with contextlib.suppress(OSError):
                 self.keep.unlink(missing_ok=True)
@@ -899,6 +917,15 @@ class Resolver:
                 with contextlib.suppress(ValueError):
                     out.append(str(ipaddress.ip_address(words[1].split("%", 1)[0])))
         return out
+
+    def protected_loopbacks(self) -> tuple[str, ...]:
+        """Deny Docker's resolver even when the original file or its backup is lost.
+
+        This fallback is only for blocking. Never bootstrap DNS from an assumed address.
+        """
+        addresses = {s for s in self.servers_before() if ipaddress.ip_address(s).is_loopback}
+        addresses.add(_DOCKER_RESOLVER)
+        return tuple(sorted(addresses))
 
     def lookup(self, name: str) -> list[str]:
         """For the gate's own question (where is the first VPN?): asked of the resolvers from
@@ -1407,13 +1434,13 @@ class Gate:
         interface: the egress adapter when it may be used, else None. Never a reason for nothing
         to leave: an engagement whose resolvers cannot be asked still works by address."""
         state: dict = {"servers": [], "applied": False, "source": "", "problem": "", "left_out": []}
-        if scope is None:  # the engagement file cannot be read: what the gate holds stays shut
-            if not self.resolver.held():
-                return None, state
+        if scope is None:  # Unknown policy must also fail closed on the first refresh.
             state["problem"] = self.resolver.hold([], "") or "the scope file cannot be read, so no name is looked up"
-            return DnsRule(), state
+            return DnsRule(closed_for_non_gate=self.resolver.protected_loopbacks()), state
         if not egress.dns:
             state["problem"] = self.resolver.release()
+            if state["problem"]:
+                return DnsRule(closed_for_non_gate=self.resolver.protected_loopbacks()), state
             return None, state
         if egress.dns == ["profile"]:
             last = order[-1]
@@ -1455,8 +1482,14 @@ class Gate:
         elif not usable:
             problem = f"no resolver is routed through {interface}"
         state.update(servers=usable, applied=bool(usable), problem=problem, left_out=left_out)
-        closed = [s for s in self.resolver.servers_before() if ipaddress.ip_address(s).is_loopback] if usable else []
-        return DnsRule(allowed=(*scope.config.in_scope.cidrs, *approved), closed=tuple(closed)), state
+        loopback_before = self.resolver.protected_loopbacks()
+        closed = loopback_before if usable else ()
+        closed_for_non_gate = () if usable else loopback_before
+        return DnsRule(
+            allowed=(*scope.config.in_scope.cidrs, *approved),
+            closed=closed,
+            closed_for_non_gate=closed_for_non_gate,
+        ), state
 
     def _refresh(self) -> dict:
         self.engagement_dir = resolve_engagement_dir(self.settings)

@@ -1,9 +1,11 @@
 import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from turboharness.findings import FindingError
-from turboharness.models import FindingStatus
+from turboharness.findings import FindingError, FindingService
+from turboharness.models import FindingStatus, StepStatus
 from turboharness.service import Harness
 from turboharness.tools.nmap import NmapRequest, PortRange, Profile, build_argv
 
@@ -211,6 +213,26 @@ def _axes(**over) -> dict:
     }
     base.update(over)
     return base
+
+
+@pytest.mark.parametrize("stamp", ["missing", "plan_only", "naive", "equal", "older"])
+def test_retest_requires_verifiable_step_completion(tmp_path, stamp):
+    filed = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    later = filed.replace(day=3)
+    finished = {"missing": None, "plan_only": None, "naive": later.replace(tzinfo=None),
+                "equal": filed, "older": filed.replace(day=1)}[stamp]
+    step = SimpleNamespace(id="sample", status=StepStatus.done, finished=finished)
+    plan = SimpleNamespace(steps=[step], finished=None if stamp == "missing" else later)
+    service = FindingService(SimpleNamespace(plans={"fixture": plan}), None, tmp_path)
+    quote = "synthetic observation with a known source"
+    (tmp_path / "fixture").mkdir()
+    (tmp_path / "fixture" / "sample.txt").write_text(quote, encoding="utf-8")
+    evidence = [{"plan_id": "fixture", "step_id": "sample", "quote": quote}]
+    assert service._verify_evidence(evidence)  # original evidence need not be a retest
+    with pytest.raises(FindingError, match="retest evidence"):
+        service._verify_evidence(evidence, after=filed)
+    step.finished = later
+    assert service._verify_evidence(evidence, after=filed)
 
 
 def test_retest_is_evidence_bound_and_argues_every_axis(settings, runner):

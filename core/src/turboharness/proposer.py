@@ -920,14 +920,22 @@ class Proposer:
             objective = self.harness.objective()
         except Exception:  # never let the count break a nudge
             return
-        reached = {row["domain"] for row in objective.get("domains", []) if row.get("domain_admin")}
+        domains = objective.get("domains", [])
+        reached = {row["domain"] for row in domains if row.get("domain_admin")}
         new = sorted(reached - set(self._announced))
         if not new:
             return
         self._announced = sorted(set(self._announced) | reached)
         self._save()
         safe_domains = [self._safe_token(d, "the domain") for d in new]
-        safe_line = re.sub(r"[\x00-\x1f\x7f]+", " ", str(objective.get("line") or "")).strip()[:240]
+        # The display line contains raw collection labels, including unreached domains.
+        status = "reached" if all(row.get("domain_admin") for row in domains) else "not reached"
+        labels = (
+            f"{self._safe_token(row.get('domain'), 'the domain')}: "
+            f"{'domain admin' if row.get('domain_admin') else 'not yet'}"
+            for row in domains
+        )
+        safe_line = (f"Objective {status}: " + "; ".join(labels))[:240]
         sentences.append(
             "The harness counts the objective as reached for " + ", ".join(safe_domains) + " (" + safe_line + "). "
             "Stop proposing plans for " + ("that domain" if len(safe_domains) == 1 else "those domains") + " and write the "

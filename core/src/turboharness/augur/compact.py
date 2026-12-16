@@ -29,9 +29,10 @@ import re
 from typing import Any
 
 _PRUNED_MARKER = "[pruned stale tool output"
-# The least a clipped tool output is cut down to, in characters, the note included.
-_CLIP_FLOOR = 256
+_CLIP_MARKER = "[clipped tool output]"
+_CLIP_FLOOR = len(_CLIP_MARKER)
 _FENCE_TAG_RE = re.compile(r"<<(/?)data:([A-Za-z0-9_-]{1,64})>>")
+_MAX_TAG = len("<</data:>>") + 64
 
 
 def estimate_history_bytes(messages: list[dict[str, Any]]) -> int:
@@ -120,61 +121,49 @@ def micro_compact(
     return out, pruned
 
 
-def _clip(body: str, limit: int) -> str:
-    """`body` cut down to `limit` characters at most: its head and its tail, with a note between.
+def _framed_edge(body: str, budget: int, *, tail: bool) -> str:
+    """Read from one end, reserving space for the matching tag at every open fence."""
+    # Include a tag straddling the cut, without scanning the discarded middle.
+    if tail:
+        matches = reversed(list(_FENCE_TAG_RE.finditer(body, max(0, len(body) - budget - _MAX_TAG))))
+    else:
+        matches = _FENCE_TAG_RE.finditer(body, 0, budget + _MAX_TAG)
+    pending: list[str] = []
+    for match in matches:
+        start = len(body) - match.end() if tail else match.start()
+        if start >= budget:
+            break
+        # Reading backwards, a closing tag starts a frame and reserves its opener.
+        is_close = bool(match[1])
+        if is_close == tail:
+            partner = f"<<data:{match[2]}>>" if tail else f"<</data:{match[2]}>>"
+            if start + len(match[0]) + len(partner) > budget:
+                budget = start
+                break
+            pending.append(partner)
+            budget -= len(partner)
+        else:
+            if not pending or pending.pop() != match[0]:
+                return ""  # Never carry a malformed fragment across the cut.
+            budget += len(match[0])
+    if tail:
+        return "".join(pending) + body[len(body) - budget:]
+    return body[:budget] + "".join(reversed(pending))
 
-    Head and tail both stay because a tool output opens and closes the frame around what a target
-    sent; a cut that kept the head alone would leave that frame open. Any `<<data:ID>>...<</data:ID>>`
-    nonce fences crossed by the cut are closed before the clipping note and reopened after it so
-    fences never split mid-tag or cross-pair two distinct nonces."""
+
+def _clip(body: str, limit: int) -> str:
+    """Keep at most limit characters, including the clipping note and all fence tags."""
     if len(body) <= limit:
         return body
     note = f"\n[... clipped tool output: {len(body)} chars before clipping; re-query via MCP if needed ...]\n"
-    room = max(0, limit - len(note))
-    head_len = room - room // 3
-    tail_len = room - head_len
-
-    if "<<data:" not in body and "<</data:" not in body:
-        return body[:head_len] + note + (body[-tail_len:] if tail_len else "")
-
-    tags = list(_FENCE_TAG_RE.finditer(body))
-    head_end = head_len
-    tail_start = len(body) - tail_len if tail_len else len(body)
-    for m in tags:
-        if m.start() < head_end < m.end():
-            head_end = m.start()
-        if m.start() < tail_start < m.end():
-            tail_start = m.end()
-    if tail_start < head_end:
-        tail_start = len(body)
-
-    head_str = body[:head_end]
-    tail_str = body[tail_start:] if tail_start < len(body) else ""
-
-    open_head: list[str] = []
-    for m in _FENCE_TAG_RE.finditer(head_str):
-        is_close, tid = bool(m.group(1)), m.group(2)
-        if not is_close:
-            open_head.append(tid)
-        elif tid in open_head:
-            idx = len(open_head) - 1 - open_head[::-1].index(tid)
-            del open_head[idx]
-
-    open_tail: list[str] = []
-    unmatched_close_tail: list[str] = []
-    for m in _FENCE_TAG_RE.finditer(tail_str):
-        is_close, tid = bool(m.group(1)), m.group(2)
-        if not is_close:
-            open_tail.append(tid)
-        elif tid in open_tail:
-            idx = len(open_tail) - 1 - open_tail[::-1].index(tid)
-            del open_tail[idx]
-        else:
-            unmatched_close_tail.append(tid)
-
-    close_bridge = "".join(f"<</data:{tid}>>" for tid in reversed(open_head))
-    open_bridge = "".join(f"<<data:{tid}>>" for tid in unmatched_close_tail)
-    return head_str + close_bridge + note + open_bridge + tail_str
+    if limit < len(note):
+        return _CLIP_MARKER if limit >= _CLIP_FLOOR else ""
+    room = limit - len(note)
+    if "<<data:" in body or "<</data:" in body:
+        half = room // 2
+        return _framed_edge(body, room - half, tail=False) + note + _framed_edge(body, half, tail=True)
+    tail = room // 3
+    return body[:room - tail] + note + (body[-tail:] if tail else "")
 
 
 def _clip_tool_outputs(messages: list[dict[str, Any]], max_bytes: int) -> list[dict[str, Any]]:
@@ -245,9 +234,9 @@ def hard_compact(
     optional `deterministic_brief` (built by `core` from `resume_brief` + `exploration_summary`)
     is prepended as a balanced user/assistant pair so turn alternation stays valid on all wires.
 
-    A history at or below `max_bytes` is returned as it is. The result fits `max_bytes`, the
-    brief included, whenever what the operator and the model wrote in the newest turn leaves
-    room for it: tool outputs that are still too large are clipped (see the module's text).
+    A history at or below `max_bytes` is returned as it is. Omit an optional brief that
+    cannot fit. The newest turn's operator and model text, call IDs and explicit omission
+    markers are retained even when that minimum exceeds the budget.
     """
     if estimate_history_bytes(messages) <= max_bytes:
         return messages, 0
@@ -266,8 +255,17 @@ def hard_compact(
         return _clip_tool_outputs(working, max_bytes), 0
 
     brief = deterministic_brief.strip()
-    # The brief is part of what is sent: its room is taken off before the turns are counted.
-    room = max(0, max_bytes - (estimate_history_bytes(_brief_pair(len(turns), brief)) if brief else 0))
+    # Reserve the brief only if the newest turn can coexist with it. Otherwise an
+    # oversized refresh would needlessly evict older turns and still exceed the budget.
+    if brief:
+        newest = sanitize_for_provider_switch(turns[-1])
+        minimum = _clip_tool_outputs(newest, 0)
+        if estimate_history_bytes(_brief_pair(len(turns) - 1, brief) + minimum) > max_bytes:
+            brief = ""
+    # Joining two JSON arrays replaces the inner brackets with one comma.
+    room = max_bytes
+    if brief:
+        room -= estimate_history_bytes(_brief_pair(len(turns) - 1, brief)) - 1
 
     keep = max(1, min(keep_recent_turns, len(turns)))
     dropped = 0
@@ -280,7 +278,6 @@ def hard_compact(
 
     # Strip provider-specific thinking blocks across the compaction boundary.
     compacted = sanitize_for_provider_switch([m for t in turns for m in t])
-    compacted = _clip_tool_outputs(compacted, room if (brief and dropped > 0) else max_bytes)
-    if brief and dropped > 0:
+    if brief and dropped:
         compacted = _brief_pair(dropped, brief) + compacted
-    return compacted, dropped
+    return _clip_tool_outputs(compacted, max_bytes), dropped

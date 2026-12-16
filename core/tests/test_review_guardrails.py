@@ -986,3 +986,89 @@ def test_pivot_tun_packet_rejects_short_ipv4_ihl():
     raw_ihl0 = struct.pack("!BBHHHBBH4s4s", 0x40, 0, 40, 0, 0, 64, 6, 0, b"\x0a\x00\x00\x01", b"\x0a\x00\x00\x02") + (b"\x00" * 20)
     with pytest.raises(ValueError, match="IPv4 header length"):
         Packet(raw_ihl0)
+
+
+def test_dns_closed_for_non_gate_keeps_runner_off_host_resolver_when_tunnel_drops(tmp_path):
+    from pathlib import Path
+
+    import yaml
+
+    from turboharness.egress import DnsRule, Gate, ruleset
+    from turboharness.policy.scope import ScopeConfig, ScopeEngine
+    from turboharness.settings import Settings
+
+    # ruleset emits meta skgid != 0 drop BEFORE oifname "lo" accept
+    rules = ruleset(None, "10.213.250.0/29", dns=DnsRule(closed_for_non_gate=("127.0.0.11",)))
+    lines = [line.strip() for line in rules.splitlines()]
+    non_gate_drop = 'oifname "lo" meta skgid != 0 ip daddr 127.0.0.11 counter name blocked drop'
+    assert non_gate_drop in lines
+    assert lines.index(non_gate_drop) < lines.index('oifname "lo" accept')
+    assert 'oifname "lo" ip daddr 127.0.0.11 counter name blocked drop' not in lines
+
+    # Gate._lookups keeps 127.0.0.11 closed for non-gate processes when tunnel drops or scope is unreadable
+    resolv = tmp_path / "resolv.conf"
+    resolv.write_text("nameserver 127.0.0.11\n", encoding="utf-8")
+    eng = tmp_path / "eng"
+    eng.mkdir()
+    (eng / "scope.yaml").write_text(
+        "engagement: t\negress:\n  adapter: wg0\n  dns: [10.2.10.11]\nin_scope:\n  cidrs: [10.2.10.0/24]\n",
+        encoding="utf-8",
+    )
+    gate = Gate(Settings(engagement_dir=eng), run_dir=tmp_path / "run", resolv_conf=resolv)
+    scope = ScopeEngine(ScopeConfig(engagement="t", in_scope={"cidrs": ["10.2.10.0/24"]}, egress={"adapter": "wg0", "dns": ["10.2.10.11"]}))
+    dns_rule, _ = gate._lookups(scope.config.egress, scope, [], interface=None)
+    assert dns_rule is not None
+    assert dns_rule.closed == ()
+    assert dns_rule.closed_for_non_gate == ("127.0.0.11",)
+
+    unreadable_rule, _ = gate._lookups(scope.config.egress, None, [], interface=None)
+    assert unreadable_rule is not None
+    assert unreadable_rule.closed_for_non_gate == ("127.0.0.11",)
+
+    # compose.yaml pins runner to non-zero GID 10002 with no CAP_SETGID and no-new-privileges
+    compose_path = Path(__file__).resolve().parents[2] / "compose.yaml"
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    runner_svc = compose["services"]["runner"]
+    assert runner_svc["user"] == "0:10002"
+    assert "ALL" in runner_svc["cap_drop"]
+    assert "SETGID" not in (runner_svc.get("cap_add") or [])
+    assert "no-new-privileges:true" in runner_svc["security_opt"]
+
+
+def test_store_save_is_incremental_and_preserves_coverage_seq(tmp_path):
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from turboharness.models import CoverageEntry
+    from turboharness.store import Store
+
+    path = tmp_path / "state.json"
+    store = Store(path)
+    now = datetime.now(timezone.utc)
+    store.hosts["10.0.0.1"] = {"address": "10.0.0.1", "state": "up", "last_seen": now.isoformat()}
+    store.hosts["10.0.0.2"] = {"address": "10.0.0.2", "state": "up", "last_seen": now.isoformat()}
+    store.coverage.append(CoverageEntry(plan="p1", step="s1", check="host_discovery", targets=["10.0.0.0/24"], profile="fast", at=now))
+    store.coverage.append(CoverageEntry(plan="p1", step="s2", check="port_scan", targets=["10.0.0.1/32"], profile="fast", at=now))
+    store.save()
+
+    with sqlite3.connect(store.db_path) as conn:
+        max_seq_before = conn.execute("SELECT MAX(seq) FROM coverage").fetchone()[0]
+    assert max_seq_before == 2
+
+    # Repeated saves with host updates/deletes and 1 new coverage entry only insert the 1 new coverage row
+    store.hosts["10.0.0.1"]["state"] = "down"
+    del store.hosts["10.0.0.2"]
+    store.save()
+    store.save()
+    store.coverage.append(CoverageEntry(plan="p2", step="s1", check="service_scan", targets=["10.0.0.1/32"], profile="fast", at=now))
+    store.save()
+    store.save()
+
+    with sqlite3.connect(store.db_path) as conn:
+        max_seq_after = conn.execute("SELECT MAX(seq) FROM coverage").fetchone()[0]
+        cov_count = conn.execute("SELECT COUNT(*) FROM coverage").fetchone()[0]
+    assert cov_count == 3 and max_seq_after == 3
+
+    reloaded = Store(path)
+    assert set(reloaded.hosts) == {"10.0.0.1"} and reloaded.hosts["10.0.0.1"]["state"] == "down"
+    assert len(reloaded.coverage) == 3 and reloaded.coverage[-1].plan == "p2"

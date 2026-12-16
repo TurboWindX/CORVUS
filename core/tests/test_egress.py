@@ -1059,6 +1059,67 @@ def test_names_are_asked_through_the_adapter_or_not_at_all(tmp_path, monkeypatch
     assert resolv.read_bytes() == DOCKER_RESOLV.encode()
 
 
+def test_unreadable_scope_on_first_refresh_protects_dns_until_valid_policy(tmp_path, monkeypatch):
+    kernel = Kernel()
+    _client_vpn(kernel)
+    gate, engagement, resolv = _gate(tmp_path, monkeypatch, kernel, "egress: [")
+    state = gate.refresh()
+    assert "scope file unreadable" in state["problem"] and state["dns"]["problem"]
+    assert _servers(resolv) == []
+    rules = _rules(kernel)
+    block = 'oifname "lo" meta skgid != 0 ip daddr 127.0.0.11 counter name blocked drop'
+    assert rules.index(block) < rules.index('oifname "lo" accept')
+    (engagement / "scope.yaml").write_text("engagement: restored\n", encoding="utf-8")
+    assert not gate.refresh()["dns"]["problem"]
+    assert resolv.read_bytes() == DOCKER_RESOLV.encode()
+    assert block not in _rules(kernel)
+
+
+@pytest.mark.parametrize("case", ["missing_file", "lost_history", "active", "release_failed"])
+def test_dns_restrictions_survive_incomplete_resolver_state(tmp_path, monkeypatch, case):
+    from turboharness.egress import Gate
+
+    kernel = Kernel()
+    _client_vpn(kernel)
+    first, engagement, resolv = _gate(tmp_path, monkeypatch, kernel, TUN_SCOPE)
+    assert first.refresh()["dns"]["applied"]
+    # Restart with a fresh runtime directory and no copy of the original resolver.
+    gate = Gate(first.settings, run_dir=tmp_path / "restart", resolv_conf=resolv)
+    gate.pivots = NoPivots()
+    if case == "missing_file":
+        resolv.unlink()
+    if case == "release_failed":
+        (engagement / "scope.yaml").write_text("engagement: restored\n", encoding="utf-8")
+    if case == "lost_history":
+        kernel.links["tun0"]["up"] = False
+    state = gate.refresh()
+    assert state["dns"]["applied"] == (case == "active")
+    if case != "active":
+        assert state["dns"]["problem"]
+    rules = _rules(kernel)
+    group = "" if case == "active" else "meta skgid != 0 "
+    block = f'oifname "lo" {group}ip daddr 127.0.0.11 counter name blocked drop'
+    assert rules.index(block) < rules.index('oifname "lo" accept')
+
+
+def test_missing_resolver_during_release_keeps_backup_for_retry(tmp_path, monkeypatch):
+    kernel = Kernel()
+    _client_vpn(kernel)
+    gate, engagement, resolv = _gate(tmp_path, monkeypatch, kernel, TUN_SCOPE)
+    assert gate.refresh()["dns"]["applied"]
+    held = resolv.read_bytes()
+    resolv.unlink()
+    (engagement / "scope.yaml").write_text("engagement: restored\n", encoding="utf-8")
+    assert "cannot read" in gate.refresh()["dns"]["problem"]
+    assert gate.resolver.keep.read_bytes() == DOCKER_RESOLV.encode()
+    block = 'oifname "lo" meta skgid != 0 ip daddr 127.0.0.11 counter name blocked drop'
+    assert block in _rules(kernel)
+    resolv.write_bytes(held)
+    assert not gate.refresh()["dns"]["problem"]
+    assert resolv.read_bytes() == DOCKER_RESOLV.encode()
+    assert block not in _rules(kernel)
+
+
 def test_an_engagement_that_names_no_resolver_changes_nothing(tmp_path, monkeypatch):
     kernel = Kernel()
     _client_vpn(kernel)
@@ -1174,7 +1235,8 @@ def test_the_first_vpn_is_found_without_the_resolver_file_the_gate_holds(tmp_pat
     state = gate.refresh()
     assert state["chain"][0]["state"] == "failed" and "closed while the engagement's are in use" in state["chain"][0]["problem"]
     assert through_the_file == ["ludus.example.net"] and by_the_gate == [] and _servers(resolv) == []
-    assert "127.0.0.11" not in kernel.table  # ... and the same round opens them for the gate
+    assert 'oifname "lo" ip daddr 127.0.0.11 counter name blocked drop' not in _rules(kernel)
+    assert 'oifname "lo" meta skgid != 0 ip daddr 127.0.0.11 counter name blocked drop' in _rules(kernel)  # open for gate (gid 0) alone, shut for runner
     # the next round asks them, by address and not through the file
     state = gate.refresh()
     assert by_the_gate == ["127.0.0.11"] and through_the_file == ["ludus.example.net"]

@@ -190,6 +190,10 @@ services:
 
   runner:
     build: { <<: *build, target: runner }
+    # Keeps uid 0 for CAP_NET_RAW (nmap, Responder) and volume ownership, while gid 10002 with
+    # CAP_SETGID dropped + no-new-privileges keeps runner separated from gate (gid 0) in nftables
+    # (`meta skgid != 0`), so gate can resolve VPN remotes via 127.0.0.11 without reopening it to runner.
+    user: "0:10002"
     environment:
       TH_ENGAGEMENT_DIR: /engagement
       TH_ENGAGEMENTS_DIR: /engagements

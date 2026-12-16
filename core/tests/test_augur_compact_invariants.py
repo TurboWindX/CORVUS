@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import random
+import re
 from typing import Any
 
 import pytest
@@ -27,7 +28,7 @@ from turboharness.augur import (
     run_turn,
     split_turns,
 )
-from turboharness.augur.compact import _CLIP_FLOOR
+from turboharness.augur.compact import _CLIP_FLOOR, _brief_pair, _clip
 
 SEEDS = range(120)
 # The two tests that try every setting on every thread take half of them: a few seconds each.
@@ -278,12 +279,21 @@ def test_hard_compact_keeps_whole_turns_and_every_pair(seed: int) -> None:
                 assert _problems(out) == [], label
 
                 body = out
-                if with_brief and dropped:
+                if with_brief and dropped and "state refresh" in out[0]["content"]:
                     assert [m["role"] for m in out[:2]] == ["user", "assistant"], label
                     assert brief in out[0]["content"] and f"dropping {dropped} older turn(s)" in out[0]["content"]
                     assert "not a model summary" in out[0]["content"]
                     body = out[2:]
-                elif not dropped:
+                elif with_brief and dropped:
+                    # Dropping the refresh is allowed only when it cannot fit alongside
+                    # the newest turn, even with all large tool results reduced to markers.
+                    minimum = copy.deepcopy(turns[-1])
+                    for msg in minimum:
+                        msg.pop("thinking_blocks", None)
+                        if msg["role"] == "tool" and len(msg["content"] or "") > _CLIP_FLOOR:
+                            msg["content"] = "[clipped tool output]"
+                    assert estimate_history_bytes(_brief_pair(len(turns) - 1, brief) + minimum) > budget, label
+                else:
                     assert not any("state refresh" in str(m.get("content")) for m in out), label
 
                 # what is left is the newest turns, whole: the same messages as the end of the
@@ -301,7 +311,7 @@ def test_hard_compact_keeps_whole_turns_and_every_pair(seed: int) -> None:
                         continue
                     text = new["content"]
                     assert isinstance(old["content"], str) and len(text) < len(old["content"]), label
-                    if not text.startswith("[pruned stale tool output"):
+                    if text != "[clipped tool output]" and not text.startswith("[pruned stale tool output"):
                         assert "clipped tool output" in text, label
                         head, _, tail = text.partition("\n[... clipped tool output")
                         assert old["content"].startswith(head), label
@@ -396,6 +406,48 @@ def test_hard_compact_does_not_touch_what_the_operator_wrote() -> None:
     assert dropped == 1
     assert out == history[2:]
     assert _problems(out) == []
+
+
+def test_clip_reserves_space_for_nested_markers() -> None:
+    start = "<<data:outer>><<data:inner>>"
+    end = "<</data:inner>><</data:outer>>"
+    text = start + "x" * 600 + end
+    clipped = _clip(text, 240)
+    assert end + "\n[... clipped tool output" in clipped
+    assert "...]\n" + start in clipped
+    assert len(clipped) <= 240
+    for limit in range(len(text)):
+        result = _clip(text, limit)
+        assert len(result) <= limit
+        stack = []
+        for tag in re.finditer(r"<<(/?)data:(\w+)>>", result):
+            if tag[1]:
+                assert stack.pop() == tag[2]
+            else:
+                stack.append(tag[2])
+        assert not stack
+        plain = re.sub(r"<</?data:\w+>>", "", result)
+        assert "<" not in plain and ">" not in plain
+
+
+def test_hard_compact_omits_a_brief_that_cannot_fit() -> None:
+    newest = [{"role": "user", "content": "world"}, {"role": "assistant", "content": "y" * 250}]
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "ok"}, *newest]
+    out, dropped = hard_compact(history, max_bytes=350, deterministic_brief="b" * 2000)
+    assert dropped == 1 and out == newest
+    assert estimate_history_bytes(out) <= 350
+
+
+def test_hard_compact_counts_fences_and_utf8_below_the_old_floor() -> None:
+    history = [
+        {"role": "user", "content": "test"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c"}]},
+        {"role": "tool", "tool_call_id": "c", "content": "<<data:id>>" + "漢" * 210 + "<</data:id>>"},
+    ]
+    out, dropped = hard_compact(history, max_bytes=370)
+    assert dropped == 0 and _problems(out) == []
+    assert estimate_history_bytes(out) <= 370
+    assert out[2]["content"].count("<<data:id>>") == out[2]["content"].count("<</data:id>>") == 2
 
 
 def test_hard_compact_makes_room_for_the_brief_it_adds() -> None:

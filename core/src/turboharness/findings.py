@@ -216,8 +216,14 @@ class FindingService:
             if after is not None:
                 plan = self.store.plans.get(plan_id)
                 step = next((s for s in plan.steps if s.id == step_id), None) if plan else None
-                completed = (step.finished if step else None) or (plan.finished if plan else None)
-                if completed is not None and completed <= after:
+                # A plan can finish much later than the step that produced the quote.
+                completed = step.finished if step else None
+                if completed is None or completed.utcoffset() is None or after.utcoffset() is None:
+                    raise FindingError(
+                        f"retest evidence {plan_id}/{step_id} needs verifiable step and finding timestamps "
+                        "with time zones"
+                    )
+                if completed <= after:
                     raise FindingError(
                         f"retest evidence {plan_id}/{step_id} finished before the finding was created; "
                         "cite output from a new run completed after the finding was filed"

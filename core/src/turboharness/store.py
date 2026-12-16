@@ -17,6 +17,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ _REPLACE_ATTEMPTS = 5
 
 
 class StoreError(ValueError):
-    """The state on disk cannot be loaded."""
+    """The state on disk cannot be loaded or has changed since it was read."""
 
 
 def _replace(tmp: Path, path: Path) -> None:
@@ -184,6 +185,10 @@ class Store:
         self.exploration_notes: dict[str, dict[str, Any]] = {}
         self.murders: dict[str, dict[str, Any]] = {}
         self.pending_worker_events: list[dict[str, Any]] = []
+        # Last-committed serialized payloads per SQLite table for incremental upserts.
+        self._db_state: dict[str, dict[str, str]] = {}
+        self._db_coverage: list[str] = []
+        self._db_revision: str | None = None
 
         path.parent.mkdir(parents=True, exist_ok=True)
         _drop_stale_tmp(path)
@@ -252,7 +257,10 @@ class Store:
 
     def _load_from_db(self) -> None:
         with self._connect() as conn:
+            # All rows and the revision must come from the same WAL snapshot.
+            conn.execute("BEGIN")
             meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+            self._db_revision = meta.pop("store_revision", None)
             if "kill_switch" in meta:
                 self.kill_switch = bool(json.loads(meta["kill_switch"]))
             if "shutdown_errors" in meta:
@@ -270,117 +278,218 @@ class Store:
                 if isinstance(parsed, dict):
                     self.usage.update({k: parsed.get(k, self.usage[k]) for k in self.usage})
 
-            self.plans = {
-                pid: Plan.model_validate(json.loads(payload))
-                for pid, payload in conn.execute("SELECT id, payload FROM plans").fetchall()
+            self.plans = {}
+            plan_cache: dict[str, str] = {}
+            for pid, payload in conn.execute("SELECT id, payload FROM plans").fetchall():
+                self.plans[pid] = Plan.model_validate(json.loads(payload))
+                plan_cache[pid] = payload
+            self.hosts = {}
+            host_cache: dict[str, str] = {}
+            for addr, payload in conn.execute("SELECT address, payload FROM hosts").fetchall():
+                self.hosts[addr] = json.loads(payload)
+                host_cache[addr] = payload
+            self.coverage = []
+            cov_cache: list[str] = []
+            for (payload,) in conn.execute("SELECT payload FROM coverage ORDER BY seq ASC").fetchall():
+                self.coverage.append(CoverageEntry.model_validate(json.loads(payload)))
+                cov_cache.append(payload)
+            self.findings = {}
+            finding_cache: dict[str, str] = {}
+            for fid, payload in conn.execute("SELECT id, payload FROM findings").fetchall():
+                self.findings[fid] = Finding.model_validate(json.loads(payload))
+                finding_cache[fid] = payload
+            self.mandates = {}
+            mandate_cache: dict[str, str] = {}
+            for mid, payload in conn.execute("SELECT id, payload FROM mandates").fetchall():
+                self.mandates[mid] = Mandate.model_validate(json.loads(payload))
+                mandate_cache[mid] = payload
+            self.exploration_notes = {}
+            note_cache: dict[str, str] = {}
+            for nid, payload in conn.execute("SELECT id, payload FROM exploration_notes").fetchall():
+                self.exploration_notes[nid] = json.loads(payload)
+                note_cache[nid] = payload
+            self.murders = {}
+            murder_cache: dict[str, str] = {}
+            for mid, payload in conn.execute("SELECT id, payload FROM murders").fetchall():
+                self.murders[mid] = json.loads(payload)
+                murder_cache[mid] = payload
+            self._db_state = {
+                "meta": dict(meta),
+                "plans": plan_cache,
+                "hosts": host_cache,
+                "findings": finding_cache,
+                "mandates": mandate_cache,
+                "exploration_notes": note_cache,
+                "murders": murder_cache,
             }
-            self.hosts = {
-                addr: json.loads(payload)
-                for addr, payload in conn.execute("SELECT address, payload FROM hosts").fetchall()
-            }
-            self.coverage = [
-                CoverageEntry.model_validate(json.loads(payload))
-                for (payload,) in conn.execute("SELECT payload FROM coverage ORDER BY seq ASC").fetchall()
-            ]
-            self.findings = {
-                fid: Finding.model_validate(json.loads(payload))
-                for fid, payload in conn.execute("SELECT id, payload FROM findings").fetchall()
-            }
-            self.mandates = {
-                mid: Mandate.model_validate(json.loads(payload))
-                for mid, payload in conn.execute("SELECT id, payload FROM mandates").fetchall()
-            }
-            self.exploration_notes = {
-                nid: json.loads(payload)
-                for nid, payload in conn.execute("SELECT id, payload FROM exploration_notes").fetchall()
-            }
-            self.murders = {
-                mid: json.loads(payload)
-                for mid, payload in conn.execute("SELECT id, payload FROM murders").fetchall()
-            }
+            self._db_coverage = cov_cache
 
-    def _save_to_db(self) -> None:
+    def _serialize(self) -> dict[str, Any]:
+        """Serialize the in-memory store once for both SQLite upserts and the JSON mirror."""
+        return {
+            "kill_switch": self.kill_switch,
+            "shutdown_errors": self.shutdown_errors,
+            "pending_worker_events": self.pending_worker_events,
+            "plans": {k: p.model_dump(mode="json") for k, p in self.plans.items()},
+            "hosts": self.hosts,
+            "coverage": [c.model_dump(mode="json") for c in self.coverage],
+            "findings": {k: f.model_dump(mode="json") for k, f in self.findings.items()},
+            "autonomy_level": self.autonomy_level,
+            "mandates": {k: m.model_dump(mode="json") for k, m in self.mandates.items()},
+            "budget": self.budget,
+            "usage": self.usage,
+            "exploration_notes": self.exploration_notes,
+            "murders": self.murders,
+        }
+
+    @staticmethod
+    def _lock_revision(conn: sqlite3.Connection) -> str | None:
+        """Serialize the revision check with competing writers, including other processes."""
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM meta WHERE key='store_revision'").fetchone()
+        return row[0] if row else None
+
+    def _save_to_db(self, *, mirror: bool = False) -> None:
+        data = self._serialize()
+
+        meta_payloads = {
+            "kill_switch": json.dumps(data["kill_switch"]),
+            "shutdown_errors": json.dumps(data["shutdown_errors"]),
+            "pending_worker_events": json.dumps(data["pending_worker_events"]),
+            "autonomy_level": json.dumps(data["autonomy_level"]),
+            "budget": json.dumps(data["budget"]),
+            "usage": json.dumps(data["usage"]),
+        }
+        plan_payloads = {pid: json.dumps(pd) for pid, pd in data["plans"].items()}
+        host_payloads = {addr: json.dumps(h) for addr, h in data["hosts"].items()}
+        cov_payloads = [json.dumps(c) for c in data["coverage"]]
+        finding_payloads = {fid: json.dumps(fd) for fid, fd in data["findings"].items()}
+        mandate_payloads = {mid: json.dumps(md) for mid, md in data["mandates"].items()}
+        note_payloads = {nid: json.dumps(n) for nid, n in data["exploration_notes"].items()}
+        murder_payloads = {mid: json.dumps(m) for mid, m in data["murders"].items()}
+
+        def _sync_keyed(
+            conn: sqlite3.Connection,
+            table: str,
+            pk: str,
+            payloads: dict[str, str],
+            upsert_sql: str,
+            row_fn,
+        ) -> None:
+            prev = self._db_state.get(table)
+            if prev is None:
+                conn.execute(f"DELETE FROM {table}")
+                if payloads:
+                    conn.executemany(upsert_sql, [row_fn(k, p) for k, p in payloads.items()])
+                return
+            removed = [(k,) for k in prev if k not in payloads]
+            if removed:
+                conn.executemany(f"DELETE FROM {table} WHERE {pk} = ?", removed)
+            changed = [row_fn(k, p) for k, p in payloads.items() if prev.get(k) != p]
+            if changed:
+                conn.executemany(upsert_sql, changed)
+
         with self._connect() as conn:
-            conn.execute("DELETE FROM meta")
-            conn.executemany(
-                "INSERT INTO meta(key, value) VALUES (?, ?)",
-                [
-                    ("kill_switch", json.dumps(self.kill_switch)),
-                    ("shutdown_errors", json.dumps(self.shutdown_errors)),
-                    ("pending_worker_events", json.dumps(self.pending_worker_events)),
-                    ("autonomy_level", json.dumps(self.autonomy_level)),
-                    ("budget", json.dumps(self.budget)),
-                    ("usage", json.dumps(self.usage)),
-                ],
+            if self._lock_revision(conn) != self._db_revision:
+                raise StoreError("stale engagement state: reload before saving changes")
+            _sync_keyed(
+                conn, "meta", "key", meta_payloads,
+                "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                lambda k, p: (k, p),
             )
-            conn.execute("DELETE FROM plans")
-            conn.executemany(
-                "INSERT INTO plans(id, kind, status, created, payload) VALUES (?, ?, ?, ?, ?)",
-                [
-                    (
-                        pid,
-                        p.kind,
-                        p.status.value,
-                        p.created.isoformat(),
-                        json.dumps(p.model_dump(mode="json")),
-                    )
-                    for pid, p in self.plans.items()
-                ],
+            _sync_keyed(
+                conn, "plans", "id", plan_payloads,
+                "INSERT INTO plans(id, kind, status, created, payload) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, status=excluded.status, "
+                "created=excluded.created, payload=excluded.payload",
+                lambda pid, p: (
+                    pid,
+                    self.plans[pid].kind,
+                    self.plans[pid].status.value,
+                    self.plans[pid].created.isoformat(),
+                    p,
+                ),
             )
-            conn.execute("DELETE FROM hosts")
-            conn.executemany(
-                "INSERT INTO hosts(address, state, last_seen, payload) VALUES (?, ?, ?, ?)",
-                [
-                    (
-                        addr,
-                        str(h.get("state") or "unknown"),
-                        str(h.get("last_seen") or h.get("first_seen") or ""),
-                        json.dumps(h),
-                    )
-                    for addr, h in self.hosts.items()
-                ],
+            _sync_keyed(
+                conn, "hosts", "address", host_payloads,
+                "INSERT INTO hosts(address, state, last_seen, payload) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(address) DO UPDATE SET state=excluded.state, last_seen=excluded.last_seen, "
+                "payload=excluded.payload",
+                lambda addr, p: (
+                    addr,
+                    str(self.hosts[addr].get("state") or "unknown"),
+                    str(self.hosts[addr].get("last_seen") or self.hosts[addr].get("first_seen") or ""),
+                    p,
+                ),
             )
-            conn.execute("DELETE FROM coverage")
-            conn.executemany(
-                "INSERT INTO coverage(payload) VALUES (?)",
-                [(json.dumps(c.model_dump(mode="json")),) for c in self.coverage],
+            if (
+                "plans" in self._db_state
+                and len(cov_payloads) >= len(self._db_coverage)
+                and cov_payloads[: len(self._db_coverage)] == self._db_coverage
+            ):
+                new_cov = cov_payloads[len(self._db_coverage) :]
+                if new_cov:
+                    conn.executemany("INSERT INTO coverage(payload) VALUES (?)", [(p,) for p in new_cov])
+            else:
+                conn.execute("DELETE FROM coverage")
+                if cov_payloads:
+                    conn.executemany("INSERT INTO coverage(payload) VALUES (?)", [(p,) for p in cov_payloads])
+            _sync_keyed(
+                conn, "findings", "id", finding_payloads,
+                "INSERT INTO findings(id, status, asset, payload) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET status=excluded.status, asset=excluded.asset, "
+                "payload=excluded.payload",
+                lambda fid, p: (fid, self.findings[fid].status.value, self.findings[fid].asset, p),
             )
-            conn.execute("DELETE FROM findings")
-            conn.executemany(
-                "INSERT INTO findings(id, status, asset, payload) VALUES (?, ?, ?, ?)",
-                [
-                    (fid, f.status.value, f.asset, json.dumps(f.model_dump(mode="json")))
-                    for fid, f in self.findings.items()
-                ],
+            _sync_keyed(
+                conn, "mandates", "id", mandate_payloads,
+                "INSERT INTO mandates(id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+                lambda mid, p: (mid, p),
             )
-            conn.execute("DELETE FROM mandates")
-            conn.executemany(
-                "INSERT INTO mandates(id, payload) VALUES (?, ?)",
-                [(mid, json.dumps(m.model_dump(mode="json"))) for mid, m in self.mandates.items()],
+            _sync_keyed(
+                conn, "exploration_notes", "id", note_payloads,
+                "INSERT INTO exploration_notes(id, asset, kind, status, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET asset=excluded.asset, kind=excluded.kind, status=excluded.status, "
+                "updated_at=excluded.updated_at, payload=excluded.payload",
+                lambda nid, p: (
+                    nid,
+                    str(self.exploration_notes[nid].get("asset") or ""),
+                    str(self.exploration_notes[nid].get("kind") or ""),
+                    str(self.exploration_notes[nid].get("status") or "open"),
+                    str(self.exploration_notes[nid].get("updated_at") or ""),
+                    p,
+                ),
             )
-            conn.execute("DELETE FROM exploration_notes")
-            conn.executemany(
-                "INSERT INTO exploration_notes(id, asset, kind, status, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        nid,
-                        str(n.get("asset") or ""),
-                        str(n.get("kind") or ""),
-                        str(n.get("status") or "open"),
-                        str(n.get("updated_at") or ""),
-                        json.dumps(n),
-                    )
-                    for nid, n in self.exploration_notes.items()
-                ],
+            _sync_keyed(
+                conn, "murders", "id", murder_payloads,
+                "INSERT INTO murders(id, updated_at, payload) VALUES (?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at, payload=excluded.payload",
+                lambda mid, p: (mid, str(self.murders[mid].get("updated_at") or ""), p),
             )
-            conn.execute("DELETE FROM murders")
-            conn.executemany(
-                "INSERT INTO murders(id, updated_at, payload) VALUES (?, ?, ?)",
-                [
-                    (mid, str(m.get("updated_at") or ""), json.dumps(m))
-                    for mid, m in self.murders.items()
-                ],
-            )
+
+            revision = self._db_revision
+            if conn.total_changes or revision is None:
+                revision = json.dumps(uuid.uuid4().hex)
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('store_revision', ?)", (revision,))
+            # SQLite is authoritative even if writing the compatibility mirror fails.
+            conn.commit()
+            self._db_revision = revision
+            self._db_state = {
+                "meta": meta_payloads,
+                "plans": plan_payloads,
+                "hosts": host_payloads,
+                "findings": finding_payloads,
+                "mandates": mandate_payloads,
+                "exploration_notes": note_payloads,
+                "murders": murder_payloads,
+            }
+            self._db_coverage = cov_payloads
+            if mirror:
+                snapshot = json.dumps(data, indent=1)
+                # A newer commit between transactions owns the mirror. Keep the
+                # write reservation through publication so it cannot race the rename.
+                if self._lock_revision(conn) == revision:
+                    atomic_write_text(self.path, snapshot)
 
     def db_stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
@@ -393,23 +502,7 @@ class Store:
 
     def save(self) -> None:
         with self._lock:
-            self._save_to_db()
-            data = {
-                "kill_switch": self.kill_switch,
-                "shutdown_errors": self.shutdown_errors,
-                "pending_worker_events": self.pending_worker_events,
-                "plans": {k: p.model_dump(mode="json") for k, p in self.plans.items()},
-                "hosts": self.hosts,
-                "coverage": [c.model_dump(mode="json") for c in self.coverage],
-                "findings": {k: f.model_dump(mode="json") for k, f in self.findings.items()},
-                "autonomy_level": self.autonomy_level,
-                "mandates": {k: m.model_dump(mode="json") for k, m in self.mandates.items()},
-                "budget": self.budget,
-                "usage": self.usage,
-                "exploration_notes": self.exploration_notes,
-                "murders": self.murders,
-            }
-            atomic_write_text(self.path, json.dumps(data, indent=1))
+            self._save_to_db(mirror=True)
 
     def note_hosts(self, found: list[tuple[str, str]], source: str) -> int:
         """Register an address the directory resolved, with the computer's name, WITHOUT claiming

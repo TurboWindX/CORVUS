@@ -188,7 +188,7 @@ async def run_turn(
     calls_used = 0
     last_text = ""
     last_step_tokens = 0
-    time_reason = f"time cap ({int(lim.seconds)}s)"
+    time_reason = f"time cap ({lim.seconds:g}s)"
     token_reason = f"token cap ({lim.tokens})"
     call_reason = f"tool-call cap ({lim.calls})"
 
@@ -371,14 +371,17 @@ async def run_turn(
         convo.append(openai_assistant_msg)
         user_result_blocks: list[dict[str, Any]] = []
 
+        def record_result(call_id: str, content: str, is_error: bool) -> None:
+            user_result_blocks.append(
+                {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": is_error}
+            )
+            convo.append({"role": "tool", "tool_call_id": call_id, "content": content})
+
+        timed_out = False
         for tc in executable_calls:
-            if lim.seconds and (clock() - started) >= lim.seconds:
-                err_msg = f"AUGUR local rejection: turn wall-clock limit ({lim.seconds}s) reached before calling {_clip_name(tc.name)!r}"
-                user_result_blocks.append(
-                    {"type": "tool_result", "tool_use_id": tc.id, "content": err_msg, "is_error": True}
-                )
-                convo.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
-                continue
+            if (clock() - started) >= lim.seconds:
+                timed_out = True
+                break
             calls_used += 1
             clipped = _clip_name(tc.name)
 
@@ -390,10 +393,7 @@ async def run_turn(
                 )
                 yield {"type": "local_reject", "tool": clipped, "reason": "unknown_tool"}
                 await _fire_reject_hook(on_local_reject, clipped, "unknown_tool")
-                user_result_blocks.append(
-                    {"type": "tool_result", "tool_use_id": tc.id, "content": err_msg, "is_error": True}
-                )
-                convo.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
+                record_result(tc.id, err_msg, True)
                 continue
 
             # Local rejection 2: malformed JSON or non-object arguments
@@ -405,45 +405,35 @@ async def run_turn(
                 err_msg = f"AUGUR local rejection: invalid JSON arguments for {clipped!r}: {exc}"
                 yield {"type": "local_reject", "tool": clipped, "reason": "invalid_json"}
                 await _fire_reject_hook(on_local_reject, clipped, "invalid_json")
-                user_result_blocks.append(
-                    {"type": "tool_result", "tool_use_id": tc.id, "content": err_msg, "is_error": True}
-                )
-                convo.append({"role": "tool", "tool_call_id": tc.id, "content": err_msg})
+                record_result(tc.id, err_msg, True)
                 continue
 
             # Dispatch to core over MCP (core enforces scope, slice, crowfence, and logs assistant_tool).
             remaining_s = lim.seconds - (clock() - started)
             if remaining_s <= 0:
-                if user_result_blocks:
-                    yield {"type": "user", "message": {"content": user_result_blocks}}
-                async for event in _close(time_reason):
-                    yield event
-                return
+                timed_out = True
+                break
             try:
                 result_text, is_error = await asyncio.wait_for(
                     mcp.call_tool(tc.name, args),
-                    timeout=max(1.0, remaining_s),
+                    timeout=remaining_s,
                 )
             except TimeoutError:
-                if user_result_blocks:
-                    yield {"type": "user", "message": {"content": user_result_blocks}}
-                async for event in _close(time_reason):
-                    yield event
-                return
-            user_result_blocks.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tc.id,
-                    "content": result_text,
-                    "is_error": is_error,
-                }
-            )
-            convo.append({"role": "tool", "tool_call_id": tc.id, "content": result_text})
+                record_result(tc.id, "Timed out waiting for the tool response. Outcome unknown.", True)
+                timed_out = True
+                break
+            record_result(tc.id, result_text, is_error)
+
+        if timed_out:
+            # The assistant already announced the entire batch. Pair every remaining ID
+            # before emitting the event or saving history, without dispatching more work.
+            for skipped in executable_calls[len(user_result_blocks):]:
+                record_result(skipped.id, "Tool not started because the batch timed out.", True)
 
         yield {"type": "user", "message": {"content": user_result_blocks}}
 
-        if hit_call_cap:
-            async for event in _close(call_reason):
+        if timed_out or hit_call_cap:
+            async for event in _close(time_reason if timed_out else call_reason):
                 yield event
             return
 

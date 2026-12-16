@@ -22,14 +22,15 @@ When a change lands, update the row in the README and the section here in the sa
 
 ## VPN edge cases
 
-**Proven:** OpenVPN two-hop chain (lab) and a single-hop WireGuard tunnel (`wg0`) into a live Ludus GOAD range (`10.2.10.0/24`, 2026-12-16, `f6dc248`, including direct DNS queries to all three GOAD DCs over `wg0`).
+**Live checks.** Lab runs covered an OpenVPN two-hop chain and single-hop WireGuard into a Ludus GOAD range (`10.2.10.0/24`, 2026-12-16, `f6dc248`), including direct DNS queries to all three domain controllers over `wg0`. The subsequent Compose check recorded runner UID 0, GID 10002 and a denied group change. The [nftables check mode](https://netfilter.org/projects/nftables/manpage.html) validated the proposed rules without applying them.
 
-**Not proven or not built:** Multi-hop WireGuard and `egress.dns`-enforced resolver rules have not run against live servers. Measured live (2026-12-16): when `egress.dns` is omitted, Docker's `127.0.0.11` resolver remains reachable from `runner` via `oifname "lo" accept` and resolves external names through the host. SAML/browser VPNs and vendor clients (AnyConnect, GlobalProtect, Check Point) are not built.
+**Default DNS behavior.** With a valid policy that omits `egress.dns`, the runner can still resolve external names through the host via Docker DNS. This was observed live on 2026-12-16.
 
-- OpenVPN is proven against lab servers (`lab/vpn/`: a two-hop chain, `lab/vpn/selftest.sh`); single-hop WireGuard (`wg0`) is proven live against a Ludus GOAD range (`10.2.10.0/24`, 2026-12-16).
-- Multi-hop WireGuard chains and in-tunnel DNS resolution are built: `egress.chain` orders OpenVPN and WireGuard hops, each later one dialled through the one before, and `egress.dns` (up to three addresses, or `profile` for the last WireGuard hop's `DNS =` line) is written into the namespace's resolver file and held by the egress rules.
-- Both are covered by the egress tests against the gate's simulated kernel (`core/tests/test_egress.py`); the multi-hop WireGuard path has not been run against live WireGuard servers, and in-tunnel DNS has not been run against a live resolver.
-- SAML/browser VPNs and vendor clients (AnyConnect / GlobalProtect / Check Point) are still not built.
+**Offline checks.** [Egress tests](../core/tests/test_egress.py) use a simulated kernel and disposable resolver files. They check that the generated rules restrict runner access to Docker DNS when the scope is unreadable, the tunnel is down, the original resolver file or backup is missing, or restoration fails. They also check that normal DNS resumes after successful restoration.
+
+**Still unverified.** No recorded traffic test demonstrates that the running firewall blocks runner DNS during an outage while allowing the gate's required lookups. End-to-end `egress.dns` resolution and multi-hop WireGuard also await live verification. SAML/browser VPNs and vendor clients (AnyConnect, GlobalProtect, Check Point) are not built.
+
+- The OpenVPN lab check lives in `lab/vpn/selftest.sh`. Simulated tests also cover multi-hop WireGuard chains and the resolver file generated from `egress.dns`.
 - `vantage/hyperv/` holds early scripts for carrying a vendor client in a Hyper-V VM. Its uplink fence (rules on the virtual switch, outside the VM) is measured: with it on, only the address given as the gateway answers, from Windows and from a container in the VM, and nothing sent one way arrives (`Test-UplinkFence.ps1`, 2026-12-15). A core inside that VM shows on the Network page what the host reported of the fence, with the report's age; it is a report, not a measurement from inside, and core decides nothing on it. The reading of the rules and of the report is tested; the report has not been seen in the GUI of a harness running in the VM. The fence has not been run with a vendor client connected, so the folder stays lab-only (see its README).
 
 ## Raw sockets
