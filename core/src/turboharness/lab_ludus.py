@@ -152,7 +152,8 @@ def lab_networks(rng: dict) -> dict:
 BLUEPRINT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(/[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?")
 MAX_CONFIG = 256 * 1024   # a range config; GOAD's is 17 KiB
 MAX_LOG = 64 * 1024       # one read of the deploy log
-DEPLOY_STATES = ("DEPLOYING", "DESTROYING")
+SNAPSHOT_RECOVERY_SECONDS = 24 * 60 * 60
+SNAPSHOT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
 
 
 VM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
@@ -325,10 +326,9 @@ class LudusLab:
         self.engagement_kind = engagement_kind
         self.on_sync = on_sync
         self.on_switch = on_switch
-        # Deploys this process started and is following, by range. Kept in memory: after a
-        # restart of the core a deploy goes on in Ludus, and the snapshot that was to follow it
-        # is not taken (the Lab tab then shows no follow-up for it).
+        # Only follow-ups requested by the operator survive restart, scoped to this connection.
         self.deploys: dict[str, dict] = {}
+        self._starting: set[str] = set()
         self._turn: tuple[Any, asyncio.Lock] | None = None
         self._followers: dict[str, asyncio.Task] = {}
         self.poll_s = 15.0
@@ -355,8 +355,11 @@ class LudusLab:
                 "has_api_key": bool(data.get("api_key_sealed"))}
 
     def _write(self, data: dict) -> None:
-        atomic_write_text(self.path, json.dumps({k: data.get(k, "") for k in (
-            "base_url", "user_id", "cert_sha256", "api_key_sealed", "range_id")}))
+        saved = {k: data.get(k, "") for k in (
+            "base_url", "user_id", "cert_sha256", "api_key_sealed", "range_id")}
+        if data.get("pending_snapshots"):
+            saved["pending_snapshots"] = data["pending_snapshots"]
+        atomic_write_text(self.path, json.dumps(saved))
 
     def _cipher(self, *, create: bool = False) -> Fernet:
         path = self.path.with_name("lab.seal")
@@ -404,11 +407,31 @@ class LudusLab:
             if api_key is not None:
                 if api_key and not re.fullmatch(r"[!-~]{1,4096}", api_key):
                     raise LabError("Invalid Ludus API key.", 422)
-                sealed = self._cipher(create=True).encrypt(api_key.encode()).decode() if api_key else ""
+                if not api_key:
+                    sealed = ""
+                else:
+                    # Fernet produces different ciphertext on every encryption. Re-entering
+                    # the same credential must not cancel a pending snapshot.
+                    cipher = self._cipher(create=True)
+                    unchanged = False
+                    if sealed:
+                        with contextlib.suppress(InvalidToken):
+                            unchanged = hmac.compare_digest(cipher.decrypt(sealed.encode()), api_key.encode())
+                    if not unchanged:
+                        sealed = cipher.encrypt(api_key.encode()).decode()
             # The selected range is the server's: another server, another selection.
             kept = data.get("range_id", "") if data.get("base_url") == base else ""
-            self._write(dict(base_url=base, user_id=user_id, cert_sha256=pin, api_key_sealed=sealed,
-                             range_id=kept))
+            connection = dict(base_url=base, user_id=user_id, cert_sha256=pin, api_key_sealed=sealed)
+            changed = any(data.get(k) != v for k, v in connection.items())
+            if changed and self._starting:
+                raise LabError("Wait for the deploy request to finish before changing connections.", 409)
+            # Never transfer a pending snapshot to another server, account or credential.
+            self._write({**({} if changed else data), **connection, "range_id": kept})
+            if changed:
+                for task in self._followers.values():
+                    task.cancel()
+                self._followers.clear()
+                self.deploys.clear()
             self._numbers, self._templates_seen = {}, None  # what was read was read from the old connection
         except (OSError, ValueError, InvalidToken):
             raise LabError("Could not save lab configuration.", 500) from None
@@ -750,6 +773,55 @@ class LudusLab:
         return {"ok": True, "range_id": range_id, "check": asks,
                 "sha256": hashlib.sha256(config.encode("utf-8")).hexdigest()}
 
+    def _checkpoint(self, record: dict, *, seen_running: bool = False) -> None:
+        """Persist only the fields needed for recovery. Never store server errors or logs."""
+        data = self._read()
+        pending = data.setdefault("pending_snapshots", {})
+        if not isinstance(pending, dict):
+            raise LabError("Cannot read saved snapshot requests.", 500)
+        rid = record["range_id"]
+        if record["snapshot_state"] in ("waiting", "taking"):
+            pending[rid] = {key: record[key] for key in ("snapshot", "snapshot_state", "started", "partial")}
+            pending[rid]["seen_running"] = seen_running
+        elif rid in pending:
+            del pending[rid]
+        else:
+            return
+        self._write(data)
+
+    def resume_snapshots(self) -> None:
+        """Resume polling accepted deploys. Never resend a deploy or an in-flight snapshot."""
+        try:
+            data = self._read()
+        except LabError:
+            return  # The Lab tab reports unreadable configuration. Core can still start.
+        pending = data.get("pending_snapshots")
+        if not data.get("api_key_sealed") or not isinstance(pending, dict):
+            return
+        for rid, item in pending.items():
+            if (rid in self.deploys or not RANGE_ID.fullmatch(rid) or not isinstance(item, dict)
+                    or not isinstance(item.get("snapshot"), str) or not SNAPSHOT_NAME.fullmatch(item["snapshot"])
+                    or type(item.get("started")) not in (float, int) or type(item.get("partial")) is not bool
+                    or type(item.get("seen_running")) is not bool):
+                continue
+            record = self.deploys[rid] = {
+                "range_id": rid, "started": item["started"], "partial": item["partial"], "state": "DEPLOYING",
+                "ended": None, "snapshot": item["snapshot"], "snapshot_state": "waiting", "error": "",
+            }
+            now = time.time()
+            if item.get("snapshot_state") != "waiting" or not now - SNAPSHOT_RECOVERY_SECONDS <= item["started"] <= now:
+                record.update(state="UNKNOWN", ended=time.time(), snapshot_state="unknown",
+                              error="Check the range snapshots before retrying. No request was replayed.")
+                continue
+            self._followers[rid] = asyncio.create_task(
+                self._follow(rid, seen_running=item["seen_running"], resumed=True))
+
+    async def stop_followers(self) -> None:
+        tasks = list(self._followers.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def deploy(self, *, snapshot: str = "", tags: list[str] | None = None, only_roles: list[str] | None = None,
                      limit: list[str] | None = None) -> dict:
         """Start a deploy of the selected range from its config, and follow it. With a snapshot
@@ -759,30 +831,42 @@ class LudusLab:
         options = {"tags": ",".join(_words(tags or [], TAG, "deploy tag")),
                    "only_roles": _words(only_roles or [], ANSIBLE_NAME, "role name"),
                    "limit": ",".join(_words(limit or [], VM_NAME, "VM name"))}
-        if snapshot and (len(snapshot) > 40 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", snapshot)):
+        if snapshot and not SNAPSHOT_NAME.fullmatch(snapshot):
             raise LabError("A snapshot name is a letter followed by letters, digits, '-' or '_' (40 at most).", 422)
         follower = self._followers.get(range_id)
-        if follower is not None and not follower.done():
+        if range_id in self._starting or (follower is not None and not follower.done()):
             raise LabError(f"A deploy of {range_id} started here is still being followed.", 409)
-        await self._request("POST", "/range/deploy", {**options, "force": False, "verbose": False}, range_id=range_id)
+        self._starting.add(range_id)
+        try:
+            await self._request("POST", "/range/deploy", {**options, "force": False, "verbose": False}, range_id=range_id)
+        finally:
+            self._starting.discard(range_id)
         self.deploys[range_id] = {"range_id": range_id, "started": time.time(), "state": "DEPLOYING",
                                   "partial": bool(options["tags"] or options["only_roles"] or options["limit"]),
                                   "ended": None, "snapshot": snapshot, "snapshot_state": "waiting" if snapshot else "",
                                   "error": ""}
-        self._followers[range_id] = asyncio.ensure_future(self._follow(range_id))
+        try:
+            self._checkpoint(self.deploys[range_id])
+        except (LabError, OSError):
+            self.deploys[range_id].update(snapshot_state="not taken",
+                                         error="Deploy started but the snapshot request could not be saved.")
+        self._followers[range_id] = asyncio.create_task(self._follow(range_id))
         return dict(self.deploys[range_id])
 
-    async def _follow(self, range_id: str) -> None:
-        """Wait for a deploy this process started to end, then take the snapshot that was asked
+    async def _follow(self, range_id: str, *, seen_running: bool = False, resumed: bool = False) -> None:
+        """Wait for a deploy to end, then take the snapshot that was asked
         for. Ludus is asked every `poll_s` seconds; a read that fails is tried again, and after
         twenty in a row the follow-up is given up and says so."""
         record = self.deploys[range_id]
-        seen_running, failures = False, 0
+        failures = 0
         try:
             while True:
                 await asyncio.sleep(self.poll_s)
                 try:
-                    state = (await self.get_range(range_id))["state"]
+                    current = await self.get_range(range_id)
+                    if current["range_id"] != range_id:
+                        raise LabError("Ludus returned a different range.")
+                    state = current["state"]
                     failures = 0
                 except LabError as exc:
                     failures += 1
@@ -791,8 +875,13 @@ class LudusLab:
                                       snapshot_state="not taken" if record["snapshot"] else "")
                         return
                     continue
-                running = state in DEPLOY_STATES
-                seen_running = seen_running or running
+                if state == "DESTROYING":
+                    record.update(state=state, ended=time.time(), snapshot_state="not taken" if record["snapshot"] else "")
+                    return
+                running = state == "DEPLOYING"
+                if running and not seen_running:
+                    seen_running = True
+                    self._checkpoint(record, seen_running=True)
                 # Just after the request Ludus may still show the state of the deploy before this
                 # one; that is not this deploy's end. Two minutes is long enough for it to turn.
                 if running or (not seen_running and time.time() - record["started"] < 120):
@@ -800,12 +889,18 @@ class LudusLab:
                     continue
                 record.update(state=state, ended=time.time())
                 break
-            if not record["snapshot"]:
+            if record["snapshot_state"] != "waiting":
                 return
             if record["state"] != "SUCCESS":
                 record["snapshot_state"] = "not taken"
                 return
+            if resumed and not seen_running:
+                record.update(snapshot_state="not taken", error="Could not confirm which deploy succeeded after restart.")
+                return
             record["snapshot_state"] = "taking"
+            # Commit the intent before the request. A crash after this point has an
+            # ambiguous outcome, so recovery must leave the decision to the operator.
+            self._checkpoint(record, seen_running=True)
             try:
                 made = await self.create_snapshot(record["snapshot"], range_id=range_id)
                 if made["errors"]:
@@ -813,10 +908,15 @@ class LudusLab:
                 record["snapshot_state"] = "taken"
             except LabError as exc:
                 record.update(snapshot_state="failed", error=f"The snapshot was not made: {exc}")
-        except asyncio.CancelledError:
-            record.update(error=record["error"] or "The follow-up was stopped.",
-                          snapshot_state="not taken" if record["snapshot_state"] in ("waiting", "taking") else record["snapshot_state"])
-            raise
+        except (LabError, OSError):
+            record.update(snapshot_state="not taken", error="Could not save snapshot progress.")
+        finally:
+            if (record["snapshot"] and self.deploys.get(range_id) is record
+                    and record["snapshot_state"] not in ("waiting", "taking")):
+                try:
+                    self._checkpoint(record)
+                except (LabError, OSError):
+                    record["error"] += " Could not clear the saved snapshot request."
 
     async def deploy_status(self, cursor: int = 0) -> dict:
         """The state of the selected range, the deploy this process is following, and the deploy

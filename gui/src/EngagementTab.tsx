@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { PluginTrust } from "./PluginTrust";
 import { api, EngagementsPayload, NetworkInfo, ScopeConfigData, ScopeHop, upload, usePoll } from "./api";
 
 type Act = (fn: () => Promise<unknown>) => Promise<void>;
@@ -1083,6 +1084,10 @@ const toLocalInputValue = (iso: string | null | undefined): string => {
                       </label>
                     </div>
                   </section>
+
+                  {editorTab === "basics" && !creating && data.detail.active && signedIn && (
+                    <PluginTrust key={data.active} engagement={data.active} writable={data.writable} act={act} />
+                  )}
 
                   {!creating && (kind !== "client" || (data.multi && data.engagements.length > 1)) && (
                     <section className="card scope-danger-card">

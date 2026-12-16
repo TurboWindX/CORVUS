@@ -120,6 +120,13 @@ class KillBody(BaseModel):
     engaged: bool
 
 
+class PluginReviewBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    engagement: str = Field(min_length=1, max_length=256)
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class PluginPlanBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1036,8 +1043,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
             pivot_task = asyncio.get_running_loop().create_task(_pivot_lease_loop())
             try:
+                lab_service.resume_snapshots()
                 yield
             finally:
+                await lab_service.stop_followers()
                 pivot_task.cancel()
                 if driver:
                     driver.cancel()
@@ -3174,8 +3183,28 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
     async def get_plugins() -> dict:
         return list_custom_plugins(harness.playbooks)
 
+    @app.get("/api/plugins/review")
+    async def plugin_review(who: str = Depends(operator)) -> dict:
+        """Include prior approvals even when the plugin has been removed or fails validation."""
+        try:
+            entries = plugin_sdk.load_approved(approved_plugins_path(harness.playbooks))
+        except plugin_sdk.PluginError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {
+            **list_custom_plugins(harness.playbooks),
+            "engagement": harness.config.engagement,
+            "approvals": [{"id": record.get("plugin_id"), "digest": digest,
+                           "version": record.get("plugin_version", "")} for digest, record in entries.items()
+                          if record.get("plugin_id")],
+        }
+
+    def check_plugin_review(review: PluginReviewBody | None, digest: str) -> None:
+        if review and (review.engagement != harness.config.engagement or review.digest != digest):
+            raise HTTPException(409, "The active engagement or digest changed. Refresh and review again.")
+
     @app.post("/api/plugins/{plugin_id}/approve")
-    async def approve_custom_plugin(plugin_id: str, who: str = Depends(operator)) -> dict:
+    async def approve_custom_plugin(plugin_id: str, review: PluginReviewBody | None = None,
+                                    who: str = Depends(operator)) -> dict:
         """Approve the plugin as it is on disk now: its manifest digest is what is recorded, so
         any later change to any of its files needs a new approval."""
         root = harness.settings.plugins_dir
@@ -3183,6 +3212,7 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             raise HTTPException(409, "no plugin directory is configured (TH_PLUGINS_DIR)")
         try:
             plugin = plugin_sdk.load_plugin(plugin_sdk.plugin_dir(root, plugin_id))
+            check_plugin_review(review, plugin.digest)
             approved = plugin_sdk.approve_plugin(approved_plugins_path(harness.playbooks), plugin, approved_by=who)
         except plugin_sdk.PluginError as exc:
             raise HTTPException(400, str(exc)) from None
@@ -3197,11 +3227,18 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         return {"approved": approved[plugin.digest], "digest": plugin.digest, **list_custom_plugins(harness.playbooks)}
 
     @app.post("/api/plugins/{plugin_id}/revoke")
-    async def revoke_custom_plugin(plugin_id: str, who: str = Depends(operator)) -> dict:
+    async def revoke_custom_plugin(plugin_id: str, review: PluginReviewBody | None = None,
+                                   who: str = Depends(operator)) -> dict:
         """Withdraw the approval of every digest of this plugin. It need not be on disk any more."""
         try:
             plugin_sdk.check_plugin_id(plugin_id)
-            removed = plugin_sdk.revoke_plugin(approved_plugins_path(harness.playbooks), plugin_id=plugin_id)
+            path = approved_plugins_path(harness.playbooks)
+            if review:
+                entry = plugin_sdk.load_approved(path).get(review.digest, {})
+                check_plugin_review(review, review.digest if entry.get("plugin_id") == plugin_id else "")
+                removed = plugin_sdk.revoke_plugin(path, digest=review.digest)
+            else:
+                removed = plugin_sdk.revoke_plugin(path, plugin_id=plugin_id)
         except plugin_sdk.PluginError as exc:
             raise HTTPException(400, str(exc)) from None
         except OSError as exc:

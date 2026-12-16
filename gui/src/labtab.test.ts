@@ -57,6 +57,7 @@ describe("Lab operator controls", () => {
     expect(deployLine({ ...status, state: "SUCCESS", vms: 2, deploy: { ...deploy, snapshot_state: "taken" } })).toBe(
       "Range turbo · SUCCESS · 2 VMs. Snapshot “clean” taken.");
     expect(deployLine({ ...status, state: "ERROR", deploy: { ...deploy, snapshot_state: "not taken" } })).toContain("was not taken");
+    expect(deployLine({ ...status, deploy: { ...deploy, snapshot_state: "unknown" } })).toContain("unknown outcome");
     expect(deployLine({ ...status, state: "SUCCESS", deploy: { ...deploy, snapshot_state: "failed", error: "The snapshot was not made: full." } }))
       .toBe("Range turbo · SUCCESS · 1 VM. Snapshot “clean” was not taken. The snapshot was not made: full.");
     expect(deployLine({ ...status, state: "", deploy: null })).toBe("Range turbo · state unknown · 1 VM.");

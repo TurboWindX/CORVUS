@@ -80,8 +80,7 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   # image: lines in compose.yaml, compose.vpn.yaml, compose.local-llm.gpu.yaml and the lab compose
-  # files. Images built from this repository are ignored; ollama/ollama:latest is floating and has
-  # no version to update.
+  # files. Ignore images built from this repository. Keep external images pinned by digest.
   - package-ecosystem: "docker-compose"
     directories:
       - "/"

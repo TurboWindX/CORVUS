@@ -52,6 +52,7 @@ export function deployLine(status: LabDeployStatus | null) {
   if (!status) return "";
   const d = status.deploy;
   const snapshot = !d || !d.snapshot ? ""
+    : d.snapshot_state === "unknown" ? ` Snapshot “${d.snapshot}” has an unknown outcome.`
     : d.snapshot_state === "taken" ? ` Snapshot “${d.snapshot}” taken.`
     : d.snapshot_state === "waiting" || d.snapshot_state === "taking" ? ` Snapshot “${d.snapshot}” follows when the deploy ends in SUCCESS.`
     : ` Snapshot “${d.snapshot}” was not taken.`;

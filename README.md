@@ -23,7 +23,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#enforced-controls">Controls</a> ·
-  <a href="#known-gaps">Known gaps</a> ·
+  <a href="docs/known-gaps.md">Verification &amp; limits</a> ·
   <a href="#development">Development</a>
 </p>
 
@@ -124,7 +124,7 @@ CORVUS trades flexibility for predictable behavior. That is the wrong trade for 
 
 - **Web application testing.** There is no browser automation and no intercepting HTTP proxy. An internal web app gets read-only fingerprinting, a bounded fetch of well-known metadata paths, and one governed request per approval, and no more.
 - **Open-ended exploration.** With no shell, the assistant can only do what a typed playbook covers. Anything else has to go through a playbook's `render` mode, where the operator runs the step externally and uploads the output.
-- **Maturity.** This is a young project. The controls described below are implemented and covered by the test suite, but they have not been independently audited. Read [Known gaps](#known-gaps) before relying on it.
+- **Maturity.** CORVUS has no independent audit. Review the [verification results and limits](docs/known-gaps.md) before relying on its controls, especially [raw socket isolation](docs/known-gaps.md#raw-sockets) and [DNS behavior](docs/known-gaps.md#vpn-edge-cases).
 
 ## Quick start
 
@@ -166,7 +166,7 @@ Open **http://127.0.0.1:8787** (published on loopback only). First run asks for 
 2. **Scope & VPN (`Scope` tab or header engagement switcher)** — create, switch, archive/reset, or delete engagements directly in the GUI. Edit in-scope/excluded CIDRs and domains, pick a detected egress adapter, or upload/paste WireGuard (`.conf`) and OpenVPN (`.ovpn`/`.auth`) profiles and click **Use & Start** to persist the VPN chain and reload `gate` live.
 3. **Assistant (`Assistant` tab)** — configure your LLM provider with zero terminal commands:
    - Click **Sign in with Claude** for your Claude subscription, or **OpenAI Codex (ChatGPT Subscription)** for browser device-code sign-in with ChatGPT Plus/Pro (credentials persist in the `th-assistant` volume).
-   - Or **Google Antigravity (Subscription)**: click **Sign in with Google**, open the link, and paste the authorization code back. CORVUS runs the official Antigravity CLI (`agy`) headless with the CORVUS tools and none of its own (see [Known gaps](#known-gaps)).
+   - For **Google Antigravity (Subscription)**, click **Sign in with Google**, open the link and paste the authorization code back. Its content filters blocked every recorded request with the full CORVUS tool set. See [Antigravity verification](docs/known-gaps.md#antigravity-cli-runtime) before choosing it.
    - Or configure **OpenAI API**, **Claude API**, **AWS Bedrock**, **GLM (z.ai)**, **Gemini**, **OpenRouter**, **DeepSeek**, **Deploy.com**, **Ollama**, **LM Studio**, or any custom OpenAI/Anthropic-compatible endpoint, test connectivity, and switch active provider/model from the header chip in the console.
    - Optionally pick a second, cheaper provider and model for the parallel workers, with their own limits (see [Raven and crows](#raven-and-crows)).
 4. **Graph & Mission** — start a scan from the Mission panel or ask the assistant in the console, then click **Approve**. While a scan runs, hosts appear part by part and open ports stream in live. Use the top-right **`Compact | Key | All`** toolbar toggle to keep large Windows ranges readable:
@@ -292,28 +292,6 @@ Each component, with the code it lives in, is described in [docs/architecture.md
 | Target text cannot pose as instructions | untrusted hostnames/banners arrive inside per-response `<<data:ID>>` nonce markers |
 | Tamper-evident audit trail | hash-chained `evidence.jsonl`, verified in the **Evidence** tab |
 
-## Known gaps
-
-What is proven and what is not, one line an area. The detail, with how each thing was checked, is in
-[docs/known-gaps.md](docs/known-gaps.md).
-
-<!-- One row an area. Put the detail in docs/known-gaps.md, not here. -->
-| Area | Proven | Not proven or not built |
-|---|---|---|
-| [Account lockout](docs/known-gaps.md#account-lockout) | Governor ledger (`threshold - MARGIN` across restart), `nxc --pass-pol` parsing, and `lockout_read.py` LDAP reads verified live against a Windows Server 2022 DC (GOAD). | Which failed login protocols raise `badPwdCount` is unverified (no failed logins sent), so every login is counted alike; fine-grained policies and web form bodies are not covered. |
-| [VPN edge cases](docs/known-gaps.md#vpn-edge-cases) | Lab runs covered two-hop OpenVPN and single-hop WireGuard. Compose checks confirmed the runner group. Offline tests check DNS restrictions during startup and recovery. | Live DNS isolation during outages, end-to-end `egress.dns` resolution and multi-hop WireGuard remain unverified. A valid scope without `egress.dns` retains Docker DNS. SAML/browser VPNs and vendor clients are not built. |
-| [Raw sockets](docs/known-gaps.md#raw-sockets) | The limit was measured in a throwaway namespace on kernel 6.6. | `runner` keeps `NET_RAW`, and hand-built frames do not pass the `nftables` lock. It matters on a directly connected segment and on pivots, against a process that means it. |
-| [Pivoting](docs/known-gaps.md#pivoting) | ligolo-ng and SSH pivots, several at once and chains of up to four; every pairing is lab-proven over two hops. | The SSH transport is TCP only and untried beyond the lab's server. The far-side listener is covered by a stand-in only. The harness does not upload the agent. Responder's poisoning cannot work through a pivot. |
-| [Plugins](docs/known-gaps.md#plugins) | Real plugin execution, `secret_env` scrubbing, 512 KiB output capping, and post-approval digest tamper rejection are proven inside the live `runner` container. | CORVUS does not review what a plugin does. Approving a digest has no page in the GUI. |
-| [Labs](docs/known-gaps.md#labs) | Against a live Ludus 2.3.11 server: every read, a one-VM deploy with its snapshot, a per-VM snapshot made and deleted. | Everything else in the Lab tab ran against a stand-in only. The snapshot after a deploy is lost if `core` restarts. The VM console, users, groups and sharing are not built. |
-| [Model choice](docs/known-gaps.md#model-choice) | The model lists are tested against stand-ins; Ollama's was read from a real server. | The other lists come from documentation. Fixed lists age; AWS Bedrock has none. The Assistant tab's select has not been seen in the running app. |
-| [Web application surface](docs/known-gaps.md#web-application-surface) | `web_probe`, `web_map` and `web_request` are proven against a loopback HTTP server and a mocked transport. | Not yet run against a real internal application. No recording proxy, browser automation, JavaScript rendering or authenticated crawling. |
-| [Share classification](docs/known-gaps.md#share-classification) | `snaffle` ran live against Windows Server 2022 (GOAD) over NTLM (DC + member) and Kerberos (member), plus Samba and `nfs-ganesha` labs. | Kerberos login against the GOAD DC hit `STATUS_MORE_PROCESSING_REQUIRED` (clock-skew `KRB_ERROR`); `hosts_from_directory` and `--dfs` referrals are unit-tested only. |
-| [Antigravity CLI runtime](docs/known-gaps.md#antigravity-cli-runtime) | The restriction to the CORVUS tools is proven live at CLI 1.5.30, with stand-in tools, on one model. | **Not shown to work for engagement work:** with CORVUS's real tools offered, every request was blocked by Antigravity's content safety filters, on Claude Sonnet, Gemini 4 Neon and Gemini 4 Carbon. Google's route for such work, its allowlisted cyber models, is not built or tried. The restriction rests on CLI behaviour Google does not document. |
-| [Codex CLI runtime](docs/known-gaps.md#codex-cli-runtime) | At CLI 0.177.3 on GPT-6.3 Astra the model calls the CORVUS tools and reaches nothing else, on a stand-in server, new and resumed; turns against `core` called two tools. A recorded run that left the CORVUS tools is ended as denied when replayed. | The check on the CLI's stream has ended no live run, and it sees an action only when the CLI writes it: the restriction itself is the CLI's settings, proven at one version. No campaign run; other Codex models not tried. |
-| [Build reproducibility](docs/known-gaps.md#build-reproducibility) | Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, CLIs/tools by version or digest; rebuilt stack verified live (2026-12-16). | `apt` packages follow the distribution, so a rebuild can differ there. |
-| [No independent audit](docs/known-gaps.md#no-independent-audit) | The enforcement is tested in this repository. | It has not been reviewed by a third party. |
-
 ## Development
 
 ```sh
@@ -326,15 +304,17 @@ uv sync --frozen --extra dev
 
 # Frontend dev server & tests
 cd ../gui
-npm install
+npm ci
 npm test
+npx playwright install --only-shell chromium            # Once per machine
+npm run test:controls                                   # Playwright Chromium, local fixtures
 npm run dev                                             # GUI on :5173, proxies /api to :8787
 npm run build                                           # tsc --noEmit && vite build
 ```
 
 Before the pinned version of the Antigravity CLI or of the Codex CLI is moved, the proof of its restriction to the CORVUS tools has to be run again: see [Moving the Antigravity CLI pin](docs/architecture.md#moving-the-antigravity-cli-pin) and [Moving the Codex CLI pin](docs/architecture.md#moving-the-codex-cli-pin).
 
-**Documenting a change.** This README is the front page and stays short. A change that adds a capability or a limit gets one row here (the component table, [Enforced controls](#enforced-controls) or [Known gaps](#known-gaps)) and its detail goes in `docs/`: how a component works in [docs/architecture.md](docs/architecture.md), what was proven and what was not in [docs/known-gaps.md](docs/known-gaps.md). Update the row and the detail in the same commit; do not grow a row into a paragraph.
+**Documenting a change.** Keep this overview short. Describe behavior in [architecture](docs/architecture.md) and record test evidence and remaining limits in [verification and limits](docs/known-gaps.md) alongside the change.
 
 CI (`.github/workflows/ci.yml`) runs the same backend tests, frontend tests, and frontend build on every push and pull request to `main`.
 
@@ -349,7 +329,7 @@ operator/     Operator workspace copied into the assistant container (.mcp.json,
 plugins/      Out-of-tree plugins, mounted read-only into core and runner (README.md is the contract; the rest is yours and untracked)
 vantage/      Experimental Hyper-V scripts for a VM that carries a vendor VPN client (lab-only)
 assets/       Logo, emblem and screenshots
-docs/         Reference: the architecture in detail, the known gaps in full
+docs/         Architecture, verification results and remaining limits
 compose.yaml  Docker Compose stack: core, assistant-gate, assistant, local-llm, gate, pivot-ssh, runner (+ optional --profile lab targets)
 ```
 

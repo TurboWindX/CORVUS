@@ -46,6 +46,18 @@ try {
   await workspace.waitFor();
   assert.deepEqual(earlyReads, []);
 
+  // The production build must let the signed-in operator withdraw an obsolete approval.
+  await page.locator(".rail-item").filter({ has: page.getByText("Scope", { exact: true }) }).click();
+  await page.getByRole("tab", { name: "Basics & Reset" }).click();
+  const approvals = page.getByRole("region", { name: "Plugin approvals" });
+  await approvals.getByText("ab".repeat(32)).waitFor();
+  await approvals.getByRole("button", { name: "Revoke approval" }).click();
+  const revokedApproval = page.waitForResponse("**/api/plugins/retired/revoke");
+  await approvals.getByRole("button", { name: "Confirm revocation" }).click();
+  assert.equal((await revokedApproval).status(), 200);
+  await approvals.getByText("No plugin directory configured.").waitFor();
+  assert.equal(await approvals.getByText("ab".repeat(32)).count(), 0);
+
   // Create a real same-origin history entry while signed in. Back must require login.
   await page.goto(new URL("/?second", origin).href);
   await workspace.waitFor();

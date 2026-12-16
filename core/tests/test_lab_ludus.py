@@ -752,6 +752,176 @@ def test_a_deploy_is_followed_to_its_end_and_the_snapshot_is_taken_only_after_su
     assert lab.deploys["exch"]["snapshot_state"] == "" and not any("snapshots" in p for _m, p, _r in server.calls)
 
 
+def test_core_lifespan_recovers_a_waiting_snapshot_once(settings, runner):
+    from turboharness.api.app import create_app
+
+    server = Builder(["DEPLOYING", "SUCCESS"])
+
+    def application(interval):
+        app = create_app(settings, runner=runner)
+        app.state.lab.transport = httpx.MockTransport(server)
+        app.state.lab.poll_s = interval
+        return app
+
+    first = application(3600)
+    lab = first.state.lab
+    lab.configure("https://range.example", "", "", KEY)
+    asyncio.run(lab.select_range("exch"))
+    with TestClient(first) as client:
+        client.portal.call(lambda: lab.deploy(snapshot="clean"))
+        assert lab.deploys["exch"]["snapshot_state"] == "waiting"
+    assert lab._followers["exch"].cancelled()
+    assert lab._read()["pending_snapshots"]["exch"]["snapshot_state"] == "waiting"
+
+    second = application(0.001)
+    restored = second.state.lab
+    with TestClient(second) as client:
+        client.portal.call(asyncio.wait_for, restored._followers["exch"], 3)
+        assert restored.deploys["exch"]["snapshot_state"] == "taken"
+    assert "pending_snapshots" not in restored._read()
+    third = application(0.001)
+    with TestClient(third):
+        assert not third.state.lab._followers
+    assert [call for call in server.calls if call[0] == "POST"] == [
+        ("POST", "/range/deploy", "exch"), ("POST", "/snapshots/create", "exch")]
+
+
+def test_resaving_the_same_connection_preserves_a_pending_snapshot(tmp_path):
+    lab, _ = a_builder(tmp_path)
+
+    async def go():
+        lab.poll_s = 3600
+        await lab.deploy(snapshot="clean")
+        try:
+            lab.configure("https://range.example", "", "", KEY)
+            assert lab._read()["pending_snapshots"]["exch"]["snapshot"] == "clean"
+            assert not lab._followers["exch"].done()
+            lab.configure("https://range.example", "", "", KEY + "-replacement")
+            assert "pending_snapshots" not in lab._read()
+            assert not lab._followers
+        finally:
+            await lab.stop_followers()
+    asyncio.run(go())
+
+
+def test_snapshot_progress_write_failure_stops_before_remote_request(tmp_path, monkeypatch):
+    lab, server = a_builder(tmp_path)
+    write = lab._write
+
+    def fail_before_send(data):
+        pending = data.get("pending_snapshots", {}).get("exch", {})
+        if pending.get("snapshot_state") == "taking":
+            raise OSError("disk full")
+        write(data)
+
+    async def go():
+        monkeypatch.setattr(lab, "_write", fail_before_send)
+        await lab.deploy(snapshot="clean")
+        await asyncio.wait_for(lab._followers["exch"], 2)
+        assert lab.deploys["exch"]["snapshot_state"] == "not taken"
+        assert "Could not save" in lab.deploys["exch"]["error"]
+        assert "pending_snapshots" not in lab._read()
+        assert not any(path == "/snapshots/create" for _, path, _ in server.calls)
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("end", ["SUCCESS", "ABORTED", "ERROR"])
+def test_restart_resumes_only_the_original_range_without_redeploying(tmp_path, end):
+    lab, server = a_builder(tmp_path, Builder(["DEPLOYING", end]))
+
+    async def go():
+        lab.poll_s = 60
+        await lab.deploy(snapshot="clean", tags=["network"])
+        await lab.select_range("")
+        await lab.stop_followers()
+        assert KEY not in lab.path.read_text()
+        assert "pending_snapshots" not in lab.config()
+        restarted = LudusLab(tmp_path, engagement_kind=lambda: "lab", transport=lab.transport)
+        restarted.poll_s = 0.001
+        restarted.resume_snapshots()
+        restarted.resume_snapshots()
+        await asyncio.wait_for(restarted._followers["exch"], 2)
+        record = restarted.deploys["exch"]
+        assert record["partial"] and record["state"] == end
+        assert record["snapshot_state"] == ("taken" if end == "SUCCESS" else "not taken")
+        again = LudusLab(tmp_path, engagement_kind=lambda: "lab", transport=lab.transport)
+        again.resume_snapshots()
+        assert not again._followers
+    asyncio.run(go())
+    posts = [call for call in server.calls if call[0] == "POST"]
+    assert posts == [("POST", "/range/deploy", "exch")] + (
+        [("POST", "/snapshots/create", "exch")] if end == "SUCCESS" else [])
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_restart_does_not_confuse_an_old_success_with_this_deploy(tmp_path, observed):
+    lab, server = a_builder(tmp_path, Builder(["SUCCESS"]))
+
+    async def go():
+        await lab.deploy(snapshot="clean")
+        await lab.stop_followers()
+        data = lab._read()
+        item = data["pending_snapshots"]["exch"]
+        item["started"] -= 180
+        item["seen_running"] = observed
+        lab._write(data)
+        restarted = LudusLab(tmp_path, engagement_kind=lambda: "lab", transport=lab.transport)
+        restarted.poll_s = 0.001
+        restarted.resume_snapshots()
+        await asyncio.wait_for(restarted._followers["exch"], 2)
+        assert (("POST", "/snapshots/create", "exch") in server.calls) == observed
+    asyncio.run(go())
+
+
+def test_restart_does_not_replay_inflight_snapshot(tmp_path, monkeypatch):
+    lab, server = a_builder(tmp_path)
+
+    async def go():
+        started = asyncio.Event()
+
+        async def interrupted(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(lab, "create_snapshot", interrupted)
+        await lab.deploy(snapshot="clean")
+        await asyncio.wait_for(started.wait(), 2)
+        await lab.stop_followers()
+        restarted = LudusLab(tmp_path, engagement_kind=lambda: "lab", transport=lab.transport)
+        restarted.resume_snapshots()
+        assert not restarted._followers
+        assert restarted.deploys["exch"]["snapshot_state"] == "unknown"
+        assert not any(path == "/snapshots/create" for _, path, _ in server.calls)
+        await restarted.deploy()
+        await restarted.stop_followers()
+        assert "pending_snapshots" not in restarted._read()
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("change", ["connection", "expired", "malformed"])
+def test_invalidated_snapshot_requests_never_reach_ludus(tmp_path, change):
+    lab, server = a_builder(tmp_path)
+
+    async def go():
+        await lab.deploy(snapshot="clean")
+        await lab.stop_followers()
+        if change == "connection":
+            lab.configure("https://other.example", "", "", KEY)
+        else:
+            data = lab._read()
+            item = data["pending_snapshots"]["exch"]
+            if change == "expired":
+                item["started"] -= 86401
+            else:
+                item["snapshot"] = "../bad"
+            lab._write(data)
+        server.calls.clear()
+        restarted = LudusLab(tmp_path, engagement_kind=lambda: "lab", transport=lab.transport)
+        restarted.resume_snapshots()
+        assert not restarted._followers and not server.calls
+    asyncio.run(go())
+
+
 def test_the_state_left_by_the_deploy_before_is_not_taken_for_the_end_of_this_one(tmp_path, monkeypatch):
     """Ludus may still answer SUCCESS (the last deploy) for a moment after a new one was asked for."""
     lab, server = a_builder(tmp_path, Builder(["SUCCESS", "SUCCESS", "DEPLOYING", "ERROR"]))

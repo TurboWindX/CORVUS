@@ -111,7 +111,11 @@ and arguments (`run_plugin` with `cleanup: true`).
 ## Trust
 
 - In a **lab** engagement a plugin that passes the checks above may be proposed as it is.
-- In every other engagement its digest has to be approved first:
+- In every other engagement an operator must approve the digest first. Open **Scope → Basics & Reset → Plugin approvals**
+  for the active engagement. Compare the manifest SHA-256 with the files you reviewed. Confirming a new
+  digest replaces any previous approval for that plugin. You can revoke an approval even after removing the files.
+  The GUI sends both `engagement` and `digest` from `GET /api/plugins/review` with each change.
+  A stale selection returns HTTP 409. The original API also supports approval of the current files on disk via
   `POST /api/plugins/<id>/approve` (operator session). The approval is kept beside the
   engagement's `scope.yaml`, names that one digest, and is withdrawn with
   `POST /api/plugins/<id>/revoke`. Changing any file gives the plugin a new digest, which needs

@@ -5532,3 +5532,8 @@ table.scope td {
 .local-keep-alive select {
   width: auto;
 }
+.plugin-trust { overflow-wrap: anywhere; }
+.plugin-entry { display: grid; gap: 8px; justify-items: start; padding: 14px 0; border-top: 1px solid var(--line); }
+.plugin-entry code { font-size: 12px; user-select: all; }
+.plugin-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.plugin-confirm span { flex-basis: 100%; }

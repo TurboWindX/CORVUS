@@ -1,9 +1,8 @@
-# Known gaps, in full
+# Verification and known limits
 
-What CORVUS has been proven to do, how, and what has not been proven or is not built. The README's
-[Known gaps](../README.md#known-gaps) table holds one line for each area below; this file holds the detail.
-
-When a change lands, update the row in the README and the section here in the same commit.
+This is the verification record for the [controls in the README](../README.md#enforced-controls).
+Each section identifies the environment used for testing and any remaining limits. Update the
+relevant section with the change and distinguish live results from simulations and recorded data.
 
 ## Account lockout
 
@@ -65,43 +64,41 @@ When a change lands, update the row in the README and the section here in the sa
 
 **Proven:** Real plugin execution inside the live `runner` container through the live `gate` (2026-12-16, `f6dc248`), verifying `secret_env` scrubbing (`********`), 512 KiB stdout capping (`truncated=True`), and `409` rejection on post-approval file tampering; plus unit/stand-in plan and evidence tests.
 
-**Not proven or not built:** CORVUS does not review what a plugin does. Approving a digest has no page in the GUI.
+**Operator review.** In the active engagement, open **Scope → Basics & Reset → Plugin approvals**. Review the source and compare the full manifest SHA-256 before confirming. A match identifies the files. The operator remains responsible for what they do.
 
-- An out-of-tree plugin (`plugins/README.md`) is the operator's own program, run in `runner` under the scope policy, the egress lock and a per-plan approval.
-- CORVUS verifies that its files are the ones whose manifest digest was approved; it does not review what the program does.
-- Approving a digest for a client engagement is an API call (`POST /api/plugins/<id>/approve`): there is no page for it in the GUI yet.
-- Verified inside the live `runner` container on 2026-12-16 (`f6dc248`): a benign plugin ran through the live `gate` with `secret_env` scrubbed in stdout, output capped at 512 KiB, and post-approval modification of `run.py` refused with HTTP 409 SHA-256 mismatch.
+- [Plugin approvals](../plugins/README.md) apply to the active engagement. Plan approval remains separate. Older API clients that omit the review body still approve the current files on disk.
+- [Browser tests](../gui/tests/browser-controls.mjs) cover cancellation, confirmation and revocation with fixtures. [API tests](../core/tests/test_acting_plugin.py) reject stale digests and engagement changes.
+- A [Chrome test against a temporary core](../core/tests/browser_auth.py) revoked an obsolete approval through the production GUI, verified its removal on disk and checked the audit event. No plugin ran during this test.
 - A plugin that declares a cleanup stays in Left open until that cleanup runs cleanly.
 
 ## Labs
 
 **Proven:** Against a live Ludus 2.3.11 server: every read, a one-VM deploy with its snapshot, a per-VM snapshot made and deleted.
 
-**Not proven or not built:** Everything else in the Lab tab ran against a stand-in only. The snapshot after a deploy is lost if `core` restarts. The VM console, users, groups and sharing are not built.
+**Recovery tests.** [Lab tests](../core/tests/test_lab_ludus.py) simulate a restart with a pending snapshot. They cover successful, failed and aborted deployments, changes of connection or range, expired requests and an interrupted snapshot. Recovery still needs verification against live Ludus.
 
 - The Lab tab draws a range from its config before anything is deployed (router, VLANs, each machine with its template, size, address, domain and roles, the rules between VLANs), redraws it as the config is edited or a blueprint is loaded, and joins the drawing with the VMs Ludus has once the range is built.
 - It lists the Ludus ranges of the configured user, switches to one in a click (its own lab engagement `lab-<rangeID>`, the range's networks in scope, its WireGuard profile as the way out; optional power-on), and builds the selected range: edit its config or start from a blueprint on the server, save, deploy (all of it, or only chosen steps, roles or VMs), follow the log, read the logs of earlier deploys, snapshot when the deploy ends in SUCCESS, abort, destroy its VMs or one VM.
 - It also creates an empty range and deletes one that has no VMs, powers and snapshots chosen VMs (create with or without memory, revert, delete), sets what testing mode lets through, shows the range as `/etc/hosts` lines or an Ansible inventory, saves a range's config as a blueprint, builds templates and follows the build log, and installs or removes Ansible roles and collections by their Galaxy name.
 - Checked against a live Ludus 2.3.11 server: every read, a one-VM deploy with its follow-up snapshot, and a per-VM snapshot made and deleted.
 - Not run against the live server, only against a stand-in that answers as the Ludus client source says it does: the engagement switch, creating and deleting a range, destroying a VM, testing-mode access, saving a blueprint, building a template, installing a role.
-- The snapshot that follows a deploy is held in memory: after a restart of `core` during a deploy it is not taken.
+- After Ludus accepts a deploy, `core` saves the snapshot request in `lab.json`. On restart it resumes polling the original range for requests under 24 hours old. Changing the server, user, certificate pin or saved credential clears pending requests. Switching the selected range preserves them.
+- Recovery requires an observed `DEPLOYING` state and a subsequent `SUCCESS`. An interrupted snapshot has an unknown outcome. Check the range before retrying. Recovery never repeats a deploy or resends an in-flight snapshot. A crash between server acceptance and the first local save can still lose the request.
 - The drawing is read-only: a range is changed by editing its config, not by dragging machines.
 - Not built, and still done in Ludus itself: the VM console, users, groups and sharing a range or blueprint, blueprint sources, adding a template or role from local files, and roles for every user of the server.
 - Composing a range from an engagement's assets is not built.
 
 ## Model choice
 
-**Proven:** The model lists are tested against stand-ins; Ollama's was read from a real server.
+**Browser verification.** [Playwright](../gui/tests/browser-controls.mjs) ran the Assistant tab in headless Chrome against local API fixtures. It selected and saved the Raven model, verified that active workers lock their selector, refreshed the worker list and saved a different worker model without changing Raven.
 
-**Not proven or not built:** The other lists come from documentation. Fixed lists age; AWS Bedrock has none. The Assistant tab's select has not been seen in the running app.
+**Provider coverage.** Ollama's list was read from a real server. Fixed lists age and AWS Bedrock has no model list here. The browser test uses simulated provider responses.
 
 - The Assistant tab offers each provider's own models (asked from the provider, or a fixed list for the Claude and Codex subscriptions) and a model that is not on the list is refused on save, for Raven and for the crows.
-- The lists are read from documentation and tested against stand-ins: only Ollama's has been read from a real server.
 - Z.ai and custom gateways document no model list, so one is tried and a model there may have to be saved as unverified; AWS Bedrock has no list here (it needs a signed AWS request).
 - DeepSeek's list path is from its documentation; Deploy.com's is not documented and comes from a request made without a key, which the endpoint answered. Neither list has been read with a key, and no run has been made on either provider.
 - The fixed lists age: a model released after them is refused until the list in `assistant.py` is updated.
 - The fixed list for Claude Code was wrong once: it offered `mythos` as an alias, which the CLI refuses (seen at 2.1.332; `claude-mythos-5-2` answered). It is offered no longer, and a role saved with it is reported not ready and told the id to use. The other aliases (`opus`, `sonnet`, `haiku`, `fable`, `best`, `opusplan`) are from Anthropic's alias table; `fable` and `opus` were seen to answer in the stack, the rest were not tried.
-- The Assistant tab's select has not been seen in the running app.
 
 ## Web application surface
 
@@ -185,7 +182,7 @@ When a change lands, update the row in the README and the section here in the sa
 
 **Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes. Live in the Compose stack (2026-12-16, `f6dc248`): `core` reads `assistant-gate` over the control socket (inaccessible from `assistant`), and zero-prompt `keep_alive` load (`done_reason: "load"`, `response: ""`) and unload (`keep_alive: 0`, `done_reason: "unload"`) succeeded against the real `turboharness-local-llm-1` Ollama container with `qwen3:4b`.
 
-**Not proven or not built:** No host port has been opened from the GUI in the stack.
+**Browser checks.** [Chrome tests](../gui/tests/browser-controls.mjs) exercised port validation, opening, changing and closing the selection, choosing a keep-alive interval and restoring the engine default. These tests use simulated responses. No host port was opened in the running stack.
 
 - The control socket needs the stack rebuilt (`docker compose up --build -d`): a stack from before it says so in the card and changes nothing.
 - Seen in the stack on 2026-12-14, after a rebuild: `assistant-gate` makes the socket as root with mode 666 on the volume of the two, `core` (uid 10001) reads the firewall's state over it, the `assistant` container has no such mount, and the gate's loopback port answers 404 to the path that changes the choice. Reading only: no choice was sent over it.
@@ -197,18 +194,15 @@ When a change lands, update the row in the README and the section here in the sa
 
 **Proven:** Base and lab images are pinned by digest, `core`'s dependencies by `uv.lock`, the CLIs and tool environments by version or archive digest. The rebuilt Compose stack at `f6dc248` (+ `core` GID `10001` fix) was started and exercised live on 2026-12-16 (control-socket UID/GID isolation `uid 10001:10001` allowed vs `uid 65534` `EACCES`, HTTP/MCP `401` auth checks, real `runner` plugin execution, real Ollama keep-alive, and live GOAD WireGuard traffic).
 
-**Not proven or not built:** `apt` packages follow the distribution, so a rebuild can differ there.
+**Image selection.** [Compose](../compose.yaml) pins Ollama to the repository digest of the locally running container. The resolved Compose configuration matched that image. No rebuild or restart was needed to check the reference.
 
-- Every base and lab image is pinned by digest.
+- [Image tests](../core/tests/test_image_pins.py) check SHA-256 references on external Compose images and base images in the core Dockerfile. Locally built images are excluded.
+- GUI builds install dependencies from `gui/package-lock.json` with `npm ci`.
 - `core`'s own Python dependencies are installed from the tracked `core/uv.lock` with `uv sync --frozen` (uv itself pinned to 0.13.15), and the Claude Code CLI is pinned to 2.1.332 instead of the `stable` channel.
 - The other tool environments are pinned in `core/Dockerfile` (Impacket 0.13.1, certipy-ad 5.1.0, mitm6 0.3.0, the krbrelayx commit; Codex rust-v0.177.3 and the Antigravity CLI 1.5.30 by archive digest).
 - Still floating: `apt` packages follow the distribution, so a rebuild can differ there.
 - Built and started on 2026-12-14, every service up and both gates healthy, with no job run since: the `assistant-gate` image of its own (`nftables` and `iproute2` on the base image, no tools), the `runner` image taking the locked environment from the base stage, and the Compose changes of the same day (every service without capabilities it does not need and with `no-new-privileges`, `local-llm` on a network of its own).
 
 ## No independent audit
-
-**Proven:** The enforcement is tested in this repository.
-
-**Not proven or not built:** It has not been reviewed by a third party.
 
 The enforcement the README describes is tested in this repository but has not been reviewed by a third party.

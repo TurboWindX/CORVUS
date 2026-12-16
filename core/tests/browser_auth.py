@@ -20,7 +20,12 @@ def test_browser_session_isolation(settings, runner, tmp_path):
         ["node", "node_modules/vite/bin/vite.js", "build", "--outDir", str(dist)],
         cwd=GUI, check=True, timeout=120,
     )
-    app = create_app(settings.model_copy(update={"gui_dir": dist}), runner=runner)
+    # A retired approval with no plugin files exercises revocation without running a plugin.
+    approvals = settings.engagement_dir / "approved_plugins.json"
+    approvals.write_text(json.dumps({"version": 1, "approved": {
+        "ab" * 32: {"plugin_id": "retired", "plugin_version": "1.0.0"},
+    }}), encoding="utf-8")
+    app = create_app(settings.model_copy(update={"gui_dir": dist, "plugins_dir": None}), runner=runner)
     h = app.state.harness
 
     async def exercise():
@@ -38,3 +43,5 @@ def test_browser_session_isolation(settings, runner, tmp_path):
             )
 
     asyncio.run(exercise())
+    assert json.loads(approvals.read_text(encoding="utf-8"))["approved"] == {}
+    assert any(entry["kind"] == "plugin_revoked" for entry in h.evidence.read())

@@ -143,6 +143,27 @@ def test_the_plans_title_is_the_harnesss_words_not_the_authors(settings, runner,
     assert "IGNORE" not in json.dumps(plan)
 
 
+def test_operator_review_pins_only_the_displayed_digest_and_engagement(settings, runner, tmp_path):
+    c = _core(settings, runner, tmp_path)
+    url = "/api/plugins/probe"
+    assert c.get("/api/plugins/review", headers={"X-Operator-Token": "invalid"}).status_code == 401
+    catalog = c.get("/api/plugins/review", headers=_h(c)).json()
+    assert not catalog["approvals"]
+    review = {"engagement": catalog["engagement"], "digest": catalog["plugins"][0]["digest"]}
+    for wrong in [{"digest": "f" * 64}, {"engagement": "other"}]:
+        assert c.post(url + "/approve", headers=_h(c), json={**review, **wrong}).status_code == 409
+    assert c.post(url + "/approve", headers=_h(c), json={}).status_code == 422
+    assert not plugins.load_approved(settings.engagement_dir / "approved_plugins.json")
+    assert c.post(url + "/approve", headers=_h(c), json=review).status_code == 200
+    (tmp_path / "plugins" / "probe" / "manifest.json").unlink()
+    catalog = c.get("/api/plugins/review", headers=_h(c)).json()
+    assert not catalog["plugins"] and catalog["approvals"][0]["digest"] == review["digest"]
+    assert c.post("/api/plugins/other/revoke", headers=_h(c), json=review).status_code == 409
+    assert c.post(url + "/revoke", headers=_h(c), json={**review, "engagement": "other"}).status_code == 409
+    assert c.post(url + "/revoke", headers=_h(c), json=review).json()["revoked"] == [review["digest"]]
+    assert not c.get("/api/plugins/review", headers=_h(c)).json()["approvals"]
+
+
 def test_a_client_engagement_refuses_an_unapproved_plugin_until_the_operator_pins_it(settings, runner, tmp_path):
     c = _core(settings, runner, tmp_path)
     refused = _propose(c)
