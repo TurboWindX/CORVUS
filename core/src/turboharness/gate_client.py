@@ -13,7 +13,11 @@ import httpx
 
 
 class GateClientError(RuntimeError):
-    """Raised when the gate control socket refuses or cannot complete a pivot request."""
+    """Raised when a gate refuses or cannot complete a control request."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class GateClient(Protocol):
@@ -75,7 +79,8 @@ class UnixGateClient:
                 detail = str(data.get("detail") or data)
             except ValueError:
                 detail = reply.text[:300]
-            raise GateClientError(detail or f"{self._what} refused request ({reply.status_code})")
+            raise GateClientError(detail or f"{self._what} refused request ({reply.status_code})",
+                                  status=reply.status_code)
         return reply.json()
 
     async def info(self) -> dict:
@@ -206,6 +211,7 @@ class UnixPivotSshClient(PivotSshClient):
 class AssistantGateClient(Protocol):
     async def host_llm(self) -> dict: ...
     async def set_host_llm(self, allow: bool, ports: list[int]) -> dict: ...
+    async def reset_host_llm(self, review: dict) -> dict: ...
 
 
 class UnixAssistantGateClient(UnixGateClient):
@@ -220,3 +226,6 @@ class UnixAssistantGateClient(UnixGateClient):
 
     async def set_host_llm(self, allow: bool, ports: list[int]) -> dict:
         return await self._req("POST", "/host-llm", {"allow": bool(allow), "ports": list(ports)})
+
+    async def reset_host_llm(self, review: dict) -> dict:
+        return await self._req("POST", "/host-llm/reset", review)

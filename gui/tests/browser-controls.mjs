@@ -22,6 +22,7 @@ try {
   const problems = [];
   const posts = [];
   const answers = { ...ANSWERS, ...roles.answers, ...scope.answers };
+  const environment = { allow: true, ports: [8000] };
   const engagement = answers["/engagements"].active;
   const digest = "ab".repeat(32);
   const plugin = { id: "fixture", version: "1.0.0", digest, action_class: "read", trust: "lab_unpinned" };
@@ -53,8 +54,14 @@ try {
         return route.fulfill({ json: answers[path] });
       }
       if (path === "/assistant/host-llm") {
-        answers[path] = { ...answers[path], allowed: body.allow, ports: body.ports };
+        answers[path] = { ...answers[path], allowed: body.allow, ports: body.ports, environment };
         return route.fulfill({ json: answers[path] });
+      }
+      if (path === "/assistant/host-llm/reset") {
+        const state = { ...answers["/assistant/host-llm"], allowed: environment.allow,
+          ports: environment.ports, source: "environment", environment: undefined };
+        answers["/assistant/host-llm"] = state;
+        return route.fulfill({ json: state });
       }
       if (path === "/local-llm/keep-alive") {
         const status = answers["/local-llm/status"];
@@ -123,6 +130,15 @@ try {
   await host.getByText(/on ports 1234\./).waitFor();
   await hostButton("Close").click();
   await host.getByText(/^Closed:/).waitFor();
+  await hostButton("Restore environment defaults").click();
+  await host.getByText("Allow host access on ports 8000?").waitFor();
+  await hostButton("Cancel").click();
+  assert.equal(posts.length, 8);
+  await hostButton("Restore environment defaults").click();
+  await hostButton("Confirm restore").click();
+  await host.getByText(/environment variables decide/).waitFor();
+  assert.equal(await ports.inputValue(), "8000");
+  assert.equal(await hostButton("Restore environment defaults").count(), 0);
   const keep = page.locator(".local-keep-alive select");
   await keep.selectOption("300");
   await page.getByText(/Local models now stay loaded for 5 min/).first().waitFor();
@@ -133,6 +149,7 @@ try {
     { path: "/assistant/host-llm", body: { allow: true, ports: [1234, 11434] } },
     { path: "/assistant/host-llm", body: { allow: true, ports: [1234] } },
     { path: "/assistant/host-llm", body: { allow: false, ports: [1234] } },
+    { path: "/assistant/host-llm/reset", body: { previous: { allow: false, ports: [1234] }, environment } },
     { path: "/local-llm/keep-alive", body: { seconds: 300 } },
     { path: "/local-llm/keep-alive", body: { seconds: null } },
   ]);

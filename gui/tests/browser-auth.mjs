@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { modelChoice } from "../screenshots/fixtures.ts";
 
 const { url, setup, passphrase, engagement } = JSON.parse(readFileSync(0, "utf8"));
 const origin = new URL(url);
@@ -57,6 +58,21 @@ try {
   assert.equal((await revokedApproval).status(), 200);
   await approvals.getByText("No plugin directory configured.").waitFor();
   assert.equal(await approvals.getByText("ab".repeat(32)).count(), 0);
+
+  // Supply the absent model provider's catalog. Host settings still go to the temporary core.
+  await page.route("**/api/assistant/model", route => route.fulfill({ json: modelChoice }));
+  // Return a temporary, closed override to the equally closed stack defaults.
+  await page.locator(".rail-item").filter({ has: page.getByText("Assistant", { exact: true }) }).click();
+  await page.locator(".assistant-subnav button").filter({ hasText: "Local Engine" }).click();
+  const host = page.locator(".host-models-card");
+  await host.getByRole("button", { name: "Restore environment defaults" }).click();
+  await host.getByText("Close host access?", { exact: true }).waitFor();
+  const reset = page.waitForResponse("**/api/assistant/host-llm/reset");
+  await host.getByRole("button", { name: "Confirm restore" }).click();
+  assert.equal((await reset).status(), 200);
+  await host.getByText(/environment variables decide/).waitFor();
+  assert.equal(await host.getByRole("textbox").inputValue(), "8000");
+  await page.unroute("**/api/assistant/model");
 
   // Create a real same-origin history entry while signed in. Back must require login.
   await page.goto(new URL("/?second", origin).href);

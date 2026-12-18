@@ -23,7 +23,7 @@ from starlette.responses import PlainTextResponse
 from mcp.server.transport_security import TransportSecuritySettings
 
 from .. import __version__, plugins as plugin_sdk
-from ..assistant_gate import HostLLMError, check_operator_ports
+from ..assistant_gate import HostLLMError, HostLLMReset, check_operator_ports
 from ..auth import AuthError
 from ..autonomy import AutonomyError, MandateRequest
 from ..depot import DepotError
@@ -2832,6 +2832,8 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
 
     def host_llm_view(state: dict) -> dict:
         return {
+            **({"environment": state["host_llm_environment"]} if "host_llm_environment" in state else {}),
+            **({"reset_problem": state["host_llm_reset_problem"]} if "host_llm_reset_problem" in state else {}),
             "available": True,
             "reason": "",
             "allowed": bool(state.get("host_llm_allowed")),
@@ -2850,6 +2852,22 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
             return {"available": False, "reason": str(exc)[:300], "allowed": False, "ports": [], "addresses": [],
                     "source": "", "locked": False, "problem": ""}
 
+    @app.post("/api/assistant/host-llm/reset")
+    async def host_llm_reset(body: HostLLMReset, who: str = Depends(operator)) -> dict:
+        try:
+            view = host_llm_view(await harness.assistant_gate.reset_host_llm(body.model_dump()))
+        except GateClientError as exc:
+            raise HTTPException(exc.status if exc.status in (400, 409) else 502, str(exc)[:300]) from exc
+        if (not view["locked"] or view["source"] != "environment"
+                or view["allowed"] != body.environment.allow or view["ports"] != body.environment.ports):
+            raise HTTPException(502, "The gate did not confirm restoration of the environment settings.")
+        harness.evidence.append(
+            "assistant_host_llm_reset",
+            {key: view[key] for key in ("source", "allowed", "ports", "addresses")},
+            operator=who,
+        )
+        return view
+
     @app.post("/api/assistant/host-llm")
     async def host_llm_set(body: HostLLMBody, who: str = Depends(operator)) -> dict:
         try:
@@ -2861,7 +2879,10 @@ def create_app(settings: Settings | None = None, runner: Runner | None = None, g
         try:
             view = host_llm_view(await harness.assistant_gate.set_host_llm(body.allow, ports))
         except GateClientError as exc:
-            raise HTTPException(502, str(exc)[:300]) from exc
+            raise HTTPException(exc.status if exc.status == 400 else 502, str(exc)[:300]) from exc
+        if (not view["locked"] or view["source"] != "operator"
+                or view["allowed"] != body.allow or view["ports"] != ports):
+            raise HTTPException(502, "The gate did not confirm the requested host port settings.")
         harness.evidence.append(
             "assistant_host_llm_changed",
             {"allowed": view["allowed"], "ports": view["ports"], "addresses": view["addresses"]},

@@ -7,6 +7,7 @@ does not mount, and the gate keeps it in a file beside that socket."""
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -122,14 +123,128 @@ def test_rules_that_cannot_be_put_in_place_leave_the_choice_before(tmp_path):
     assert "tcp dport { 11434 } accept" in applied[-1]
 
 
-def test_a_file_that_is_not_a_choice_is_no_choice(tmp_path):
+def test_invalid_override_does_not_reenable_environment_access(tmp_path, monkeypatch):
     path = tmp_path / HOST_LLM_STATE
-    for text in ("", "nope", "[]", '{"allow": "yes", "ports": [11434]}', '{"allow": true, "ports": [22]}'):
+    monkeypatch.setenv("TH_ASSISTANT_ALLOW_HOST_LLM", "1")
+    for text in ("", "nope", "[]", '{"allow": "yes", "ports": [11434]}', '{"allow": true, "ports": [22]}',
+                 '{"allow": true, "ports": 11434}', '{"allow": true, "ports": []}'):
         path.write_text(text, encoding="utf-8")
-        assert read_host_llm(path) is None
-        state = gate(tmp_path, []).apply()
-        assert state["host_llm_source"] == "environment" and state["host_llm_allowed"] is False
+        applied = []
+        state = gate(tmp_path, applied).apply()
+        assert state["locked"] and state["host_llm_source"] == "invalid"
+        assert not state["host_llm_allowed"] and HOST not in applied[-1]
+        assert path.read_text(encoding="utf-8") == text
     assert read_host_llm(None) is None
+
+
+def test_restore_environment_requires_current_preview_and_survives_restart(tmp_path, monkeypatch):
+    applied = []
+    g = gate(tmp_path, applied)
+    monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "8000")
+    g.set_host_llm(False, [8000])
+    body = {"previous": {"allow": False, "ports": [8000]}, "environment": {"allow": False, "ports": [8000]}}
+    with TestClient(create_assistant_gate_ctl_app(g)) as ctl:
+        assert ctl.get("/host-llm").json()["host_llm_environment"] == body["environment"]
+        assert ctl.post("/host-llm/reset", json={}).status_code == 422
+        monkeypatch.setenv("TH_ASSISTANT_ALLOW_HOST_LLM", "1")
+        assert ctl.post("/host-llm/reset", json=body).status_code == 409
+        assert len(applied) == 1 and read_host_llm(tmp_path / HOST_LLM_STATE) == (False, (8000,))
+        monkeypatch.setenv("TH_ASSISTANT_ALLOW_HOST_LLM", "0")
+        g.set_host_llm(True, [11434])
+        assert ctl.post("/host-llm/reset", json=body).status_code == 409
+        body["previous"] = {"allow": True, "ports": [11434]}
+        result = ctl.post("/host-llm/reset", json=body)
+        assert result.status_code == 200 and result.json()["host_llm_source"] == "environment"
+        assert HOST not in applied[-1] and not (tmp_path / HOST_LLM_STATE).exists()
+        assert ctl.post("/host-llm/reset", json=body).status_code == 409
+    monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "1234")
+    state = gate(tmp_path, []).apply()
+    assert state["host_llm_source"] == "environment" and state["host_llm_ports"] == [1234]
+
+
+def test_reset_timeout_restores_the_override_and_reports_unconfirmed_rollback(tmp_path, monkeypatch):
+    path = tmp_path / HOST_LLM_STATE
+    gate(tmp_path, []).set_host_llm(False, [1234])
+    original = path.read_bytes()
+    attempts = []
+
+    def timeout(*args, **kwargs):
+        attempts.append(path.exists())
+        raise subprocess.TimeoutExpired("nft", 10)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    g = AssistantGate(state_path=path, counter_fn=lambda: 0)
+    monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "8000")
+    body = {"previous": {"allow": False, "ports": [1234]}, "environment": {"allow": False, "ports": [8000]}}
+    with TestClient(create_assistant_gate_ctl_app(g)) as ctl:
+        response = ctl.post("/host-llm/reset", json=body)
+        assert "rollback both failed" in response.text
+    assert attempts == [False, True] and path.read_bytes() == original
+    assert not g.status()["locked"]
+
+
+def test_failed_reset_reports_lost_override_if_rollback_cannot_write(tmp_path, monkeypatch):
+    path = tmp_path / HOST_LLM_STATE
+    gate(tmp_path, []).set_host_llm(False, [1234])
+    g = gate(tmp_path, [], fail=["rules refused"])
+    monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "8000")
+
+    def refuse_restore(src, dst):
+        assert dst == path
+        raise PermissionError()
+
+    monkeypatch.setattr("turboharness.assistant_gate.os.replace", refuse_restore)
+    body = {"previous": {"allow": False, "ports": [1234]}, "environment": {"allow": False, "ports": [8000]}}
+    with TestClient(create_assistant_gate_ctl_app(g)) as ctl:
+        response = ctl.post("/host-llm/reset", json=body)
+        assert response.status_code == 500 and "restore the saved settings" in response.text
+        state = ctl.get("/host-llm").json()
+        assert not state["locked"] and state["problem"] == response.json()["detail"]
+    assert not path.exists() and not path.with_suffix(".tmp").exists()
+
+
+def test_cannot_read_previous_settings_does_not_erase_them(tmp_path, monkeypatch):
+    path = tmp_path / HOST_LLM_STATE
+    applied = []
+    g = gate(tmp_path, applied)
+    g.set_host_llm(False, [1234])
+    original = path.read_bytes()
+    with monkeypatch.context() as patch:
+        def refuse_read(self):
+            raise PermissionError("denied")
+
+        patch.setattr(Path, "read_bytes", refuse_read)
+        with pytest.raises(HostLLMError, match="Cannot back up"):
+            g.set_host_llm(True, [11434])
+    assert path.read_bytes() == original and len(applied) == 1
+
+
+def test_reset_refuses_unsafe_defaults_and_rolls_back_failed_reload(tmp_path, monkeypatch):
+    path = tmp_path / HOST_LLM_STATE
+    g = gate(tmp_path, [])
+    g.set_host_llm(False, [1234])
+    original = path.read_bytes()
+    monkeypatch.setenv("TH_ASSISTANT_ALLOW_HOST_LLM", "1")
+    failure = []
+    applied = []
+    current = gate(tmp_path, applied, fail=failure)
+    current.apply()
+    body = {"previous": {"allow": False, "ports": [1234]}, "environment": {"allow": True, "ports": [22]}}
+    with TestClient(create_assistant_gate_ctl_app(current)) as ctl:
+        monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "22")
+        assert "host_llm_reset_problem" in ctl.get("/host-llm").json()
+        assert ctl.post("/host-llm/reset", json=body).status_code == 400
+        assert len(applied) == 1 and path.read_bytes() == original
+        monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "8000")
+        body["environment"]["ports"] = [8000]
+        failure.append("fixture rejected")
+        refused = ctl.post("/host-llm/reset", json=body)
+        assert refused.status_code == 500 and "fixture rejected" in refused.text
+        assert path.read_bytes() == original and HOST not in applied[-1]
+        assert current.status()["locked"] and current.status()["host_llm_source"] == "operator"
+        state = ctl.post("/host-llm/reset", json=body).json()
+        assert state["host_llm_source"] == "environment" and state["host_llm_allowed"]
+        assert state["host_llm_ports"] == [8000] and not path.exists()
 
 
 def test_the_host_address_that_cannot_be_found_opens_nothing_and_says_so(tmp_path):
@@ -147,6 +262,9 @@ def test_only_the_control_socket_changes_the_choice(tmp_path):
     g = gate(tmp_path, applied)
     with TestClient(create_assistant_gate_app(g)) as loopback:
         assert loopback.get("/status").json()["host_llm_allowed"] is False
+        g.set_host_llm(False, [1234])
+        assert "host_llm_environment" not in loopback.get("/status").json()
+        assert loopback.post("/host-llm/reset", json={}).status_code == 404
         for method, path in (("post", "/host-llm"), ("get", "/host-llm"), ("put", "/status"), ("post", "/status")):
             assert getattr(loopback, method)(path, **({"json": {"allow": True, "ports": [11434]}}
                                                        if method != "get" else {})).status_code in (404, 405)
@@ -168,7 +286,7 @@ class ThroughControl:
 
     def _answer(self, reply) -> dict:
         if reply.status_code >= 400:
-            raise GateClientError(str(reply.json().get("detail")))
+            raise GateClientError(str(reply.json().get("detail")), status=reply.status_code)
         return reply.json()
 
     async def host_llm(self) -> dict:
@@ -176,6 +294,9 @@ class ThroughControl:
 
     async def set_host_llm(self, allow: bool, ports: list[int]) -> dict:
         return self._answer(self.control.post("/host-llm", json={"allow": allow, "ports": ports}))
+
+    async def reset_host_llm(self, review: dict) -> dict:
+        return self._answer(self.control.post("/host-llm/reset", json=review))
 
 
 def test_the_operator_opens_and_closes_it_from_core(settings, runner, tmp_path):
@@ -211,6 +332,21 @@ def test_the_operator_opens_and_closes_it_from_core(settings, runner, tmp_path):
             assert closed["allowed"] is False and closed["addresses"] == [] and HOST not in applied[-1]
             assert c.harness.evidence.read()[-1]["payload"]["allowed"] is False
 
+            current = c.get("/api/assistant/host-llm", headers=auth).json()
+            reset = {"previous": {"allow": False, "ports": current["ports"]}, "environment": current["environment"]}
+            endpoint = "/api/assistant/host-llm/reset"
+            assert c.post(endpoint, json=reset).status_code == 401
+            assert c.post(endpoint, json={"environment": reset["environment"]}, headers=auth).status_code == 422
+            unchanged = len(c.harness.evidence.read())
+            assert c.post(endpoint, json={**reset, "previous": body}, headers=auth).status_code == 409
+            assert len(c.harness.evidence.read()) == unchanged
+            restored = c.post(endpoint, json=reset, headers=auth)
+            assert restored.status_code == 200 and restored.json()["source"] == "environment"
+            last = c.harness.evidence.read()[-1]
+            assert last["kind"] == "assistant_host_llm_reset" and last["operator"] == "operator"
+            assert not last["payload"]["allowed"] and last["payload"]["source"] == "environment"
+            assert not (tmp_path / HOST_LLM_STATE).exists()
+
 
 def test_a_stack_with_no_control_socket_says_so_and_changes_nothing(settings, runner):
     with core_client(settings, runner) as c:
@@ -221,6 +357,9 @@ def test_a_stack_with_no_control_socket_says_so_and_changes_nothing(settings, ru
         records = len(c.harness.evidence.read())
         refused = c.post("/api/assistant/host-llm", json={"allow": True, "ports": [11434]}, headers=auth)
         assert refused.status_code == 502 and "not configured" in refused.json()["detail"]
+        choice = {"allow": False, "ports": [8000]}
+        reset = c.post("/api/assistant/host-llm/reset", headers=auth, json={"previous": choice, "environment": choice})
+        assert reset.status_code == 502 and "not configured" in reset.json()["detail"]
         assert len(c.harness.evidence.read()) == records
 
 

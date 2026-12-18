@@ -4,6 +4,9 @@
  * engine stays loaded. Pure, so that the wording and the checks are tested without a browser.
  */
 
+export type HostPortChoice = { allow: boolean; ports: number[] };
+export type HostPortReset = { previous: HostPortChoice; environment: HostPortChoice };
+
 export interface HostLLMState {
   /** False when this stack has no control socket to the assistant's firewall. */
   available: boolean;
@@ -12,8 +15,10 @@ export interface HostLLMState {
   ports: number[];
   /** The addresses of this machine as the assistant's container sees them; empty when closed. */
   addresses: string[];
-  /** "operator": chosen here. "environment": never chosen here, the stack's variables decide. */
+  /** An invalid saved choice keeps host access closed until the operator replaces it. */
   source: string;
+  environment?: HostPortChoice;
+  reset_problem?: string;
   locked: boolean;
   problem: string;
 }
@@ -58,10 +63,10 @@ export function hostLine(state: HostLLMState): string {
   return `Open: the assistant reaches this machine (${state.addresses.join(", ")}) on ports ${ports}.`;
 }
 
-/** Where the present state comes from, when that is not a choice made here. */
+/** Identify effective defaults even when they match a previous manual choice. */
 export function sourceLine(state: HostLLMState): string {
   return state.available && state.source === "environment"
-    ? "Not chosen here yet: the stack's environment variables decide."
+    ? "The stack's environment variables decide."
     : "";
 }
 

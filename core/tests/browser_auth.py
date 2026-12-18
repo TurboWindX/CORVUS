@@ -5,15 +5,19 @@ import json
 from pathlib import Path
 import subprocess
 
+import httpx
+
 from test_api import PASSPHRASE
 from test_auth_loopback import _serve
 from turboharness.api.app import create_app
+from turboharness.assistant_gate import AssistantGate, create_assistant_gate_ctl_app
+from turboharness.gate_client import UnixAssistantGateClient
 
 
 GUI = Path(__file__).resolve().parents[2] / "gui"
 
 
-def test_browser_session_isolation(settings, runner, tmp_path):
+def test_browser_session_isolation(settings, runner, tmp_path, monkeypatch):
     # Keep the developer's dist directory and any running stack untouched.
     dist = tmp_path / "gui"
     subprocess.run(
@@ -25,7 +29,19 @@ def test_browser_session_isolation(settings, runner, tmp_path):
     approvals.write_text(json.dumps({"version": 1, "approved": {
         "ab" * 32: {"plugin_id": "retired", "plugin_version": "1.0.0"},
     }}), encoding="utf-8")
-    app = create_app(settings.model_copy(update={"gui_dir": dist, "plugins_dir": None}), runner=runner)
+    # Use a real control app and temporary file. Only the transport and firewall are simulated.
+    monkeypatch.setenv("TH_ASSISTANT_ALLOW_HOST_LLM", "0")
+    monkeypatch.setenv("TH_ASSISTANT_LOCAL_PORTS", "8000")
+    monkeypatch.setenv("TH_CORE_ADDR", "10.213.251.2:8787")
+    monkeypatch.delenv("TH_LOCAL_LLM_ADDR", raising=False)
+    choice = tmp_path / "host-llm.json"
+    gate = AssistantGate(state_path=choice, apply_fn=lambda _: None, counter_fn=lambda: 0, resolve_fn=lambda: ())
+    gate.set_host_llm(False, [1234])
+    control = httpx.ASGITransport(app=create_assistant_gate_ctl_app(gate))
+    gate_client = UnixAssistantGateClient(None)
+    monkeypatch.setattr(gate_client, "_client", lambda: httpx.AsyncClient(transport=control, base_url="http://gate"))
+    app = create_app(settings.model_copy(update={"gui_dir": dist, "plugins_dir": None, "assistant_url": ""}),
+                     runner=runner, assistant_gate=gate_client)
     h = app.state.harness
 
     async def exercise():
@@ -45,3 +61,6 @@ def test_browser_session_isolation(settings, runner, tmp_path):
     asyncio.run(exercise())
     assert json.loads(approvals.read_text(encoding="utf-8"))["approved"] == {}
     assert any(entry["kind"] == "plugin_revoked" for entry in h.evidence.read())
+    assert not choice.exists() and gate.status()["host_llm_source"] == "environment"
+    resets = [e for e in h.evidence.read() if e["kind"] == "assistant_host_llm_reset"]
+    assert len(resets) == 1 and resets[0]["payload"]["ports"] == [8000]

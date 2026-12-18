@@ -19,7 +19,7 @@ const nothing = () => {};
 
 function draw(state: HostLLMState | null, draft: string, signedIn = true): string {
   return renderToStaticMarkup(
-    createElement(HostModelsView, { state, signedIn, draft, onDraft: nothing, onSet: nothing }),
+    createElement(HostModelsView, { state, signedIn, draft, onDraft: nothing, onSet: nothing, onReset: nothing }),
   );
 }
 
@@ -46,6 +46,16 @@ describe("ports of this machine", () => {
     expect(hostLine({ ...closed, available: false })).toBe("This stack cannot change it from here.");
     expect(sourceLine(closed)).toContain("environment variables decide");
     expect(sourceLine(open)).toBe("");
+  });
+
+  it("requires an operator choice and a preview before offering a reset", () => {
+    const environment = { allow: false, ports: [8000] };
+    expect(draw({ ...open, environment }, "")).toContain("Restore environment defaults");
+    expect(draw({ ...closed, environment }, "")).not.toContain("Restore environment defaults");
+    expect(draw({ ...open, environment }, "", false)).not.toContain("Restore environment defaults");
+    expect(draw(open, "")).not.toContain("Restore environment defaults");
+    expect(draw({ ...closed, source: "invalid" }, "")).toContain("Save closed");
+    expect(draw({ ...closed, locked: false }, "")).toContain("unconfirmed");
   });
 
   it("offers to open when closed, and to change or close when open", () => {

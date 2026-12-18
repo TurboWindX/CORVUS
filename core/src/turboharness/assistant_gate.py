@@ -18,8 +18,8 @@ What `assistant-gate` allows out of the assistant container:
    own machine. Turn it on when the Crow runs on a model on the host, and name its ports.
    The operator does that in the GUI (Assistant tab): `core` sends the choice over a control
    socket on a volume the `assistant` container does not mount, and this gate keeps it in a
-   file beside that socket. Until the operator has chosen, `TH_ASSISTANT_ALLOW_HOST_LLM=1` and
-   `TH_ASSISTANT_LOCAL_PORTS` decide, as before. The assistant shares this network namespace
+   file beside that socket. With no override, `TH_ASSISTANT_ALLOW_HOST_LLM` and
+   `TH_ASSISTANT_LOCAL_PORTS` decide. The assistant shares this network namespace
    and reaches the loopback port below: it reads the state there and can change nothing.
 5. DNS (UDP/TCP 53) and HTTPS (TCP 443) to **public** IP addresses ONLY — all private RFC1918,
    link-local/cloud-metadata (`169.254.0.0/16`), CGNAT, loopback, and IPv4-mapped IPv6 ranges are
@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 TABLE = "th_assistant_egress"
 ASSISTANT_GATE_PORT = 8793
@@ -56,6 +56,26 @@ HOST_LLM_STATE = "host-llm.json"
 
 class HostLLMError(ValueError):
     """The operator's choice was refused, or could not be put in place."""
+
+
+class HostLLMConflict(HostLLMError):
+    """The settings no longer match the operator's review."""
+
+
+class HostLLMApplyError(HostLLMError):
+    """The firewall or saved override could not be updated."""
+
+
+class HostLLMChoice(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    allow: bool
+    ports: list[int] = Field(max_length=64)
+
+
+class HostLLMReset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    previous: HostLLMChoice
+    environment: HostLLMChoice
 
 
 def check_operator_ports(ports) -> tuple[int, ...]:
@@ -72,17 +92,24 @@ def check_operator_ports(ports) -> tuple[int, ...]:
     return tuple(sorted(clean))
 
 
+def _saved_choice(raw: bytes) -> tuple[bool, tuple[int, ...]]:
+    saved = HostLLMChoice.model_validate_json(raw)
+    ports = check_operator_ports(saved.ports)
+    if saved.allow and not ports:
+        raise HostLLMError("missing host ports")
+    return saved.allow, ports
+
+
 def read_host_llm(path: Path | None) -> tuple[bool, tuple[int, ...]] | None:
-    """The operator's saved choice, or None when there is none that can be read as one."""
+    """Only an absent override permits fallback to environment defaults."""
     if path is None:
         return None
     try:
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(saved, dict) or not isinstance(saved.get("allow"), bool):
-            return None
-        return saved["allow"], check_operator_ports(saved.get("ports"))
-    except (OSError, ValueError):
+        return _saved_choice(path.read_bytes())
+    except FileNotFoundError:
         return None
+    except (OSError, ValueError):
+        raise HostLLMError("Cannot read the saved host port settings.") from None
 
 _PRIVATE_V4 = (
     "0.0.0.0/8",
@@ -148,6 +175,23 @@ def parse_local_ports(raw: str | None) -> tuple[int, ...]:
             raise ValueError(f"local LLM port out of range: {p}")
         ports.append(p)
     return tuple(sorted(set(ports)))
+
+
+def _environment_choice() -> tuple[bool, tuple[int, ...]]:
+    allow = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "0").strip().lower() in ("1", "true", "yes")
+    return allow, parse_local_ports(os.environ.get("TH_ASSISTANT_LOCAL_PORTS"))
+
+
+def _reset_defaults() -> HostLLMChoice:
+    try:
+        allow, ports = _environment_choice()
+        if allow:
+            check_operator_ports(ports)
+            if not ports:
+                raise HostLLMError("missing host ports")
+        return HostLLMChoice(allow=allow, ports=list(ports))
+    except ValueError:
+        raise HostLLMError("Check the stack's host port settings before restoring defaults.") from None
 
 
 def resolve_host_llm_ips(hostname: str = "host.docker.internal") -> tuple[str, ...]:
@@ -255,7 +299,7 @@ def assistant_ruleset(
 def _apply_nft(text: str) -> str | None:
     try:
         res = subprocess.run(["nft", "-f", "-"], input=text, text=True, capture_output=True, timeout=10)
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         return f"nft not available: {exc}"
     if res.returncode != 0:
         return (res.stderr or res.stdout or f"nft exited {res.returncode}").strip()[:300]
@@ -277,7 +321,7 @@ def _blocked_packets() -> int | None:
                 if isinstance(expr, dict) and "counter" in expr:
                     total += int((expr["counter"] or {}).get("packets") or 0)
         return total
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
 
 
@@ -290,8 +334,8 @@ class AssistantGate:
         self._counter_fn = counter_fn
         self._resolve_fn = resolve_fn
         self._state_path = state_path
-        self._lock = threading.Lock()
-        self._choice_lock = threading.Lock()
+        # Reloads and status reads must see the whole update, including any rollback.
+        self._lock = threading.RLock()
         self.host_llm_allowed = False
         self.host_llm_source = "environment"
         self.locked = False
@@ -314,14 +358,14 @@ class AssistantGate:
                     self.local_llm_ip, self.local_llm_port = parse_addr_port(raw_local_llm, 11434)
                 else:
                     self.local_llm_ip, self.local_llm_port = "", 11434
-                saved = read_host_llm(self._state_path)
-                if saved is not None:        # the operator has chosen: the environment no longer decides
-                    allow_host, self.host_llm_ports = saved
-                    self.host_llm_source = "operator"
+                try:
+                    saved = read_host_llm(self._state_path)
+                except HostLLMError:
+                    allow_host, self.host_llm_ports = False, ()
+                    self.host_llm_source = "invalid"
                 else:
-                    allow_host = os.environ.get("TH_ASSISTANT_ALLOW_HOST_LLM", "0").strip().lower() in ("1", "true", "yes")
-                    self.host_llm_ports = parse_local_ports(os.environ.get("TH_ASSISTANT_LOCAL_PORTS"))
-                    self.host_llm_source = "environment"
+                    allow_host, self.host_llm_ports = saved if saved is not None else _environment_choice()
+                    self.host_llm_source = "operator" if saved is not None else "environment"
                 self.host_llm_allowed = allow_host
                 self.host_llm_ips = tuple(self._resolve_fn()) if allow_host else ()
                 text = assistant_ruleset(
@@ -347,35 +391,76 @@ class AssistantGate:
             return self.status()
 
     def set_host_llm(self, allow: bool, ports) -> dict:
-        """Put the operator's choice in place and keep it. The rules are replaced in one step; if
-        they cannot be, the choice before this one is put back and the error says why."""
-        if self._state_path is None:
-            raise HostLLMError("this gate keeps no choice of the operator's (no control socket)")
+        """Persist and apply the operator's choice, attempting rollback on failure."""
         clean = check_operator_ports(ports)
         if allow and not clean:
             raise HostLLMError("name at least one port")
-        with self._choice_lock:
+        choice = (bool(allow), list(clean))
+        return self._change_choice(
+            json.dumps({"allow": choice[0], "ports": choice[1]}).encode("utf-8"),
+            expected=choice,
+        )
+
+    def reset_host_llm(self, review: HostLLMReset) -> dict:
+        """Clear the override only if both sides of the reviewed change still match."""
+        return self._change_choice(None, review)
+
+    def _change_choice(
+        self,
+        data: bytes | None,
+        review: HostLLMReset | None = None,
+        *,
+        expected: tuple[bool, list[int]] | None = None,
+    ) -> dict:
+        if self._state_path is None:
+            raise HostLLMError("this gate keeps no choice of the operator's (no control socket)")
+        with self._lock:
             try:
                 before = self._state_path.read_bytes()
-            except OSError:
+            except FileNotFoundError:
                 before = None
-            self._write_choice(json.dumps({"allow": bool(allow), "ports": list(clean)}).encode("utf-8"))
+            except OSError:
+                raise HostLLMApplyError("Cannot back up the saved host port settings.") from None
+            if data is None:
+                try:
+                    saved = _saved_choice(before) if before is not None else None
+                except ValueError:
+                    saved = None
+                if (review is None or review.environment != _reset_defaults()
+                        or saved != (review.previous.allow, tuple(review.previous.ports))):
+                    raise HostLLMConflict("Host port settings changed. Refresh and review again.")
+            self._write_choice(data)
             state = self.apply()
-            if not state["locked"]:
-                problem = state["problem"]
-                self._write_choice(before)
-                self.apply()
-                raise HostLLMError(f"the rules could not be changed: {problem}")
+            confirmed = (
+                state["host_llm_source"] == "operator"
+                and (expected is None or (state["host_llm_allowed"], state["host_llm_ports"]) == expected)
+            ) if review is None else (
+                state["host_llm_source"] == "environment"
+                and state["host_llm_allowed"] == review.environment.allow
+                and state["host_llm_ports"] == review.environment.ports
+            )
+            if not state["locked"] or not confirmed:
+                problem = state["problem"] or "the gate did not load the requested settings"
+                try:
+                    self._write_choice(before)
+                except HostLLMError as exc:
+                    self.locked = False
+                    self.problem = "Firewall change failed. Could not restore the saved settings. Check the gate immediately."
+                    raise HostLLMApplyError(self.problem) from exc
+                if not self.apply()["locked"]:
+                    self.problem = "Firewall change and rollback both failed. Check the gate immediately."
+                    raise HostLLMApplyError(self.problem)
+                raise HostLLMApplyError(f"the rules could not be changed: {problem}")
             return state
 
     def _write_choice(self, data: bytes | None) -> None:
         path = self._state_path
+        tmp = path.with_suffix(".tmp") if path is not None else None
         try:
             if data is None:
                 path.unlink(missing_ok=True)
                 return
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(data)
@@ -383,9 +468,25 @@ class AssistantGate:
                 os.fsync(fh.fileno())
             os.replace(tmp, path)
         except OSError as exc:
-            raise HostLLMError(f"the choice could not be stored ({type(exc).__name__})") from exc
+            if tmp is not None:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+            raise HostLLMApplyError(f"the choice could not be stored ({type(exc).__name__})") from exc
 
     def status(self) -> dict:
+        with self._lock:
+            return self._status()
+
+    def control_status(self) -> dict:
+        state = self.status()
+        if state["host_llm_source"] == "operator":
+            try:
+                state["host_llm_environment"] = _reset_defaults().model_dump()
+            except HostLLMError as exc:
+                state["host_llm_reset_problem"] = str(exc)
+        return state
+
+    def _status(self) -> dict:
         return {
             "locked": self.locked,
             "problem": self.problem,
@@ -412,12 +513,25 @@ def create_assistant_gate_ctl_app(gate: AssistantGate) -> FastAPI:
 
     @app.get("/host-llm")
     def host_llm() -> dict:
-        return gate.status()
+        return gate.control_status()
+
+    @app.post("/host-llm/reset")
+    def reset_host_llm(body: HostLLMReset) -> dict:
+        try:
+            return gate.reset_host_llm(body)
+        except HostLLMConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except HostLLMApplyError as exc:
+            raise HTTPException(500, str(exc)) from exc
+        except HostLLMError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/host-llm")
     def set_host_llm(body: HostLLMBody) -> dict:
         try:
             return gate.set_host_llm(body.allow, body.ports)
+        except HostLLMApplyError as exc:
+            raise HTTPException(500, str(exc)) from exc
         except HostLLMError as exc:
             raise HTTPException(400, str(exc)) from exc
 

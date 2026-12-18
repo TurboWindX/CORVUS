@@ -124,7 +124,6 @@ relevant section with the change and distinguish live results from simulations a
 - It can keep the files a rule hits, 20 files a plan and no size limit per file (Snaffler.exe caps a kept file at 10 MB): the job streams them into its hold on the runner, the engine seals each into the depot as a file of its own, and the engagement's file quota bounds the whole.
 - Account names can be looked for in files' text (Snaffler's -u).
 - A dry run opens no file (every file is judged by its name, extension and path) and a listing names every share, folder and file the walk saw: neither is Snaffler.exe's.
-- A Kerberos login (an AES key or a ticket) is built and has not yet run against a real domain.
 - An operator can give a plan rule files of their own (laid over Snaffler's set, or replacing it): they are the operator's, not Snaffler's and not vetted by CORVUS, they are checked when the plan is made against what the classifier implements (a rule that would never act is refused, not accepted), and a pattern that backtracks badly stalls the run until the job's timeout.
 - The assistant cannot give them.
 - Target discovery is built: `hosts_from_directory` takes file-server candidates from the collected directory (SMB/file SPNs, a file-server-like name or description, or a server OS; deduplicated and scope-filtered, each with a resolved address), and `--dfs` resolves MS-DFSC referrals, walking a resolved target share only when its server is already one of the plan's hosts and reporting a domain/DC referral rather than following it.
@@ -182,7 +181,9 @@ relevant section with the change and distinguish live results from simulations a
 
 **Proven:** By unit test, the gate's rules for the operator's choice of host ports, the control app and `core`'s routes. Live in the Compose stack (2026-12-16, `f6dc248`): `core` reads `assistant-gate` over the control socket (inaccessible from `assistant`), and zero-prompt `keep_alive` load (`done_reason: "load"`, `response: ""`) and unload (`keep_alive: 0`, `done_reason: "unload"`) succeeded against the real `turboharness-local-llm-1` Ollama container with `qwen3:4b`.
 
-**Browser checks.** [Chrome tests](../gui/tests/browser-controls.mjs) exercised port validation, opening, changing and closing the selection, choosing a keep-alive interval and restoring the engine default. These tests use simulated responses. No host port was opened in the running stack.
+**Browser checks.** [Chrome tests](../gui/tests/browser-controls.mjs) exercised port validation, opening, changing and closing the selection, reviewing and cancelling a restore that would reopen a port, confirming it, and changing and resetting keep-alive. These tests use simulated responses.
+
+**Restore environment defaults.** [Chrome with a temporary backend](../core/tests/browser_auth.py) restored closed defaults through the built GUI, removed the override file and recorded one audit event. The test used a fixture model catalog, an in-process gate control app and a simulated firewall. [Gate tests](../core/tests/test_host_models.py) cover stale previews, damaged settings, restart, failed updates and rollback failures. Applying a restore to the live firewall remains unverified. No live host port was opened.
 
 - The control socket needs the stack rebuilt (`docker compose up --build -d`): a stack from before it says so in the card and changes nothing.
 - Seen in the stack on 2026-12-14, after a rebuild: `assistant-gate` makes the socket as root with mode 666 on the volume of the two, `core` (uid 10001) reads the firewall's state over it, the `assistant` container has no such mount, and the gate's loopback port answers 404 to the path that changes the choice. Reading only: no choice was sent over it.
@@ -200,7 +201,7 @@ relevant section with the change and distinguish live results from simulations a
 - GUI builds install dependencies from `gui/package-lock.json` with `npm ci`.
 - `core`'s own Python dependencies are installed from the tracked `core/uv.lock` with `uv sync --frozen` (uv itself pinned to 0.13.15), and the Claude Code CLI is pinned to 2.1.332 instead of the `stable` channel.
 - The other tool environments are pinned in `core/Dockerfile` (Impacket 0.13.1, certipy-ad 5.1.0, mitm6 0.3.0, the krbrelayx commit; Codex rust-v0.177.3 and the Antigravity CLI 1.5.30 by archive digest).
-- Still floating: `apt` packages follow the distribution, so a rebuild can differ there.
+- Rebuilds can vary. Debian packages track the distribution, separate Python tool environments leave some transitive dependencies unlocked, and the installer script downloaded during the build has no content digest. Pinning the CLI version alone does not verify that script.
 - Built and started on 2026-12-14, every service up and both gates healthy, with no job run since: the `assistant-gate` image of its own (`nftables` and `iproute2` on the base image, no tools), the `runner` image taking the locked environment from the base stage, and the Compose changes of the same day (every service without capabilities it does not need and with `no-new-privileges`, `local-llm` on a network of its own).
 
 ## No independent audit
