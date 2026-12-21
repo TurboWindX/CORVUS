@@ -223,7 +223,7 @@ services:
 
   # --- throwaway targets, profile "lab" ------------------------------------
   lab-web:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.10 } }
 
@@ -233,7 +233,7 @@ services:
     networks: { lab: { ipv4_address: 10.213.77.11 } }
 
   lab-idle:
-    image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+    image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
     command: ["sleep", "infinity"]
     profiles: [lab]
     networks: { lab: { ipv4_address: 10.213.77.12 } }

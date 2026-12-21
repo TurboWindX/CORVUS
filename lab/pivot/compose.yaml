@@ -126,11 +126,11 @@ services:
 
   # A host on the primary segment, to show the first adapter still works after all of this.
   lab-web:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { lab: { ipv4_address: 10.215.77.10 } }
 
   target:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { inner: { ipv4_address: 10.215.120.10 } }
 
   # A file server with nothing but port 8000, and a 16 MB file of random bytes with its digest
@@ -152,27 +152,27 @@ services:
 
   # Alive with every port closed: a host discovery must still say "up" for it.
   idle:
-    image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+    image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
     command: ["sleep", "infinity"]
     networks: { inner: { ipv4_address: 10.215.120.11 } }
 
   # Reachable from the jump host, in the half of the segment the scope excludes.
   witness:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { inner: { ipv4_address: 10.215.120.200 } }
 
   # The deeper segment: what a second hop reaches. Same kinds of hosts as the inner one.
   target2:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { deep: { ipv4_address: 10.215.140.10 } }
 
   idle2:
-    image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+    image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
     command: ["sleep", "infinity"]
     networks: { deep: { ipv4_address: 10.215.140.11 } }
 
   witness2:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { deep: { ipv4_address: 10.215.140.200 } }
 
 volumes:
