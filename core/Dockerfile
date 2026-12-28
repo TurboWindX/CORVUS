@@ -1,13 +1,13 @@
 # Build context is the repository root (see compose.yaml).
 
-FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS gui
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS gui
 WORKDIR /gui
 COPY gui/package.json gui/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY gui/ ./
 RUN npm run build
 
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS base
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
     UV_PYTHON_DOWNLOADS=never
@@ -38,7 +38,7 @@ CMD ["python", "-m", "turboharness", "core"]
 # The base Python image is used directly, NOT the harness base stage: the slower installs below
 # (apt, Claude Code, Codex, Antigravity, caveman) must sit above the source copy, or every Python edit busts
 # them. The harness's own venv is copied in at the end, after they are built.
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS assistant-base
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS assistant-base
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN apt-get update \
@@ -127,12 +127,12 @@ CMD ["python", "-m", "turboharness", "assistant"]
 # the offensive tool is never executed at build time. Pinned by digest so the image is
 # reproducible and cannot change under us. The argv in netexec.py, kerberoast.py and
 # certipy.py is verified against NetExec v1.5.x / its certipy-ad fork.
-FROM ghcr.io/pennyw0rth/netexec:latest@sha256:fb6871f347f99233dfcb334b2bb4578f462c0d73499fff9ec59e24528b42c3f9 AS nxc-src
+FROM ghcr.io/pennyw0rth/netexec:latest@sha256:963eaedd1cc709d4df40bcaa6a3dc6ea57feb3f112a40f16c0e567c22bd810e2 AS nxc-src
 
 # The tools, on the bare Python image and under a stage of their own. The harness's own code goes
 # in on top of them at the very end (the runner stage below): installing the tools takes minutes,
 # and while they sat above the code every change to the code reinstalled all of them.
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS tools
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS tools
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 RUN apt-get update \
