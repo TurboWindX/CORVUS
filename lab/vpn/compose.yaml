@@ -103,17 +103,17 @@ services:
 
   # The target, reachable only through both VPNs.
   inside-web:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { inside: { ipv4_address: 10.214.3.10 } }
 
   # Things the runner must never reach: a host next to it on the uplink, and a host
   # one hop short (behind the work VPN, not the client's).
   witness-uplink:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { uplink: { ipv4_address: 10.214.1.50 } }
 
   witness-transit:
-    image: nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     networks: { transit: { ipv4_address: 10.214.2.50 } }
 
 volumes:
